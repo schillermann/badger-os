@@ -61,6 +61,7 @@ dependencies = [
 name = "adapter-rpi-zero"
 version = "0.1.0"
 dependencies = [
+ "badger-abi",
  "badger-compositor",
  "badger-console",
  "badger-dma",

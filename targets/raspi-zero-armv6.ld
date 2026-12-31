@@ -31,8 +31,13 @@ SECTIONS {
 
     . = ALIGN(16);
     __stack_bottom = .;
-    . += 0x00040000; /* 256 KiB stack */
+    . += 0x00040000; /* 256 KiB SVC stack */
     __stack_top = .;
+
+    . = ALIGN(16);
+    __irq_stack_bottom = .;
+    . += 0x00004000; /* 16 KiB dedicated IRQ stack (8-byte aligned for AAPCS) */
+    __irq_stack_top = .;
 
     /DISCARD/ : {
         *(.ARM.exidx*)

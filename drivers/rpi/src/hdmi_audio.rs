@@ -31,9 +31,13 @@ pub const HDMI_ACR_N_48KHZ: u32 = 6_144;
 /// IEC 60958 channel-status block length in stereo frames (`192` frames = `24` bytes).
 pub const IEC958_BLOCK_FRAMES: usize = 192;
 
-/// Number of stereo frames per ping-pong DMA half-buffer (`8 × 192 = 1536` frames = `32 ms` at
+/// Number of cyclic DMA ring segments (`4 × 16 ms = 64 ms` hardware ring, driven by 16 ms DMA
+/// completion IRQs).
+pub const HDMI_AUDIO_RING_SEGMENTS: usize = 4;
+
+/// Number of stereo frames per cyclic DMA ring segment (`4 × 192 = 768` frames = `16 ms` at
 /// `48 kHz`, an exact multiple of the 192-frame IEC 60958 block).
-pub const HDMI_AUDIO_HALF_FRAMES: usize = IEC958_BLOCK_FRAMES * 8;
+pub const HDMI_AUDIO_HALF_FRAMES: usize = IEC958_BLOCK_FRAMES * 4;
 
 /// Number of 32-bit IEC 60958 subframe words per ping-pong DMA half-buffer (`3072` words).
 pub const HDMI_AUDIO_HALF_WORDS: usize = HDMI_AUDIO_HALF_FRAMES * 2;
@@ -405,8 +409,18 @@ const fn build_audio_infoframe_words() -> [u32; 9] {
     [w0, w1, 0, 0, 0, 0, 0, 0, 0]
 }
 
+/// Running `HD_MAI_CTL` word (stereo 2-channel, whole-sample sync, channel align, enabled).
+const MAI_CTL_RUNNING: u32 = (2u32 << reg::MAI_CTL_CHNUM_SHIFT)
+    | reg::MAI_CTL_WHOLSMP
+    | reg::MAI_CTL_CHALIGN
+    | reg::MAI_CTL_ENABLE;
+
+/// Running BCM2835 DMA `CS` word (wait for outstanding writes, max panic priority, audio priority,
+/// channel active).
+const DMA_CS_RUNNING: u32 = (1 << 28) | (0x0f << 20) | (0x07 << 16) | dma_reg::CS_ACTIVE;
+
 /// Active VideoCore IV (`BCM2835` / `BCM2837`) HDMI Audio output driver pumping `48 kHz` 16-bit
-/// stereo PCM from any [`AudioSource`] through a cyclic ping-pong DMA ring.
+/// stereo PCM from any [`AudioSource`] through a cyclic 4-segment DMA ring.
 pub struct BcmHdmiAudio<HD, HDMI, DMA, R> {
     hd: HD,
     hdmi: HDMI,
@@ -414,8 +428,7 @@ pub struct BcmHdmiAudio<HD, HDMI, DMA, R> {
     ring: R,
     config: HdmiAudioConfig,
     encoder: Iec958Encoder,
-    last_hw_half: usize,
-    mai_ctl_running: u32,
+    last_hw_seg: usize,
 }
 
 impl<HD: RpiMmioBus, HDMI: RpiMmioBus, DMA: RpiMmioBus, R: HdmiAudioDmaRing>
@@ -434,18 +447,16 @@ impl<HD: RpiMmioBus, HDMI: RpiMmioBus, DMA: RpiMmioBus, R: HdmiAudioDmaRing>
         if config.pixel_clock_hz == 0 || config.hsm_clock_hz == 0 {
             return Err(HdmiAudioFault::InvalidClockRate);
         }
-        let cb0_bus = ring.cb_bus_addr(0);
-        let cb1_bus = ring.cb_bus_addr(1);
-        let buf0_bus = ring.buf_bus_addr(0);
-        let buf1_bus = ring.buf_bus_addr(1);
-        if cb0_bus == 0
-            || cb1_bus == 0
-            || buf0_bus == 0
-            || buf1_bus == 0
-            || (cb0_bus & 0x1f) != 0
-            || (cb1_bus & 0x1f) != 0
-        {
-            return Err(HdmiAudioFault::MisalignedDmaRing);
+        let mut cb_addrs = [0u32; HDMI_AUDIO_RING_SEGMENTS];
+        let mut buf_addrs = [0u32; HDMI_AUDIO_RING_SEGMENTS];
+        for seg in 0..HDMI_AUDIO_RING_SEGMENTS {
+            let cb = ring.cb_bus_addr(seg);
+            let buf = ring.buf_bus_addr(seg);
+            if cb == 0 || buf == 0 || (cb & 0x1f) != 0 {
+                return Err(HdmiAudioFault::MisalignedDmaRing);
+            }
+            cb_addrs[seg] = cb;
+            buf_addrs[seg] = buf;
         }
 
         // 1. Reset & flush MAI while stopping any previous stream.
@@ -479,34 +490,30 @@ impl<HD: RpiMmioBus, HDMI: RpiMmioBus, DMA: RpiMmioBus, R: HdmiAudioDmaRing>
             reg::AUDIO_PACKET_CONFIG_STEREO,
         );
 
-        // 5. Pre-fill both ping-pong half-buffers with valid IEC 60958 silence.
+        // 5. Pre-fill all cyclic ring segments with valid IEC 60958 silence.
         let mut encoder = Iec958Encoder::new();
         let mut silence = SilentAudio::new();
-        fill_half(&mut ring, 0, &mut silence, &mut encoder);
-        fill_half(&mut ring, 1, &mut silence, &mut encoder);
+        for seg in 0..HDMI_AUDIO_RING_SEGMENTS {
+            fill_segment(&mut ring, seg, &mut silence, &mut encoder);
+        }
 
-        // 6. Build cyclic 2-block DMA chain (CB0 → CB1 → CB0) paced by BCM2835 HDMI DREQ 17.
-        let ti = TransferMode::MemoryToPeripheral(Dreq::HdmiAudio).ti_word();
-        let cb0 = DmaControlBlock {
-            ti,
-            source_ad: buf0_bus,
-            dest_ad: config.mai_data_bus_addr,
-            txfr_len: HDMI_AUDIO_HALF_BYTES,
-            stride: 0,
-            nextconbk: cb1_bus,
-            reserved: [0, 0],
-        };
-        let cb1 = DmaControlBlock {
-            ti,
-            source_ad: buf1_bus,
-            dest_ad: config.mai_data_bus_addr,
-            txfr_len: HDMI_AUDIO_HALF_BYTES,
-            stride: 0,
-            nextconbk: cb0_bus,
-            reserved: [0, 0],
-        };
-        ring.write_cb(0, cb0);
-        ring.write_cb(1, cb1);
+        // 6. Build cyclic 4-block DMA chain (CB0 → CB1 → CB2 → CB3 → CB0) paced by DREQ 17 with
+        //    per-segment completion interrupts (`TI_INTEN`) for IRQ-driven refill.
+        let ti = TransferMode::MemoryToPeripheral(Dreq::HdmiAudio).ti_word() | dma_reg::TI_INTEN;
+        for (seg, &source_ad) in buf_addrs.iter().enumerate() {
+            let next_seg = (seg + 1) % HDMI_AUDIO_RING_SEGMENTS;
+            let cb = DmaControlBlock {
+                ti,
+                source_ad,
+                dest_ad: config.mai_data_bus_addr,
+                txfr_len: HDMI_AUDIO_HALF_BYTES,
+                stride: 0,
+                nextconbk: cb_addrs[next_seg],
+                reserved: [0, 0],
+            };
+            ring.write_cb(seg, cb);
+        }
+        let cb0_bus = cb_addrs[0];
 
         // 7. Enable & reset the assigned SoC DMA channel, wait for reset completion, then launch
         //    the cyclic ring at CB0 with high AXI priority and outstanding-write waiting.
@@ -525,25 +532,12 @@ impl<HD: RpiMmioBus, HDMI: RpiMmioBus, DMA: RpiMmioBus, R: HdmiAudioDmaRing>
         }
         dma.write_u32(ch_base + dma_reg::CS, dma_reg::CS_END | dma_reg::CS_INT);
         dma.write_u32(ch_base + dma_reg::CONBLK_AD, cb0_bus);
-        const CS_WAIT_FOR_OUTSTANDING_WRITES: u32 = 1 << 28;
-        const CS_PANIC_PRIORITY_MAX: u32 = 0x0f << 20;
-        const CS_PRIORITY_AUDIO: u32 = 0x07 << 16;
-        dma.write_u32(
-            ch_base + dma_reg::CS,
-            CS_WAIT_FOR_OUTSTANDING_WRITES
-                | CS_PANIC_PRIORITY_MAX
-                | CS_PRIORITY_AUDIO
-                | dma_reg::CS_ACTIVE,
-        );
+        dma.write_u32(ch_base + dma_reg::CS, DMA_CS_RUNNING);
 
         // 8. Enable MAI streaming (2 channels, whole-sample sync, channel align).
-        let mai_ctl_running = (2u32 << reg::MAI_CTL_CHNUM_SHIFT)
-            | reg::MAI_CTL_WHOLSMP
-            | reg::MAI_CTL_CHALIGN
-            | reg::MAI_CTL_ENABLE;
         hd.write_u32(
             reg::HD_MAI_CTL,
-            mai_ctl_running | reg::MAI_CTL_ERRORF | reg::MAI_CTL_ERRORE,
+            MAI_CTL_RUNNING | reg::MAI_CTL_ERRORF | reg::MAI_CTL_ERRORE,
         );
 
         Ok(Self {
@@ -553,8 +547,7 @@ impl<HD: RpiMmioBus, HDMI: RpiMmioBus, DMA: RpiMmioBus, R: HdmiAudioDmaRing>
             ring,
             config,
             encoder,
-            last_hw_half: 0,
-            mai_ctl_running,
+            last_hw_seg: 0,
         })
     }
 
@@ -564,42 +557,65 @@ impl<HD: RpiMmioBus, HDMI: RpiMmioBus, DMA: RpiMmioBus, R: HdmiAudioDmaRing>
         self.config
     }
 
-    /// Non-blocking cyclic ping-pong pump.
+    /// BCM2835 GPU IRQ line (`ENABLE_IRQS_1` bit `16..=26`) for this DMA channel (e.g. `21` for
+    /// DMA channel `5`).
+    #[must_use]
+    pub const fn dma_irq_number(&self) -> u32 {
+        16 + self.config.channel.index() as u32
+    }
+
+    /// Interrupt handler entry point: acknowledges `CS_INT` (preserving `CS_ACTIVE` and DMA
+    /// priorities) and immediately refills every completed ring segment from `source`.
+    pub fn service_irq(&mut self, source: &mut dyn AudioSource) -> usize {
+        let ch_base = self.config.channel.reg_base();
+        let cs = self.dma.read_u32(ch_base + dma_reg::CS);
+        if (cs & dma_reg::CS_INT) == 0 {
+            return 0;
+        }
+        self.dma.write_u32(
+            ch_base + dma_reg::CS,
+            DMA_CS_RUNNING | dma_reg::CS_INT | dma_reg::CS_END,
+        );
+        self.pump(source)
+    }
+
+    /// Non-blocking cyclic ring pump.
     ///
-    /// Inspects the hardware DMA channel's `CONBLK_AD` register. Whenever the DMA engine transitions
-    /// from one half-buffer to the other, refills the newly inactive half-buffer with `1536` fresh
-    /// stereo frames from `source` (`32 ms` at `48 kHz`) and returns `1536`. Returns `0` when the
-    /// DMA engine is still playing the same half-buffer.
+    /// Inspects the hardware DMA channel's `CONBLK_AD` register. Whenever the DMA engine has
+    /// advanced past one or more `16 ms` ring segments, refills every newly completed segment in
+    /// order with fresh stereo frames from `source` and returns the total frames refilled.
     pub fn pump(&mut self, source: &mut dyn AudioSource) -> usize {
         let conblk = self
             .dma
             .read_u32(self.config.channel.reg_base() + dma_reg::CONBLK_AD);
-        let hw_half = if conblk == self.ring.cb_bus_addr(0) {
-            0
-        } else if conblk == self.ring.cb_bus_addr(1) {
-            1
-        } else {
+        let Some(hw_seg) =
+            (0..HDMI_AUDIO_RING_SEGMENTS).find(|&s| conblk == self.ring.cb_bus_addr(s))
+        else {
             return 0;
         };
 
-        if hw_half == self.last_hw_half {
+        if hw_seg == self.last_hw_seg {
             return 0;
         }
 
-        let refill_half = self.last_hw_half;
-        self.last_hw_half = hw_half;
-        fill_half(&mut self.ring, refill_half, source, &mut self.encoder);
+        let mut refilled_frames = 0usize;
+        while self.last_hw_seg != hw_seg {
+            let refill_seg = self.last_hw_seg;
+            self.last_hw_seg = (self.last_hw_seg + 1) % HDMI_AUDIO_RING_SEGMENTS;
+            fill_segment(&mut self.ring, refill_seg, source, &mut self.encoder);
+            refilled_frames += HDMI_AUDIO_HALF_FRAMES;
+        }
 
         // Clear any transient FIFO underflow/overflow status flags without interrupting playback.
         let status = self.hd.read_u32(reg::HD_MAI_CTL);
         if (status & (reg::MAI_CTL_ERRORF | reg::MAI_CTL_ERRORE)) != 0 {
             self.hd.write_u32(
                 reg::HD_MAI_CTL,
-                self.mai_ctl_running | reg::MAI_CTL_ERRORF | reg::MAI_CTL_ERRORE,
+                MAI_CTL_RUNNING | reg::MAI_CTL_ERRORF | reg::MAI_CTL_ERRORE,
             );
         }
 
-        HDMI_AUDIO_HALF_FRAMES
+        refilled_frames
     }
 
     /// Cleanly stops MAI playback, flushes the FIFO, and aborts/resets the DMA channel (used
@@ -648,9 +664,9 @@ fn write_audio_infoframe<HDMI: RpiMmioBus>(hdmi: &mut HDMI) {
     );
 }
 
-fn fill_half<R: HdmiAudioDmaRing>(
+fn fill_segment<R: HdmiAudioDmaRing>(
     ring: &mut R,
-    half: usize,
+    segment: usize,
     source: &mut dyn AudioSource,
     encoder: &mut Iec958Encoder,
 ) {
@@ -664,10 +680,10 @@ fn fill_half<R: HdmiAudioDmaRing>(
             encoded[i * 2] = pair[0];
             encoded[i * 2 + 1] = pair[1];
         }
-        ring.write_half_words(half, frame_offset * 2, &encoded);
+        ring.write_half_words(segment, frame_offset * 2, &encoded);
         frame_offset += MIX_CHUNK_FRAMES;
     }
-    ring.commit_half(half);
+    ring.commit_half(segment);
 }
 
 #[cfg(test)]
@@ -676,17 +692,17 @@ mod tests {
     use crate::mmio::FakeMmioBus;
 
     struct FakeHdmiAudioRing {
-        cbs: [Option<DmaControlBlock>; 2],
-        halves: [[u32; HDMI_AUDIO_HALF_WORDS]; 2],
-        commits: [usize; 2],
+        cbs: [Option<DmaControlBlock>; HDMI_AUDIO_RING_SEGMENTS],
+        halves: [[u32; HDMI_AUDIO_HALF_WORDS]; HDMI_AUDIO_RING_SEGMENTS],
+        commits: [usize; HDMI_AUDIO_RING_SEGMENTS],
     }
 
     impl FakeHdmiAudioRing {
         fn new() -> Self {
             Self {
-                cbs: [None, None],
-                halves: [[0; HDMI_AUDIO_HALF_WORDS]; 2],
-                commits: [0, 0],
+                cbs: [None; HDMI_AUDIO_RING_SEGMENTS],
+                halves: [[0; HDMI_AUDIO_HALF_WORDS]; HDMI_AUDIO_RING_SEGMENTS],
+                commits: [0; HDMI_AUDIO_RING_SEGMENTS],
             }
         }
     }
@@ -801,15 +817,18 @@ mod tests {
 
         let mut audio = BcmHdmiAudio::start(hd, hdmi, dma, ring, cfg).expect("HDMI audio start");
 
-        // Verify cyclic CB0 -> CB1 -> CB0 chain and BCM2835 HDMI DREQ 17 pacing.
-        let cb0 = audio.ring.cbs[0].expect("cb0");
-        let cb1 = audio.ring.cbs[1].expect("cb1");
-        assert_eq!(cb0.nextconbk, audio.ring.cb_bus_addr(1));
-        assert_eq!(cb1.nextconbk, audio.ring.cb_bus_addr(0));
-        assert_eq!(cb0.dest_ad, 0x7e80_8020);
-        assert_eq!(cb0.txfr_len, HDMI_AUDIO_HALF_BYTES);
-        assert_eq!((cb0.ti >> dma_reg::TI_PERMAP_SHIFT) & 0x1f, 17);
-        assert_eq!(audio.ring.commits, [1, 1]);
+        // Verify cyclic CB0 -> CB1 -> CB2 -> CB3 -> CB0 chain, DREQ 17 pacing, and TI_INTEN.
+        assert_eq!(audio.dma_irq_number(), 21);
+        for seg in 0..HDMI_AUDIO_RING_SEGMENTS {
+            let cb = audio.ring.cbs[seg].expect("cb");
+            let next_seg = (seg + 1) % HDMI_AUDIO_RING_SEGMENTS;
+            assert_eq!(cb.nextconbk, audio.ring.cb_bus_addr(next_seg));
+            assert_eq!(cb.dest_ad, 0x7e80_8020);
+            assert_eq!(cb.txfr_len, HDMI_AUDIO_HALF_BYTES);
+            assert_eq!((cb.ti >> dma_reg::TI_PERMAP_SHIFT) & 0x1f, 17);
+            assert_ne!(cb.ti & dma_reg::TI_INTEN, 0);
+        }
+        assert_eq!(audio.ring.commits, [1; HDMI_AUDIO_RING_SEGMENTS]);
 
         // Verify HDMI ACR, MAI config, and Audio InfoFrame enable.
         assert_eq!(audio.hdmi.read_u32(reg::HDMI_CTS_0), 74_250);
@@ -823,15 +842,33 @@ mod tests {
         let mut tone = ConstantToneSource(8_000);
         assert_eq!(audio.pump(&mut tone), 0);
 
-        // Simulate DMA advancing to CB1: pump refills half 0 with IEC 60958 tone samples.
+        // Simulate DMA advancing to CB1: pump refills segment 0 with IEC 60958 tone samples.
         audio.dma.write_u32(
             ch.reg_base() + dma_reg::CONBLK_AD,
             audio.ring.cb_bus_addr(1),
         );
         assert_eq!(audio.pump(&mut tone), HDMI_AUDIO_HALF_FRAMES);
-        assert_eq!(audio.ring.commits, [2, 1]);
+        assert_eq!(audio.ring.commits, [2, 1, 1, 1]);
         let sample0 = ((audio.ring.halves[0][0] >> 12) & 0xffff) as u16 as i16;
         assert_eq!(sample0, 8_000);
+
+        // Simulate a heavy frame where DMA jumped two segments ahead (CB1 -> CB3):
+        // service_irq must ignore when CS_INT is clear, then ack & refill when CS_INT is set.
+        audio.dma.write_u32(
+            ch.reg_base() + dma_reg::CONBLK_AD,
+            audio.ring.cb_bus_addr(3),
+        );
+        assert_eq!(audio.service_irq(&mut tone), 0);
+        audio.dma.write_u32(
+            ch.reg_base() + dma_reg::CS,
+            dma_reg::CS_ACTIVE | dma_reg::CS_INT,
+        );
+        assert_eq!(audio.service_irq(&mut tone), HDMI_AUDIO_HALF_FRAMES * 2);
+        assert_eq!(audio.ring.commits, [2, 2, 2, 1]);
+        assert_ne!(
+            audio.dma.read_u32(ch.reg_base() + dma_reg::CS) & dma_reg::CS_ACTIVE,
+            0
+        );
 
         // Stop disables MAI and aborts/resets DMA channel.
         audio.stop();

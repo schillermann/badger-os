@@ -37,7 +37,10 @@ pub use arch::X86_64Gate;
 ))]
 pub use arch::{FaultTrap, NativeGate};
 pub use arch::{MappedMmio, MappedPage};
-pub use audio::{AudioSource, AudioVolume, SilentAudio, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE_HZ};
+pub use audio::{
+    AudioSource, AudioVolume, PcmRingBuffer, PcmRingReader, SilentAudio, AUDIO_CHANNELS,
+    AUDIO_SAMPLE_RATE_HZ,
+};
 pub use channel::{Channel, IpcError, IpcMessage, PageCourier, PageTransferFault};
 pub use driver::{IommuPortal, IrqLinePortal, MmioPortal, SocDmaPortal};
 pub use envelope::{

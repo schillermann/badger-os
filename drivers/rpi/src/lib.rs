@@ -43,6 +43,7 @@ pub use gpio::{
 pub use hdmi_audio::{
     BcmHdmiAudio, HdmiAudioConfig, HdmiAudioDmaRing, HdmiAudioFault, Iec958Encoder,
     DEFAULT_720P60_PIXEL_CLOCK_HZ, DEFAULT_BCM2835_HSM_CLOCK_HZ, HDMI_AUDIO_HALF_WORDS,
+    HDMI_AUDIO_RING_SEGMENTS,
 };
 pub use mailbox::{
     ClockId, CountedMailbox, FakeMailbox, FirmwareQueries, MailboxFault, MailboxMessage,

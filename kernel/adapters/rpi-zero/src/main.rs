@@ -12,6 +12,7 @@ use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 
+use badger_abi::PcmRingBuffer;
 use badger_compositor::{Color, Font, Framebuffer, Rect, SystemFont};
 use badger_console::{
     ConsoleCompositor, ConsoleGameStore, ConsoleInput, ConsoleMode, ConsoleSession,
@@ -22,7 +23,7 @@ use badger_rpi::{
     DmaChannelId, DmaControlBlock, FirmwareQueries, HdmiAudioConfig, HdmiAudioDmaRing,
     HdmiFramebufferInfo, HdmiFramebufferRequest, PixelOrder, PowerDeviceId, PowerState,
     PropertyMailbox, RpiMmioBus, SdBlockDevice, SdFault, VideoCoreDisplay, BADGER_STORE_MBR_TYPE,
-    DEFAULT_720P60_PIXEL_CLOCK_HZ, HDMI_AUDIO_HALF_WORDS,
+    DEFAULT_720P60_PIXEL_CLOCK_HZ, HDMI_AUDIO_HALF_WORDS, HDMI_AUDIO_RING_SEGMENTS,
 };
 use badger_store::{
     BlockDevice as StoreBlockDevice, BlockId, DeviceFault, LogStore, ObjectStore, StoreFault,
@@ -58,7 +59,10 @@ _start:
     subs r2, r2, #1
     bne 0b
 
-    /* Set up the 256 KiB kernel stack. */
+    /* Set up the 16 KiB IRQ stack (mode 0x12) and 256 KiB SVC stack (mode 0x13). */
+    cps #0x12
+    ldr sp, =__irq_stack_top
+    cps #0x13
     ldr sp, =__stack_top
 
     /* Zero-initialize .bss. */
@@ -117,8 +121,10 @@ exc_dabt:
 
     .global exc_irq
 exc_irq:
-    mov r0, #5
-    b exc_common
+    sub lr, lr, #4
+    push {r0-r3, r12, lr}
+    bl armv6_irq_dispatch
+    pop {r0-r3, r12, pc}^
 
     .global exc_fiq
 exc_fiq:
@@ -144,6 +150,102 @@ exc_common:
 
 /// BCM2835 System Timer lower 32-bit free-running microsecond counter (`CLO`).
 const BCM2835_SYSTIMER_CLO: usize = 0x2000_3004;
+
+/// BCM2835 ARM Interrupt Controller (`0x2000_B200`) GPU IRQ 0..=31 mask/unmask bridge.
+struct Bcm2835IrqController;
+
+impl Bcm2835IrqController {
+    const ENABLE_IRQS_1: usize = 0x2000_B210;
+    const DISABLE_IRQS_1: usize = 0x2000_B21C;
+
+    fn enable_gpu_irq_1(irq: u32) {
+        if irq < 32 {
+            // SAFETY: Valid BCM2835 Interrupt Controller `ENABLE_IRQS_1` MMIO register.
+            unsafe { write_volatile(Self::ENABLE_IRQS_1 as *mut u32, 1u32 << irq) };
+        }
+    }
+
+    fn disable_gpu_irq_1(irq: u32) {
+        if irq < 32 {
+            // SAFETY: Valid BCM2835 Interrupt Controller `DISABLE_IRQS_1` MMIO register.
+            unsafe { write_volatile(Self::DISABLE_IRQS_1 as *mut u32, 1u32 << irq) };
+        }
+    }
+}
+
+/// Lock-free SPSC PCM ring capacity (`4096` frames ≈ `85 ms` at 48 kHz) decoupling the main
+/// render/simulation loop from the 16 ms BCM2835 HDMI audio DMA interrupt.
+const HDMI_AUDIO_PCM_RING_FRAMES: usize = 4096;
+
+/// Target producer lead in [`HDMI_AUDIO_PCM_RING`] (`2304` frames = `48 ms` at 48 kHz).
+const HDMI_AUDIO_TARGET_LEAD_FRAMES: usize = 2304;
+
+/// Lock-free SPSC stereo PCM ring shared between the main loop (producer) and DMA5 IRQ (consumer).
+static HDMI_AUDIO_PCM_RING: PcmRingBuffer<HDMI_AUDIO_PCM_RING_FRAMES> = PcmRingBuffer::new();
+
+type RpiHdmiAudio = BcmHdmiAudio<Bcm2835Mmio, Bcm2835Mmio, Bcm2835Mmio, StaticHdmiAudioRing>;
+
+/// IRQ-owned BCM2835 HDMI audio driver slot (written only with IRQs masked, serviced exclusively
+/// inside [`armv6_irq_dispatch`]).
+static mut HDMI_AUDIO_IRQ_DRIVER: Option<RpiHdmiAudio> = None;
+
+/// Handle representing an active IRQ-driven HDMI audio stream on BCM2835.
+struct IrqHdmiAudio {
+    irq_num: u32,
+}
+
+impl IrqHdmiAudio {
+    /// Hands exclusive ownership of `audio` to [`HDMI_AUDIO_IRQ_DRIVER`] while IRQs are masked,
+    /// enables its BCM2835 GPU IRQ line, and unmasks ARMv6 IRQs (`cpsie i`).
+    fn install(audio: RpiHdmiAudio) -> Self {
+        let irq_num = audio.dma_irq_number();
+        // SAFETY: IRQs are masked before `install`; driver moves to IRQ-exclusive storage before
+        // unmasking DMA completion IRQ and ARMv6 IRQs.
+        unsafe {
+            *core::ptr::addr_of_mut!(HDMI_AUDIO_IRQ_DRIVER) = Some(audio);
+        }
+        Bcm2835IrqController::enable_gpu_irq_1(irq_num);
+        // SAFETY: `SP_irq` and `HDMI_AUDIO_IRQ_DRIVER` are initialized; only DMA IRQ is unmasked.
+        unsafe {
+            asm!("cpsie i", options(nomem, nostack, preserves_flags));
+        }
+        Self { irq_num }
+    }
+
+    const fn irq_num(&self) -> u32 {
+        self.irq_num
+    }
+
+    /// Tops up [`HDMI_AUDIO_PCM_RING`] from `source` up to [`HDMI_AUDIO_TARGET_LEAD_FRAMES`].
+    fn feed(&self, source: &mut dyn badger_abi::AudioSource) {
+        let _ = HDMI_AUDIO_PCM_RING.push_from_source(source, HDMI_AUDIO_TARGET_LEAD_FRAMES);
+    }
+
+    /// Masks IRQs, disables the DMA IRQ line, and stops the HDMI audio DMA channel cleanly.
+    fn stop(self) {
+        // SAFETY: Mask IRQs before reclaiming exclusive access to `HDMI_AUDIO_IRQ_DRIVER`.
+        unsafe {
+            asm!("cpsid if", options(nomem, nostack, preserves_flags));
+        }
+        Bcm2835IrqController::disable_gpu_irq_1(self.irq_num);
+        // SAFETY: IRQs are masked; exclusive access to `HDMI_AUDIO_IRQ_DRIVER` is restored.
+        if let Some(audio) = unsafe { (*core::ptr::addr_of_mut!(HDMI_AUDIO_IRQ_DRIVER)).as_mut() } {
+            audio.stop();
+        }
+    }
+}
+
+/// ARMv6 IRQ dispatcher invoked from `exc_irq` on the dedicated 16 KiB IRQ stack (IRQs masked by
+/// hardware during execution). Drains [`HDMI_AUDIO_PCM_RING`] into completed 16 ms DMA segments.
+#[no_mangle]
+extern "C" fn armv6_irq_dispatch() {
+    // SAFETY: Exclusively accessed by the non-reentrant ARMv6 IRQ handler once enabled.
+    let slot = unsafe { &mut *core::ptr::addr_of_mut!(HDMI_AUDIO_IRQ_DRIVER) };
+    if let Some(audio) = slot.as_mut() {
+        let mut reader = HDMI_AUDIO_PCM_RING.reader();
+        let _ = audio.service_irq(&mut reader);
+    }
+}
 
 /// Thin ARMv6 MMIO register bridge implementing [`RpiMmioBus`].
 struct Bcm2835Mmio {
@@ -643,20 +745,17 @@ impl Dwc2DmaBuffer for StaticDwc2DmaBuf {
     }
 }
 
-/// 32-byte aligned static ping-pong DMA ring (2 control blocks + 2 × 12 KiB IEC 60958 buffers)
-/// feeding BCM2835 HDMI MAI audio (`DREQ 17`).
+/// 32-byte aligned static cyclic DMA ring (4 control blocks + 4 × 12 KiB IEC 60958 buffers =
+/// 128 ms total) feeding BCM2835 HDMI MAI audio (`DREQ 17`).
 #[repr(C, align(32))]
 struct AlignedHdmiAudioRing {
-    cbs: [DmaControlBlock; 2],
-    halves: [[u32; HDMI_AUDIO_HALF_WORDS]; 2],
+    cbs: [DmaControlBlock; HDMI_AUDIO_RING_SEGMENTS],
+    halves: [[u32; HDMI_AUDIO_HALF_WORDS]; HDMI_AUDIO_RING_SEGMENTS],
 }
 
 static mut HDMI_AUDIO_RING: AlignedHdmiAudioRing = AlignedHdmiAudioRing {
-    cbs: [
-        DmaControlBlock::linear(0, 0, 0, 0),
-        DmaControlBlock::linear(0, 0, 0, 0),
-    ],
-    halves: [[0; HDMI_AUDIO_HALF_WORDS]; 2],
+    cbs: [DmaControlBlock::linear(0, 0, 0, 0); HDMI_AUDIO_RING_SEGMENTS],
+    halves: [[0; HDMI_AUDIO_HALF_WORDS]; HDMI_AUDIO_RING_SEGMENTS],
 };
 
 /// Thin BCM2835 HDMI audio DMA ring bridge implementing [`HdmiAudioDmaRing`] with explicit
@@ -675,7 +774,7 @@ impl StaticHdmiAudioRing {
 
 impl HdmiAudioDmaRing for StaticHdmiAudioRing {
     fn cb_bus_addr(&self, half: usize) -> u32 {
-        let idx = half & 1;
+        let idx = half % HDMI_AUDIO_RING_SEGMENTS;
         // SAFETY: Pure address computation of static 32-byte-aligned control block.
         let phys = unsafe {
             core::ptr::addr_of!((*core::ptr::addr_of!(HDMI_AUDIO_RING)).cbs[idx]) as usize as u32
@@ -684,8 +783,8 @@ impl HdmiAudioDmaRing for StaticHdmiAudioRing {
     }
 
     fn buf_bus_addr(&self, half: usize) -> u32 {
-        let idx = half & 1;
-        // SAFETY: Pure address computation of static 32-byte-aligned sample half-buffer.
+        let idx = half % HDMI_AUDIO_RING_SEGMENTS;
+        // SAFETY: Pure address computation of static 32-byte-aligned sample ring segment.
         let phys = unsafe {
             core::ptr::addr_of!((*core::ptr::addr_of!(HDMI_AUDIO_RING)).halves[idx]) as usize as u32
         };
@@ -693,7 +792,7 @@ impl HdmiAudioDmaRing for StaticHdmiAudioRing {
     }
 
     fn write_cb(&mut self, half: usize, cb: DmaControlBlock) {
-        let idx = half & 1;
+        let idx = half % HDMI_AUDIO_RING_SEGMENTS;
         // SAFETY: Single-core ARM1176 with IRQs disabled; CB written before DMA activation.
         unsafe {
             let dst = core::ptr::addr_of_mut!((*core::ptr::addr_of_mut!(HDMI_AUDIO_RING)).cbs[idx]);
@@ -703,12 +802,12 @@ impl HdmiAudioDmaRing for StaticHdmiAudioRing {
     }
 
     fn write_half_words(&mut self, half: usize, offset_words: usize, words: &[u32]) {
-        let idx = half & 1;
+        let idx = half % HDMI_AUDIO_RING_SEGMENTS;
         let end = offset_words.saturating_add(words.len());
         if end > HDMI_AUDIO_HALF_WORDS {
             return;
         }
-        // SAFETY: Single-core ARM1176; caller only writes to the currently inactive DMA half.
+        // SAFETY: Single-core ARM1176; caller only writes to completed/inactive DMA segments.
         unsafe {
             let base =
                 core::ptr::addr_of_mut!((*core::ptr::addr_of_mut!(HDMI_AUDIO_RING)).halves[idx])
@@ -718,8 +817,8 @@ impl HdmiAudioDmaRing for StaticHdmiAudioRing {
     }
 
     fn commit_half(&mut self, half: usize) {
-        let idx = half & 1;
-        // SAFETY: Clean L1 D-cache lines for the refilled half-buffer so BCM2835 DMA reads it.
+        let idx = half % HDMI_AUDIO_RING_SEGMENTS;
+        // SAFETY: Clean L1 D-cache lines for the refilled ring segment so BCM2835 DMA reads it.
         let addr = unsafe {
             core::ptr::addr_of!((*core::ptr::addr_of!(HDMI_AUDIO_RING)).halves[idx]) as usize
         };
@@ -1240,7 +1339,8 @@ pub extern "C" fn kmain() -> ! {
     let mut fb = VideoCoreHdmiFb::new(fb_info);
     let mut shadow_fb = ShadowHdmiFb::try_for(fb_info);
 
-    // Start BCM2835 VideoCore IV HDMI Audio (48 kHz 16-bit stereo IEC 60958 over DMA channel 5).
+    // Start BCM2835 VideoCore IV HDMI Audio (48 kHz 16-bit stereo IEC 60958 over DMA channel 5)
+    // driven by hardware DMA completion IRQs (IRQ 21) decoupled via `HDMI_AUDIO_PCM_RING`.
     let mut hdmi_audio = match (
         profile.vc4_hd_base(),
         profile.vc4_hdmi_base(),
@@ -1260,13 +1360,15 @@ pub extern "C" fn kmain() -> ! {
             );
             match BcmHdmiAudio::start(hd_bus, hdmi_bus, dma_bus, audio_ring, audio_cfg) {
                 Ok(audio) => {
+                    let handle = IrqHdmiAudio::install(audio);
                     let _ = writeln!(
                         uart,
-                        "[badger-rpi-zero] HDMI audio ready (48 kHz stereo IEC958, DMA ch={}, pixel={} Hz)",
+                        "[badger-rpi-zero] HDMI audio ready (48 kHz stereo IEC958, DMA ch={}, IRQ {}, pixel={} Hz)",
                         dma_ch.index(),
+                        handle.irq_num(),
                         hdmi_pixel_clock_hz
                     );
-                    Some(audio)
+                    Some(handle)
                 }
                 Err(err) => {
                     let _ = writeln!(uart, "[badger-rpi-zero] HDMI audio skipped: {err}");
@@ -1277,6 +1379,7 @@ pub extern "C" fn kmain() -> ! {
         _ => None,
     };
     let mut session = ConsoleSession::new();
+    session.set_screen_size(fb_info.width(), fb_info.height());
     session.set_build_version(BUILD_VERSION);
 
     // Mount dedicated MBR type-0xBA `badger-store` partition for console settings & per-game save data.
@@ -1478,8 +1581,8 @@ pub extern "C" fn kmain() -> ! {
         }
 
         let _ = session.tick(now_ms);
-        if let Some(ref mut audio) = hdmi_audio {
-            let _ = audio.pump(&mut session);
+        if let Some(ref audio) = hdmi_audio {
+            audio.feed(&mut session);
         }
         arm_clock.apply_logged(session.mode(), &mut uart);
 
@@ -1525,7 +1628,7 @@ pub extern "C" fn kmain() -> ! {
         }
 
         if session.take_power_off_request() {
-            if let Some(ref mut audio) = hdmi_audio {
+            if let Some(audio) = hdmi_audio.take() {
                 audio.stop();
             }
             power_off_bcm2835(&profile, &mut display, &mut uart);
@@ -1786,6 +1889,10 @@ pub extern "C" fn armv6_exception_handler(kind: u32, fault_lr: u32, fsr: u32, fa
 
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
+    // SAFETY: Halt interrupts immediately on fatal panic before emitting crash diagnostics.
+    unsafe {
+        asm!("cpsid if", options(nomem, nostack, preserves_flags));
+    }
     let mut uart = Bcm2835Uart0::new(BoardProfile::pi_zero().uart0_base());
     let _ = writeln!(uart, "[badger-rpi-zero] PANIC: {info}");
 

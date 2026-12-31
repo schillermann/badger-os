@@ -15,6 +15,7 @@ fb-720p = []
 uart-input = []
 
 [dependencies]
+badger-abi = { path = "../../../abi" }
 badger-compositor = { path = "../../../services/compositor" }
 badger-console = { path = "../../../services/console" }
 badger-dma = { path = "../../../dma" }
