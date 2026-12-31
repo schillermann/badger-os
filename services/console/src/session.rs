@@ -21,13 +21,11 @@ pub const SLIDESHOW_INTERVAL_MS: u64 = 2_500;
 pub enum RenderDirty {
     /// No redraw needed.
     None,
-    /// Only the launcher footer bar changed (e.g. 1 Hz uptime / USB counters).
-    Footer,
     /// Only the currently selected square tile changed (in-tile cover/screenshot slideshow).
     SelectedTile,
     /// Selection moved within the same scroll page (redraw old tile, new tile, and info band).
     LauncherSelection { prev: usize, next: usize },
-    /// Centered `Select` menu modal opened or selection changed (draw only the modal overlay).
+    /// Centered modal overlay opened, navigated, or live-updated (draw only the modal overlay).
     Modal,
     /// Full screen redraw required (mode change, scroll row change, modal closed, gameplay frame).
     Full,
@@ -40,7 +38,6 @@ impl RenderDirty {
         match (self, other) {
             (Self::None, x) | (x, Self::None) => x,
             (Self::Full, _) | (_, Self::Full) => Self::Full,
-            (Self::Footer, Self::Footer) => Self::Footer,
             (Self::SelectedTile, Self::SelectedTile) => Self::SelectedTile,
             (Self::Modal, Self::Modal) => Self::Modal,
             (Self::LauncherSelection { prev, .. }, Self::LauncherSelection { next, .. }) => {
@@ -69,6 +66,8 @@ pub enum MenuAction {
     Sound,
     /// Open the centered Controller Guide (`CONTROLS`) diagram.
     Controls,
+    /// Open the centered system version & live diagnostics (`ABOUT`) modal.
+    About,
     /// Exit the currently running game and return to the Badger Arcade launcher.
     ExitGame,
     /// Shut down peripherals, blank HDMI, and halt the console hardware (`POWER OFF`).
@@ -83,6 +82,7 @@ impl MenuAction {
             Self::Cancel => "CANCEL",
             Self::Sound => "SOUND",
             Self::Controls => "CONTROLS",
+            Self::About => "ABOUT",
             Self::ExitGame => "EXIT GAME",
             Self::PowerOff => "POWER OFF",
         }
@@ -98,21 +98,25 @@ pub enum ConsoleModal {
     Menu { selected: usize },
     /// Controller Guide diagram (`CONTROLS`), remembering whether to return to the menu on Back.
     Controls { return_to_menu: bool },
+    /// System version and live diagnostic data (`ABOUT`), returning to the menu on Back/Confirm.
+    About,
 }
 
 /// Menu actions offered when pressing `Select` in the Badger Arcade launcher.
-pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 4] = [
+pub const LAUNCHER_MENU_ACTIONS: [MenuAction; 5] = [
     MenuAction::Cancel,
     MenuAction::Sound,
     MenuAction::Controls,
+    MenuAction::About,
     MenuAction::PowerOff,
 ];
 
 /// Menu actions offered when pressing `Select` during active gameplay.
-pub const GAME_MENU_ACTIONS: [MenuAction; 4] = [
+pub const GAME_MENU_ACTIONS: [MenuAction; 5] = [
     MenuAction::Cancel,
     MenuAction::Sound,
     MenuAction::Controls,
+    MenuAction::About,
     MenuAction::ExitGame,
 ];
 
@@ -550,23 +554,23 @@ impl ConsoleSession {
         self.status_bar
     }
 
-    /// Sets the build version label displayed in the launcher footer (e.g. `V0.1.0-9A3F1C2`).
+    /// Sets the build version label displayed in the `ABOUT` modal (e.g. `V0.1.0-9A3F1C2`).
     pub fn set_build_version(&mut self, version: &'static str) {
         if self.status_bar.build_version != version {
             self.status_bar.build_version = version;
-            if self.mode == ConsoleMode::Launcher {
-                self.dirty = self.dirty.merge(RenderDirty::Footer);
+            if self.is_about_open() {
+                self.dirty = self.dirty.merge(RenderDirty::Modal);
             }
         }
     }
 
-    /// Updates the launcher footer status bar (version, uptime heartbeat, USB diagnostics) and
-    /// schedules a footer-only redraw when visible values changed.
+    /// Updates the system version and live diagnostic snapshot (uptime heartbeat, USB telemetry)
+    /// and schedules a modal-only redraw when the `ABOUT` modal is open and visible values changed.
     pub fn update_status_bar(&mut self, status: ConsoleStatusBar) {
         if self.status_bar != status {
             self.status_bar = status;
-            if self.mode == ConsoleMode::Launcher && !self.is_modal_open() {
-                self.dirty = self.dirty.merge(RenderDirty::Footer);
+            if self.is_about_open() {
+                self.dirty = self.dirty.merge(RenderDirty::Modal);
             }
         }
     }
@@ -667,6 +671,12 @@ impl ConsoleSession {
         matches!(self.modal, ConsoleModal::Controls { .. })
     }
 
+    /// Returns `true` when the centered `ABOUT` version & diagnostics modal is currently displayed.
+    #[must_use]
+    pub const fn is_about_open(&self) -> bool {
+        matches!(self.modal, ConsoleModal::About)
+    }
+
     /// Returns the ordered [`MenuAction`] buttons available in the current [`ConsoleMode`].
     #[must_use]
     pub const fn menu_actions(&self) -> &'static [MenuAction] {
@@ -710,7 +720,7 @@ impl ConsoleSession {
             ConsoleModal::None => ConsoleModal::Controls {
                 return_to_menu: false,
             },
-            ConsoleModal::Menu { .. } => ConsoleModal::Controls {
+            ConsoleModal::Menu { .. } | ConsoleModal::About => ConsoleModal::Controls {
                 return_to_menu: true,
             },
         };
@@ -811,8 +821,9 @@ impl ConsoleSession {
         match self.modal {
             ConsoleModal::Menu { selected } => self.handle_menu_modal_input(selected, input),
             ConsoleModal::Controls { return_to_menu } => {
-                self.handle_help_modal_input(return_to_menu, input)
+                self.handle_sub_modal_input(return_to_menu.then_some(MenuAction::Controls), input)
             }
+            ConsoleModal::About => self.handle_sub_modal_input(Some(MenuAction::About), input),
             ConsoleModal::None => match self.mode {
                 ConsoleMode::Launcher => self.handle_launcher_input(input),
                 ConsoleMode::Playing(_) => self.handle_playing_input(input),
@@ -885,6 +896,11 @@ impl ConsoleSession {
                 self.modal = ConsoleModal::Controls {
                     return_to_menu: true,
                 };
+                self.dirty = RenderDirty::Full;
+                true
+            }
+            MenuAction::About => {
+                self.modal = ConsoleModal::About;
                 self.dirty = RenderDirty::Full;
                 true
             }
@@ -987,16 +1003,14 @@ impl ConsoleSession {
         }
     }
 
-    fn close_controls_modal(&mut self, return_to_menu: bool) -> bool {
-        if return_to_menu {
-            let controls_idx = self
+    fn close_sub_modal(&mut self, return_action: Option<MenuAction>) -> bool {
+        if let Some(action) = return_action {
+            let selected = self
                 .menu_actions()
                 .iter()
-                .position(|&a| a == MenuAction::Controls)
+                .position(|&a| a == action)
                 .unwrap_or(0);
-            self.modal = ConsoleModal::Menu {
-                selected: controls_idx,
-            };
+            self.modal = ConsoleModal::Menu { selected };
         } else {
             self.modal = ConsoleModal::None;
         }
@@ -1004,17 +1018,21 @@ impl ConsoleSession {
         true
     }
 
-    fn handle_help_modal_input(&mut self, return_to_menu: bool, input: ConsoleInput) -> bool {
+    fn handle_sub_modal_input(
+        &mut self,
+        return_action: Option<MenuAction>,
+        input: ConsoleInput,
+    ) -> bool {
         match input {
             ConsoleInput::MenuBack
             | ConsoleInput::Confirm
             | ConsoleInput::App(AppInput::Escape | AppInput::Enter | AppInput::Char(' ')) => {
-                self.close_controls_modal(return_to_menu)
+                self.close_sub_modal(return_action)
             }
             ConsoleInput::Gamepad(pad) => {
                 let prev = self.latch_pad(pad);
 
-                // Allow exiting gameplay directly via Start+Select or Home even while help is open.
+                // Allow exiting gameplay directly via Start+Select or Home even while a sub-modal is open.
                 if matches!(self.mode, ConsoleMode::Playing(_))
                     && ((pad.button(9) && pad.button(10)) || pad.button(13))
                 {
@@ -1022,9 +1040,9 @@ impl ConsoleSession {
                     return true;
                 }
 
-                // Only B3 (bottom face button, PS4 Cross) closes/returns from the Controller Guide.
+                // Only B3 (bottom face button, PS4 Cross) closes/returns from sub-modals.
                 if pad.button(CONFIRM_GAMEPAD_BUTTON) && !prev.button(CONFIRM_GAMEPAD_BUTTON) {
-                    return self.close_controls_modal(return_to_menu);
+                    return self.close_sub_modal(return_action);
                 }
                 false
             }

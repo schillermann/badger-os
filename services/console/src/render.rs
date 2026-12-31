@@ -17,7 +17,8 @@ use crate::help::{
 };
 use crate::layout::ConsoleLayout;
 use crate::session::{
-    ConsoleModal, ConsoleMode, ConsoleSession, MenuAction, RenderDirty, SLIDESHOW_FRAME_COUNT,
+    ConsoleModal, ConsoleMode, ConsoleSession, ConsoleStatusBar, MenuAction, RenderDirty,
+    SLIDESHOW_FRAME_COUNT,
 };
 
 // --- Badger Arcade Dark OLED Palette ---
@@ -68,11 +69,14 @@ impl ConsoleCompositor {
             ConsoleModal::Controls { return_to_menu } => {
                 self.render_help_modal(session, return_to_menu, layout, fb);
             }
+            ConsoleModal::About => {
+                self.render_about_modal(session, layout, fb);
+            }
         }
     }
 
     /// Renders only the damaged [`RenderDirty`] region of `session` into `fb`, avoiding full-screen
-    /// repaints on 1 Hz footer ticks, in-tile slideshow advances, or modal interactions.
+    /// repaints on 1 Hz modal ticks, in-tile slideshow advances, or modal interactions.
     pub fn render_dirty<F: Framebuffer + ?Sized>(
         &self,
         session: &ConsoleSession,
@@ -83,10 +87,6 @@ impl ConsoleCompositor {
         match dirty {
             RenderDirty::None => {}
             RenderDirty::Full => self.render(session, fb),
-            RenderDirty::Footer if session.mode() == ConsoleMode::Launcher => {
-                fb.fill_rect(layout.footer(), BG_BLACK);
-                self.render_footer(session, layout, fb);
-            }
             RenderDirty::SelectedTile if session.mode() == ConsoleMode::Launcher => {
                 self.render_single_tile(session, layout, session.selected_index(), fb);
             }
@@ -108,6 +108,9 @@ impl ConsoleCompositor {
                 ConsoleModal::Controls { return_to_menu } => {
                     self.render_help_modal(session, return_to_menu, layout, fb);
                 }
+                ConsoleModal::About => {
+                    self.render_about_modal(session, layout, fb);
+                }
             },
             _ => self.render(session, fb),
         }
@@ -122,7 +125,6 @@ impl ConsoleCompositor {
         self.render_header(session, layout, fb);
         self.render_tiles(session, layout, fb);
         self.render_selected_info(session, layout, fb);
-        self.render_footer(session, layout, fb);
     }
 
     fn render_header<F: Framebuffer + ?Sized>(
@@ -363,85 +365,6 @@ impl ConsoleCompositor {
             cta,
             TEXT_PRIMARY,
         );
-    }
-
-    fn render_footer<F: Framebuffer + ?Sized>(
-        &self,
-        session: &ConsoleSession,
-        layout: ConsoleLayout,
-        fb: &mut F,
-    ) {
-        let footer = layout.footer();
-        let scale = layout.text_scale();
-        let font = ScaledFont::new(SystemFont::new(), scale);
-        let mut fb_ref = fb;
-
-        fb_ref.fill_rect(
-            Rect::new(footer.x(), footer.y(), footer.width(), 1),
-            HEADER_DIVIDER,
-        );
-
-        let status = session.status_bar();
-        let text_y = footer.y() + 1 + footer.height().saturating_sub(font.line_height() + 1) / 2;
-
-        // Always render the build version on the left edge of the launcher footer.
-        font.paint_text(
-            &mut fb_ref,
-            footer.x(),
-            text_y,
-            status.build_version(),
-            TEXT_SECONDARY,
-        );
-
-        // Render live uptime heartbeat + USB polling telemetry on the right when populated.
-        if status.uptime_secs() > 0 || status.usb().is_some() {
-            let mut buf = StackStr::<96>::new();
-            let _ = write!(buf, "T:{}S", status.uptime_secs());
-            if let Some(usb) = status.usb() {
-                if usb.endpoint_num() > 0 {
-                    let _ = write!(
-                        buf,
-                        "  EP{}/{} OK:{} N:{} E:{}",
-                        usb.endpoint_num(),
-                        usb.speed().tag(),
-                        usb.ok_count(),
-                        usb.nak_count(),
-                        usb.err_count()
-                    );
-                    if usb.last_err() != 0 {
-                        match usb.last_err() {
-                            1 => {
-                                let _ = buf.write_str("(TMO)");
-                            }
-                            2 => {
-                                let _ = buf.write_str("(STL)");
-                            }
-                            code => {
-                                let _ = write!(buf, "({:04X})", code & 0xFFFF);
-                            }
-                        }
-                    }
-                    let raw_len = usize::from(usb.last_report_len()).min(8);
-                    if raw_len > 0 {
-                        let _ = buf.write_str("  R:");
-                        let raw = usb.last_report();
-                        for &b in &raw[..raw_len] {
-                            let _ = write!(buf, "{b:02X}");
-                        }
-                    }
-                } else {
-                    let _ = buf.write_str("  USB:IDLE");
-                }
-            }
-
-            let diag = buf.as_str();
-            let diag_w = font.measure_width(diag);
-            let ver_right = footer.x() + font.measure_width(status.build_version()) + 8 * scale;
-            let diag_x = footer.right().saturating_sub(diag_w);
-            if diag_x >= ver_right {
-                font.paint_text(&mut fb_ref, diag_x, text_y, diag, TEXT_MUTED);
-            }
-        }
     }
 
     fn render_playing<F: Framebuffer + ?Sized>(
@@ -786,6 +709,209 @@ impl ConsoleCompositor {
                 .saturating_sub(font.line_height()))
                 / 2;
         font.paint_text(&mut fb_ref, footer_x, footer_y, footer_text, TEXT_SECONDARY);
+    }
+
+    fn render_about_modal<F: Framebuffer + ?Sized>(
+        &self,
+        session: &ConsoleSession,
+        layout: ConsoleLayout,
+        fb: &mut F,
+    ) {
+        let screen = layout.screen();
+        let scale = layout.text_scale();
+        let font = ScaledFont::new(SystemFont::new(), scale);
+        let diag = AboutDiagnostics::from_status(session.status_bar());
+        let rows = diag.rows();
+        let mut fb_ref = fb;
+
+        let pad_x = 16 * scale;
+        let pad_y = 12 * scale;
+        let header_h = font.line_height() + 10 * scale;
+        let footer_h = font.line_height() + 10 * scale;
+        let row_h = font.line_height() + 10 * scale;
+        let body_h = (rows.len() as u32) * row_h + 16 * scale;
+
+        let modal_w = (screen.width() * 68 / 100)
+            .max(280 * scale)
+            .min(screen.width().saturating_sub(16 * scale));
+        let modal_h = (pad_y * 2 + header_h + body_h + footer_h)
+            .min(screen.height().saturating_sub(16 * scale));
+        let modal_x = screen.x() + screen.width().saturating_sub(modal_w) / 2;
+        let modal_y = screen.y() + screen.height().saturating_sub(modal_h) / 2;
+        let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+        // Elevated OLED modal card with bright blue accent border.
+        RoundedBox::new(modal, 10 * scale, CARD_BG).draw(&mut fb_ref);
+        RoundedOutline::new(modal, 10 * scale, ACCENT_BLUE_GLOW).draw(&mut fb_ref);
+        RoundedOutline::new(modal.inset(1), 9 * scale, CARD_BORDER).draw(&mut fb_ref);
+
+        // Top modal title bar (English).
+        let title = "ABOUT";
+        let title_y = modal.y() + pad_y;
+        font.paint_text(&mut fb_ref, modal.x() + pad_x, title_y, title, TEXT_PRIMARY);
+
+        let close_label = "B3: BACK";
+        let close_w = font.measure_width(close_label);
+        let close_x = modal.right().saturating_sub(close_w + pad_x);
+        if close_x > modal.x() + pad_x + font.measure_width(title) + 8 * scale {
+            font.paint_text(&mut fb_ref, close_x, title_y, close_label, ACCENT_BLUE_GLOW);
+        }
+
+        let header_div_y = modal.y() + pad_y + header_h;
+        fb_ref.fill_rect(
+            Rect::new(
+                modal.x() + pad_x,
+                header_div_y,
+                modal.width().saturating_sub(pad_x * 2),
+                1,
+            ),
+            HEADER_DIVIDER,
+        );
+
+        let label_x = modal.x() + pad_x;
+        let value_col_x = label_x + font.measure_width("HID REPORT") + 14 * scale;
+        let mut row_y = header_div_y + 10 * scale;
+        for (label, value, value_color) in rows {
+            let text_y = row_y + row_h.saturating_sub(font.line_height()) / 2;
+            font.paint_text(&mut fb_ref, label_x, text_y, label, TEXT_MUTED);
+            let value_w = font.measure_width(value);
+            let value_x = modal
+                .right()
+                .saturating_sub(pad_x + value_w)
+                .max(value_col_x);
+            font.paint_text(&mut fb_ref, value_x, text_y, value, value_color);
+            row_y = row_y.saturating_add(row_h);
+        }
+
+        // Bottom control hint bar (English).
+        let footer_div_y = modal.bottom().saturating_sub(footer_h + pad_y / 2);
+        fb_ref.fill_rect(
+            Rect::new(
+                modal.x() + pad_x,
+                footer_div_y,
+                modal.width().saturating_sub(pad_x * 2),
+                1,
+            ),
+            HEADER_DIVIDER,
+        );
+        let footer_text = "B3 / ESC: BACK";
+        let footer_w = font.measure_width(footer_text);
+        let footer_x = modal.x() + modal.width().saturating_sub(footer_w) / 2;
+        let footer_y = footer_div_y
+            + (modal
+                .bottom()
+                .saturating_sub(footer_div_y)
+                .saturating_sub(font.line_height()))
+                / 2;
+        font.paint_text(&mut fb_ref, footer_x, footer_y, footer_text, TEXT_SECONDARY);
+    }
+}
+
+/// Immutable zero-heap formatted diagnostic rows displayed inside the `ABOUT` modal.
+struct AboutDiagnostics {
+    version: &'static str,
+    uptime: StackStr<32>,
+    usb_link: StackStr<32>,
+    usb_poll: StackStr<64>,
+    hid_report: StackStr<32>,
+}
+
+impl AboutDiagnostics {
+    /// Code-free primary constructor.
+    const fn new(
+        version: &'static str,
+        uptime: StackStr<32>,
+        usb_link: StackStr<32>,
+        usb_poll: StackStr<64>,
+        hid_report: StackStr<32>,
+    ) -> Self {
+        Self {
+            version,
+            uptime,
+            usb_link,
+            usb_poll,
+            hid_report,
+        }
+    }
+
+    /// Formats a [`ConsoleStatusBar`] snapshot into immutable display strings.
+    fn from_status(status: ConsoleStatusBar) -> Self {
+        let mut uptime = StackStr::<32>::new();
+        let secs = status.uptime_secs();
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        let rem_secs = secs % 60;
+        let _ = write!(uptime, "{hours:02}:{mins:02}:{rem_secs:02} ({secs}S)");
+
+        let mut usb_link = StackStr::<32>::new();
+        let mut usb_poll = StackStr::<64>::new();
+        let mut hid_report = StackStr::<32>::new();
+
+        match status.usb() {
+            Some(usb) if usb.endpoint_num() > 0 => {
+                let _ = write!(usb_link, "EP{}/{}", usb.endpoint_num(), usb.speed().tag());
+                let _ = write!(
+                    usb_poll,
+                    "OK:{}  N:{}  E:{}",
+                    usb.ok_count(),
+                    usb.nak_count(),
+                    usb.err_count()
+                );
+                match usb.last_err() {
+                    0 => {}
+                    1 => {
+                        let _ = usb_poll.write_str(" (TMO)");
+                    }
+                    2 => {
+                        let _ = usb_poll.write_str(" (STL)");
+                    }
+                    code => {
+                        let _ = write!(usb_poll, " ({:04X})", code & 0xFFFF);
+                    }
+                }
+                let raw_len = usize::from(usb.last_report_len()).min(8);
+                if raw_len > 0 {
+                    let raw = usb.last_report();
+                    for (idx, &b) in raw[..raw_len].iter().enumerate() {
+                        if idx > 0 {
+                            let _ = hid_report.write_str(" ");
+                        }
+                        let _ = write!(hid_report, "{b:02X}");
+                    }
+                } else {
+                    let _ = hid_report.write_str("--");
+                }
+            }
+            Some(_) => {
+                let _ = usb_link.write_str("IDLE");
+                let _ = usb_poll.write_str("--");
+                let _ = hid_report.write_str("--");
+            }
+            None => {
+                let _ = usb_link.write_str("NONE");
+                let _ = usb_poll.write_str("--");
+                let _ = hid_report.write_str("--");
+            }
+        }
+
+        Self::new(
+            status.build_version(),
+            uptime,
+            usb_link,
+            usb_poll,
+            hid_report,
+        )
+    }
+
+    /// Key/value rows in display order.
+    fn rows(&self) -> [(&str, &str, Color); 5] {
+        [
+            ("VERSION", self.version, TEXT_PRIMARY),
+            ("UPTIME", self.uptime.as_str(), TEXT_SECONDARY),
+            ("USB LINK", self.usb_link.as_str(), TEXT_SECONDARY),
+            ("USB POLL", self.usb_poll.as_str(), TEXT_SECONDARY),
+            ("HID REPORT", self.hid_report.as_str(), TEXT_MUTED),
+        ]
     }
 }
 

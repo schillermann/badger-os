@@ -187,9 +187,9 @@ mod tests {
         assert_eq!(session.slideshow_frame(), 1);
         assert_eq!(session.take_render_dirty(), RenderDirty::SelectedTile);
 
-        // Status bar updates mark ONLY Footer dirty.
+        // Status bar updates do not dirty the launcher while the ABOUT modal is closed.
         session.update_status_bar(ConsoleStatusBar::new("V0.1.0", 5, None));
-        assert_eq!(session.take_render_dirty(), RenderDirty::Footer);
+        assert_eq!(session.take_render_dirty(), RenderDirty::None);
 
         // Opening the Select modal marks ONLY Modal dirty.
         assert!(session.handle_input(ConsoleInput::ToggleMenu));
@@ -275,6 +275,7 @@ mod tests {
         assert_eq!(MenuAction::Cancel.label(), "CANCEL");
         assert_eq!(MenuAction::Sound.label(), "SOUND");
         assert_eq!(MenuAction::Controls.label(), "CONTROLS");
+        assert_eq!(MenuAction::About.label(), "ABOUT");
         assert_eq!(MenuAction::ExitGame.label(), "EXIT GAME");
         assert_eq!(MenuAction::PowerOff.label(), "POWER OFF");
         assert_eq!(
@@ -283,6 +284,7 @@ mod tests {
                 MenuAction::Cancel,
                 MenuAction::Sound,
                 MenuAction::Controls,
+                MenuAction::About,
                 MenuAction::PowerOff
             ]
         );
@@ -342,18 +344,35 @@ mod tests {
         assert!(!session.handle_input(ConsoleInput::Gamepad(b2)));
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
 
-        // Move down to "POWER OFF" (3) and confirm with B3 -> sets power-off request.
+        // Move down to "ABOUT" (3) and confirm with B3 -> opens ABOUT modal; B3 returns to menu on ABOUT.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(down)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
+        assert_eq!(session.modal(), ConsoleModal::About);
+        assert!(session.is_about_open());
+        for ignored in [select, b1, b2, b4] {
+            let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+            assert!(!session.handle_input(ConsoleInput::Gamepad(ignored)));
+            assert_eq!(session.modal(), ConsoleModal::About);
+        }
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+        // Move down to "POWER OFF" (4) and confirm with B3 -> sets power-off request.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(!session.take_power_off_request());
         assert!(session.handle_input(ConsoleInput::Gamepad(down)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 4 });
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(session.modal(), ConsoleModal::None);
         assert!(session.take_power_off_request());
         assert!(!session.take_power_off_request());
 
-        // 2. In Gameplay: Select opens Game Menu with [CANCEL, SOUND, CONTROLS, EXIT GAME].
+        // 2. In Gameplay: Select opens Game Menu with [CANCEL, SOUND, CONTROLS, ABOUT, EXIT GAME].
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         session.launch_selected();
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
@@ -363,6 +382,7 @@ mod tests {
                 MenuAction::Cancel,
                 MenuAction::Sound,
                 MenuAction::Controls,
+                MenuAction::About,
                 MenuAction::ExitGame
             ]
         );
@@ -384,14 +404,14 @@ mod tests {
         assert_eq!(session.modal(), ConsoleModal::None);
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
 
-        // Reopen with Select, move down three times to "EXIT GAME" (3), confirm with B3 -> Launcher.
+        // Reopen with Select, move down four times to "EXIT GAME" (4), confirm with B3 -> Launcher.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(select)));
-        for _ in 0..3 {
+        for _ in 0..4 {
             let _ = session.handle_input(ConsoleInput::Gamepad(idle));
             assert!(session.handle_input(ConsoleInput::Gamepad(down)));
         }
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 4 });
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(session.mode(), ConsoleMode::Launcher);
@@ -434,11 +454,11 @@ mod tests {
     }
 
     #[test]
-    fn footer_renders_build_version_and_live_usb_diagnostics_in_launcher() {
+    fn about_modal_renders_build_version_and_live_usb_diagnostics() {
         let mut session = ConsoleSession::new();
         session.set_build_version("V0.1.0-TEST123");
         let _ = session.take_dirty();
-        let (base_hash, _) = render_checksum(&session, 640, 360);
+        let (launcher_before, _) = render_checksum(&session, 640, 360);
 
         let diag = UsbPollDiag::new(
             1,
@@ -450,17 +470,34 @@ mod tests {
             [0x7F, 0x7F, 0x86, 0x7F, 0x7F, 0x0F, 0x00, 0xC0],
             8,
         );
-        session.update_status_bar(ConsoleStatusBar::new("V0.1.0-TEST123", 5, Some(diag)));
-        assert!(session.take_dirty());
-        let (diag_hash, bg) = render_checksum(&session, 640, 360);
+        // Updating diagnostics while the ABOUT modal is closed leaves the launcher clean.
+        session.update_status_bar(ConsoleStatusBar::new("V0.1.0-TEST123", 5, None));
+        assert!(!session.take_dirty());
+        let (launcher_after, _) = render_checksum(&session, 640, 360);
+        assert_eq!(launcher_before, launcher_after);
+
+        // Open Select menu -> ABOUT modal (index 3).
+        assert!(session.handle_input(ConsoleInput::ToggleMenu));
+        for _ in 0..3 {
+            assert!(session.handle_input(ConsoleInput::Down));
+        }
+        assert!(session.handle_input(ConsoleInput::Confirm));
+        assert_eq!(session.modal(), ConsoleModal::About);
+        let _ = session.take_dirty();
+        let (about_base_hash, _) = render_checksum(&session, 640, 360);
+
+        // Live uptime + USB telemetry update marks ONLY Modal dirty and visibly updates ABOUT.
+        session.update_status_bar(ConsoleStatusBar::new("V0.1.0-TEST123", 6, Some(diag)));
+        assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+        let (about_diag_hash, bg) = render_checksum(&session, 640, 360);
         assert_eq!(bg, Color::rgb(0, 0, 0));
         assert_ne!(
-            base_hash, diag_hash,
-            "live uptime and USB telemetry must visibly update the launcher footer"
+            about_base_hash, about_diag_hash,
+            "live uptime and USB telemetry must visibly update the ABOUT modal"
         );
 
         // Identical status update must not mark dirty again.
-        session.update_status_bar(ConsoleStatusBar::new("V0.1.0-TEST123", 5, Some(diag)));
+        session.update_status_bar(ConsoleStatusBar::new("V0.1.0-TEST123", 6, Some(diag)));
         assert!(!session.take_dirty());
     }
 
