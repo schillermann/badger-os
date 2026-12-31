@@ -325,6 +325,42 @@ impl SpectatorStand {
     }
 }
 
+/// Projected progress along the closed track loop returned by [`TrackMap::sector_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackSector {
+    index: u8,
+    along_q8: u8,
+}
+
+impl TrackSector {
+    /// Creates an immutable sector projection (`index` in `0..WAYPOINT_COUNT`, `along_q8` in `0..=255`).
+    #[must_use]
+    pub const fn new(index: u8, along_q8: u8) -> Self {
+        Self { index, along_q8 }
+    }
+
+    /// Zero-based waypoint segment index (`0..WAYPOINT_COUNT`), where segment `i` runs from
+    /// waypoint `i` toward waypoint `(i + 1) % WAYPOINT_COUNT`.
+    #[must_use]
+    pub const fn index(self) -> u8 {
+        self.index
+    }
+
+    /// Normalized progress along this segment (`0..=255`, where `0` is at waypoint `index`
+    /// and `255` is at the next waypoint).
+    #[must_use]
+    pub const fn along_q8(self) -> u8 {
+        self.along_q8
+    }
+
+    /// Lookahead waypoint index for AI steering along this segment.
+    #[must_use]
+    pub const fn lookahead_waypoint(self) -> u8 {
+        let step = if self.along_q8 >= 120 { 2 } else { 1 };
+        ((self.index as usize + step) % WAYPOINT_COUNT) as u8
+    }
+}
+
 /// Generated 2D track grid + waypoints + spawns (~4.4 KiB, zero-heap).
 #[derive(Clone, Copy)]
 pub struct TrackMap {
@@ -513,20 +549,30 @@ impl TrackMap {
         &self.waypoints
     }
 
-    /// Returns the forward track heading (`0..256`) of the waypoint segment closest to `(x, y)`.
+    /// Projects world texel `(x_texel, y_texel)` onto the closest closed-loop track segment,
+    /// returning the segment index (`0..WAYPOINT_COUNT`) and normalized progress (`0..=255`).
     #[must_use]
-    pub fn forward_angle_at(&self, x_texel: i32, y_texel: i32) -> u8 {
-        let mut best_dist = i32::MAX;
+    pub fn sector_at(&self, x_texel: i32, y_texel: i32) -> TrackSector {
+        let mut best_dist_sq = i64::MAX;
         let mut best_idx = 0usize;
+        let mut best_along = 0u8;
         for i in 0..WAYPOINT_COUNT {
             let a = self.waypoints[i];
             let b = self.waypoints[(i + 1) % WAYPOINT_COUNT];
-            let d = dist_to_segment(x_texel, y_texel, a.x, a.y, b.x, b.y);
-            if d < best_dist {
-                best_dist = d;
+            let (dist_sq, along_q8) = project_onto_segment(x_texel, y_texel, a.x, a.y, b.x, b.y);
+            if dist_sq < best_dist_sq {
+                best_dist_sq = dist_sq;
                 best_idx = i;
+                best_along = along_q8;
             }
         }
+        TrackSector::new(best_idx as u8, best_along)
+    }
+
+    /// Returns the forward track heading (`0..256`) of the waypoint segment closest to `(x, y)`.
+    #[must_use]
+    pub fn forward_angle_at(&self, x_texel: i32, y_texel: i32) -> u8 {
+        let best_idx = usize::from(self.sector_at(x_texel, y_texel).index());
         let a = self.waypoints[best_idx];
         let b = self.waypoints[(best_idx + 1) % WAYPOINT_COUNT];
         atan2_u8(b.y - a.y, b.x - a.x)
@@ -552,7 +598,8 @@ impl TrackMap {
         &self.spectators[..self.spectator_count]
     }
 
-    /// Returns the starting grid position `(x_q8, y_q8, angle_q8)` for player `slot` (`0..4`).
+    /// Returns the starting grid position `(x_q8, y_q8, angle_q8)` for racer `slot` (`0..8`)
+    /// arranged in a 2-column staggered F1/SNES grid behind the start line.
     #[must_use]
     pub fn start_grid_pose(&self, slot: usize) -> (i32, i32, u16) {
         let wp0 = self.waypoints[0];
@@ -560,7 +607,9 @@ impl TrackMap {
         let dx = wp1.x - wp0.x;
         let dy = wp1.y - wp0.y;
         let len = isqrt_u32((dx * dx + dy * dy) as u32).max(1) as i32;
-        let back = 18 + (slot as i32) * 14;
+        let row = (slot / 2) as i32;
+        let stagger = if slot % 2 == 1 { 10 } else { 0 };
+        let back = 18 + row * 22 + stagger;
         let lateral = if slot % 2 == 0 { -16 } else { 16 };
         let x = wp0.x - (dx * back) / len + (-dy * lateral) / len;
         let y = wp0.y - (dy * back) / len + (dx * lateral) / len;
@@ -749,23 +798,29 @@ fn min_dist_to_loop(waypoints: &[Waypoint; WAYPOINT_COUNT], px: i32, py: i32) ->
     best
 }
 
-fn dist_to_segment(px: i32, py: i32, ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
-    let abx = bx - ax;
-    let aby = by - ay;
+fn project_onto_segment(px: i32, py: i32, ax: i32, ay: i32, bx: i32, by: i32) -> (i64, u8) {
+    let abx = i64::from(bx - ax);
+    let aby = i64::from(by - ay);
     let len_sq = abx * abx + aby * aby;
     if len_sq == 0 {
-        let dx = px - ax;
-        let dy = py - ay;
-        return isqrt_u32((dx * dx + dy * dy) as u32) as i32;
+        let dx = i64::from(px - ax);
+        let dy = i64::from(py - ay);
+        return (dx * dx + dy * dy, 0);
     }
-    let apx = px - ax;
-    let apy = py - ay;
+    let apx = i64::from(px - ax);
+    let apy = i64::from(py - ay);
     let t_num = (apx * abx + apy * aby).clamp(0, len_sq);
-    let cx = ax + ((i64::from(abx) * i64::from(t_num)) / i64::from(len_sq)) as i32;
-    let cy = ay + ((i64::from(aby) * i64::from(t_num)) / i64::from(len_sq)) as i32;
-    let dx = px - cx;
-    let dy = py - cy;
-    isqrt_u32((dx * dx + dy * dy) as u32) as i32
+    let cx = i64::from(ax) + (abx * t_num) / len_sq;
+    let cy = i64::from(ay) + (aby * t_num) / len_sq;
+    let dx = i64::from(px) - cx;
+    let dy = i64::from(py) - cy;
+    let along_q8 = ((t_num * 255) / len_sq).clamp(0, 255) as u8;
+    (dx * dx + dy * dy, along_q8)
+}
+
+fn dist_to_segment(px: i32, py: i32, ax: i32, ay: i32, bx: i32, by: i32) -> i32 {
+    let (dist_sq, _) = project_onto_segment(px, py, ax, ay, bx, by);
+    isqrt_u32(dist_sq.min(i64::from(u32::MAX)) as u32) as i32
 }
 
 fn stamp_band(

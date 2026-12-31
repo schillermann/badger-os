@@ -1,7 +1,7 @@
 //! Zero-heap deterministic waypoint CPU driver object for Badger Kart.
 
 use crate::entity::{
-    Hazard, ItemKind, Kart, KartInput, RacePace, MAX_HAZARDS, MAX_PLAYERS, SUPER_JUMP_CLEAR_Z,
+    Hazard, ItemKind, Kart, KartInput, RacePace, MAX_HAZARDS, MAX_RACERS, SUPER_JUMP_CLEAR_Z,
     TOTAL_LAPS,
 };
 use crate::math::{angle_diff_i8, atan2_u8, cos_q10, sin_q10, TRIG_SHIFT};
@@ -16,7 +16,7 @@ struct CpuProfile {
 }
 
 impl CpuProfile {
-    const SLOTS: [Self; MAX_PLAYERS] = [
+    const SLOTS: [Self; MAX_RACERS] = [
         Self {
             lane_offset: -6,
             base_pace_pct: 100,
@@ -37,17 +37,37 @@ impl CpuProfile {
             base_pace_pct: 98,
             drift_threshold: 22,
         },
+        Self {
+            lane_offset: -4,
+            base_pace_pct: 103,
+            drift_threshold: 25,
+        },
+        Self {
+            lane_offset: 9,
+            base_pace_pct: 99,
+            drift_threshold: 27,
+        },
+        Self {
+            lane_offset: -12,
+            base_pace_pct: 97,
+            drift_threshold: 23,
+        },
+        Self {
+            lane_offset: 4,
+            base_pace_pct: 96,
+            drift_threshold: 26,
+        },
     ];
 
     const fn for_slot(slot: usize) -> Self {
-        Self::SLOTS[slot % MAX_PLAYERS]
+        Self::SLOTS[slot % MAX_RACERS]
     }
 }
 
 /// Immutable waypoint-following CPU driver for a single simulation tick.
 #[derive(Clone, Copy)]
 pub struct WaypointDriver<'a> {
-    karts: &'a [Kart; MAX_PLAYERS],
+    karts: &'a [Kart; MAX_RACERS],
     hazards: &'a [Option<Hazard>; MAX_HAZARDS],
     track: &'a TrackMap,
     tick: u32,
@@ -57,7 +77,7 @@ impl<'a> WaypointDriver<'a> {
     /// Code-free primary constructor.
     #[must_use]
     pub const fn new(
-        karts: &'a [Kart; MAX_PLAYERS],
+        karts: &'a [Kart; MAX_RACERS],
         hazards: &'a [Option<Hazard>; MAX_HAZARDS],
         track: &'a TrackMap,
         tick: u32,
@@ -122,18 +142,18 @@ impl<'a> WaypointDriver<'a> {
     pub fn pace(&self, slot: usize) -> RacePace {
         let me = &self.karts[slot];
         let profile = CpuProfile::for_slot(slot);
-        let my_progress = me.race_progress(self.track);
+        let my_progress = me.race_progress();
 
         let ref_progress = self
             .karts
             .iter()
             .filter(|k| k.controller().is_human())
-            .map(|k| k.race_progress(self.track))
+            .map(Kart::race_progress)
             .max()
             .unwrap_or_else(|| {
                 self.karts
                     .iter()
-                    .map(|k| k.race_progress(self.track))
+                    .map(Kart::race_progress)
                     .max()
                     .unwrap_or(my_progress)
             });
@@ -263,15 +283,17 @@ mod tests {
 
     const NO_HAZARDS: [Option<Hazard>; MAX_HAZARDS] = [None; MAX_HAZARDS];
 
+    fn grid_karts(track: &TrackMap, slot0: ControllerKind) -> [Kart; MAX_RACERS] {
+        core::array::from_fn(|i| {
+            let ctrl = if i == 0 { slot0 } else { ControllerKind::Cpu };
+            Kart::on_grid(i as u8, ctrl, track, 0)
+        })
+    }
+
     #[test]
     fn cpu_steers_laterally_to_overtake_blocking_kart_ahead() {
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let mut karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let mut karts = grid_karts(&track, ControllerKind::Keyboard);
 
         // Place CPU 1 directly 20 texels behind player 0 along the exact same line.
         let cos_a = cos_q10(karts[0].angle_u8());
@@ -299,12 +321,7 @@ mod tests {
     #[test]
     fn cpu_steers_around_banana_hazard_ahead() {
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let karts = [
-            Kart::on_grid(0, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let karts = grid_karts(&track, ControllerKind::Cpu);
 
         // Drop a banana 24 texels directly in front of CPU 0 by using a temporary forward kart.
         let mut ahead_kart = karts[0];
@@ -331,15 +348,10 @@ mod tests {
     fn all_cpus_finish_three_laps_competitively_without_offroad_excursions() {
         for track_id in TrackId::ALL {
             let track = TrackMap::generate(track_id);
-            let mut karts = [
-                Kart::on_grid(0, ControllerKind::Cpu, &track, 0),
-                Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-                Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-                Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-            ];
+            let mut karts = grid_karts(&track, ControllerKind::Cpu);
             let mut next_finish = 1u8;
-            let mut offroad = [0u32; MAX_PLAYERS];
-            let mut finish_tick = [0u32; MAX_PLAYERS];
+            let mut offroad = [0u32; MAX_RACERS];
+            let mut finish_tick = [0u32; MAX_RACERS];
 
             for tick in 0..3000u32 {
                 let snapshot = karts;
@@ -347,31 +359,28 @@ mod tests {
                     kart.update_drafting(&snapshot);
                 }
                 let driver = WaypointDriver::new(&karts, &NO_HAZARDS, &track, tick);
-                let mut inputs = [KartInput::default(); MAX_PLAYERS];
-                let mut paces = [RacePace::STANDARD; MAX_PLAYERS];
-                for s in 0..MAX_PLAYERS {
+                let mut inputs = [KartInput::default(); MAX_RACERS];
+                let mut paces = [RacePace::STANDARD; MAX_RACERS];
+                for s in 0..MAX_RACERS {
                     inputs[s] = driver.drive(s);
                     paces[s] = driver.pace(s);
                 }
-                for s in 0..MAX_PLAYERS {
-                    let ev = karts[s].step(
-                        inputs[s],
-                        &track,
-                        RaceClass::Cc100,
-                        paces[s],
-                        &mut next_finish,
-                    );
+                for s in 0..MAX_RACERS {
+                    let ev = karts[s].step(inputs[s], &track, RaceClass::Cc100, paces[s]);
                     if !track
                         .tile_at_texel(karts[s].x_texel(), karts[s].y_texel())
                         .is_road()
                     {
                         offroad[s] += 1;
                     }
-                    if ev.finished && finish_tick[s] == 0 {
+                    if ev.lap_event == crate::entity::LapEvent::CrossedFinish && finish_tick[s] == 0
+                    {
+                        karts[s].mark_finished(next_finish);
+                        next_finish = next_finish.saturating_add(1);
                         finish_tick[s] = tick;
                     }
                 }
-                for i in 0..MAX_PLAYERS {
+                for i in 0..MAX_RACERS {
                     let (left, right) = karts.split_at_mut(i + 1);
                     for other in right {
                         left[i].resolve_bump_with(other, &track);
@@ -381,7 +390,7 @@ mod tests {
 
             let min_finish = finish_tick.iter().copied().min().unwrap_or(0);
             let max_finish = finish_tick.iter().copied().max().unwrap_or(0);
-            for s in 0..MAX_PLAYERS {
+            for s in 0..MAX_RACERS {
                 assert!(
                     finish_tick[s] > 0,
                     "{track_id:?}: CPU {s} failed to finish 3 laps (lap={}, offroad={})",
@@ -395,7 +404,7 @@ mod tests {
                 );
             }
             assert!(
-                max_finish - min_finish <= 240,
+                max_finish - min_finish <= 260,
                 "{track_id:?}: CPU finish spread too wide ({finish_tick:?})"
             );
         }
@@ -404,12 +413,7 @@ mod tests {
     #[test]
     fn karts_bump_apart_physically_and_slipstream_boosts_top_speed() {
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let mut karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let mut karts = grid_karts(&track, ControllerKind::Keyboard);
 
         // Place kart 1 overlapping kart 0 and verify resolve_bump_with separates them.
         let dx_to_0 = (karts[0].x_texel() - karts[1].x_texel() + 4) << POS_SHIFT;
@@ -425,12 +429,7 @@ mod tests {
         );
 
         // Place kart 1 directly 30 texels behind kart 0 and accelerate both to verify drafting.
-        let mut draft_karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let mut draft_karts = grid_karts(&track, ControllerKind::Keyboard);
         let cos_a = cos_q10(draft_karts[0].angle_u8());
         let sin_a = sin_q10(draft_karts[0].angle_u8());
         let bx = draft_karts[0].x_texel() - ((cos_a * 30) >> TRIG_SHIFT);
@@ -439,14 +438,13 @@ mod tests {
             (bx - draft_karts[1].x_texel()) << POS_SHIFT,
             (by - draft_karts[1].y_texel()) << POS_SHIFT,
         );
-        let mut nf = 1u8;
         let gas = KartInput::new(0, true, false, false, false);
         for _ in 0..45 {
             let snap = draft_karts;
             draft_karts[0].update_drafting(&snap);
             draft_karts[1].update_drafting(&snap);
-            draft_karts[0].step(gas, &track, RaceClass::Cc100, RacePace::STANDARD, &mut nf);
-            draft_karts[1].step(gas, &track, RaceClass::Cc100, RacePace::STANDARD, &mut nf);
+            draft_karts[0].step(gas, &track, RaceClass::Cc100, RacePace::STANDARD);
+            draft_karts[1].step(gas, &track, RaceClass::Cc100, RacePace::STANDARD);
         }
         assert!(
             draft_karts[1].is_drafting(),
@@ -461,15 +459,9 @@ mod tests {
     #[test]
     fn cpu_rubberbanding_stays_bounded_and_fair() {
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let mut karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let mut karts = grid_karts(&track, ControllerKind::Keyboard);
 
         // Advance human player 0 several waypoints ahead of CPU 2.
-        let mut nf = 1u8;
         let wp_driver = WaypointDriver::new(&karts, &NO_HAZARDS, &track, 0);
         let baseline_pace = wp_driver.pace(2);
         assert!((94..=109).contains(&baseline_pace.pct()));
@@ -477,7 +469,7 @@ mod tests {
         for tick in 0..360u32 {
             let drv = WaypointDriver::new(&karts, &NO_HAZARDS, &track, tick);
             let cmd = drv.drive(0);
-            karts[0].step(cmd, &track, RaceClass::Cc100, RacePace::STANDARD, &mut nf);
+            karts[0].step(cmd, &track, RaceClass::Cc100, RacePace::STANDARD);
         }
         let trailing_pace = WaypointDriver::new(&karts, &NO_HAZARDS, &track, 360).pace(2);
         assert!(

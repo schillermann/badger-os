@@ -8,10 +8,12 @@ use crate::math::{
     angle_diff_i8, atan2_u8, cos_q10, cos_q10_fine, isqrt_u32, sin_q10, sin_q10_fine, POS_SHIFT,
     TRIG_SHIFT,
 };
-use crate::track::{TileKind, TrackMap, WAYPOINT_COUNT, WORLD_TEXELS};
+use crate::track::{TileKind, TrackMap, TrackSector, WAYPOINT_COUNT, WORLD_TEXELS};
 
-/// Maximum simultaneous racers (up to 4 human controllers, rest filled by CPU).
+/// Maximum simultaneous human players (USB gamepads / splitscreen viewports).
 pub const MAX_PLAYERS: usize = 4;
+/// Total simultaneous racers in every race (1..=4 human players, remaining slots filled by CPU).
+pub const MAX_RACERS: usize = 8;
 /// Number of laps per race.
 pub const TOTAL_LAPS: u8 = 3;
 /// Maximum simultaneous track hazards (dropped bananas + flying badger shells).
@@ -22,8 +24,8 @@ pub const SUPER_JUMP_CLEAR_Z: u8 = 18;
 const WRONG_WAY_TRIGGER_TICKS: u8 = 10;
 const WRONG_WAY_MAX_TICKS: u8 = 30;
 
-/// Classic SNES Mario Kart Grand Prix points awarded for 1st..4th place.
-pub const CUP_POINTS: [u8; MAX_PLAYERS] = [9, 6, 3, 1];
+/// Classic SNES Mario Kart 8-racer Grand Prix points awarded for 1st..8th place.
+pub const CUP_POINTS: [u8; MAX_RACERS] = [9, 6, 3, 1, 0, 0, 0, 0];
 
 /// Engine speed class selectable in Match Setup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,14 +434,29 @@ impl Hazard {
     }
 }
 
+/// Lap transition emitted by [`Kart::step`] when a racer crosses the start/finish line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LapEvent {
+    #[default]
+    None,
+    LapCompleted,
+    CrossedFinish,
+}
+
+/// High-level lap/finish state of a racer for HUD rendering and race orchestration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LapStatus {
+    Racing { lap: u8 },
+    Finished { place: u8 },
+}
+
 /// Physics events emitted during a kart step so the session can trigger SFX.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KartStepEvents {
     pub hopped: bool,
     pub mini_turbo: bool,
     pub boost_pad: bool,
-    pub lap_completed: bool,
-    pub finished: bool,
+    pub lap_event: LapEvent,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -596,65 +613,108 @@ impl KartStatus {
 #[derive(Clone, Copy, Debug)]
 struct LapProgress {
     lap: u8,
-    next_waypoint: u8,
-    total_waypoints: u16,
-    finish_order: u8,
+    sector: u8,
+    along_q8: u8,
+    checkpoint_mask: u8,
+    finish_place: u8,
     cup_points: u8,
 }
 
 impl LapProgress {
-    const fn starting(cup_points: u8) -> Self {
+    const ALL_CHECKPOINTS: u8 = 0b111;
+    const MAX_FORWARD_SECTOR_STEP: usize = 4;
+
+    const fn starting(initial: TrackSector, cup_points: u8) -> Self {
         Self {
             lap: 1,
-            next_waypoint: 1,
-            total_waypoints: 0,
-            finish_order: 0,
+            sector: initial.index(),
+            along_q8: initial.along_q8(),
+            checkpoint_mask: 0,
+            finish_place: 0,
             cup_points,
         }
     }
 
+    const fn checkpoint_bit(sector: u8) -> u8 {
+        match sector {
+            3..=5 => 0b001,
+            7..=9 => 0b010,
+            11..=13 => 0b100,
+            _ => 0,
+        }
+    }
+
     const fn finished(&self) -> bool {
-        self.finish_order > 0
+        self.finish_place > 0
     }
 
-    fn advance(
-        &mut self,
-        x_tex: i32,
-        y_tex: i32,
-        track: &TrackMap,
-        next_finish: &mut u8,
-    ) -> (bool, bool) {
-        let wp_idx = usize::from(self.next_waypoint) % WAYPOINT_COUNT;
-        let wp = track.waypoints()[wp_idx];
-        let dx = x_tex - wp.x;
-        let dy = y_tex - wp.y;
-        if dx * dx + dy * dy > 96 * 96 {
-            return (false, false);
-        }
-        self.next_waypoint = ((wp_idx + 1) % WAYPOINT_COUNT) as u8;
-        self.total_waypoints = self.total_waypoints.saturating_add(1);
-        if wp_idx == 0 && self.total_waypoints >= WAYPOINT_COUNT as u16 {
-            if self.lap < TOTAL_LAPS {
-                self.lap += 1;
-                return (true, false);
-            } else if !self.finished() {
-                self.finish_order = *next_finish;
-                *next_finish = next_finish.saturating_add(1);
-                return (false, true);
+    const fn status(&self) -> LapStatus {
+        if self.finish_place > 0 {
+            LapStatus::Finished {
+                place: self.finish_place,
             }
+        } else {
+            LapStatus::Racing { lap: self.lap }
         }
-        (false, false)
     }
 
-    fn score(&self, x_tex: i32, y_tex: i32, track: &TrackMap) -> i32 {
-        if self.finished() {
-            return 10_000_000 - i32::from(self.finish_order) * 100_000;
+    fn mark_finished(&mut self, place: u8) {
+        if self.finish_place == 0 && place > 0 {
+            self.finish_place = place;
         }
-        let wp = track.waypoints()[usize::from(self.next_waypoint) % WAYPOINT_COUNT];
-        let dx = x_tex - wp.x;
-        let dy = y_tex - wp.y;
-        let dist_sq = (dx * dx + dy * dy).min(90_000);
-        i32::from(self.total_waypoints) * 100_000 - dist_sq
+    }
+
+    const fn next_waypoint(&self) -> u8 {
+        TrackSector::new(self.sector, self.along_q8).lookahead_waypoint()
+    }
+
+    fn advance(&mut self, projected: TrackSector) -> LapEvent {
+        let new_idx = projected.index();
+        let old = usize::from(self.sector);
+        let delta = (usize::from(new_idx) + WAYPOINT_COUNT - old) % WAYPOINT_COUNT;
+        if delta == 0 {
+            self.along_q8 = projected.along_q8();
+            return LapEvent::None;
+        }
+        if delta > Self::MAX_FORWARD_SECTOR_STEP {
+            return LapEvent::None;
+        }
+
+        let mut event = LapEvent::None;
+        for step in 1..=delta {
+            let prev = (old + step - 1) % WAYPOINT_COUNT;
+            let cur = (old + step) % WAYPOINT_COUNT;
+            if prev == WAYPOINT_COUNT - 1
+                && cur == 0
+                && self.checkpoint_mask == Self::ALL_CHECKPOINTS
+            {
+                self.checkpoint_mask = 0;
+                if self.lap < TOTAL_LAPS {
+                    self.lap += 1;
+                    event = LapEvent::LapCompleted;
+                } else if !self.finished() {
+                    event = LapEvent::CrossedFinish;
+                }
+            }
+            self.checkpoint_mask |= Self::checkpoint_bit(cur as u8);
+        }
+        self.sector = new_idx;
+        self.along_q8 = projected.along_q8();
+        event
+    }
+
+    const fn score(&self) -> i32 {
+        if self.finished() {
+            return 10_000_000 - (self.finish_place as i32) * 100_000;
+        }
+        let effective_sector = if self.checkpoint_mask == 0 && self.sector >= 12 {
+            (self.sector as i32) - (WAYPOINT_COUNT as i32)
+        } else {
+            self.sector as i32
+        };
+        let completed_sectors =
+            ((self.lap.saturating_sub(1) as i32) * (WAYPOINT_COUNT as i32)) + effective_sector;
+        completed_sectors * 100_000 + ((self.along_q8 as i32) * 100_000) / 256
     }
 }
 
@@ -954,12 +1014,12 @@ impl RacerLoadout {
         Self { character, kart }
     }
 
-    /// Default pairing for player slot `0..4`.
+    /// Default pairing for racer slot `0..8` (slots `4..8` rotate kart variants for variety).
     #[must_use]
     pub const fn default_for_slot(slot: usize) -> Self {
         Self {
             character: RacerCharacter::default_for_slot(slot),
-            kart: KartVariant::default_for_slot(slot),
+            kart: KartVariant::default_for_slot(slot + (slot / KartVariant::ALL.len())),
         }
     }
 
@@ -1030,6 +1090,7 @@ impl Kart {
         cup_points: u8,
     ) -> Self {
         let (x_q8, y_q8, angle_q8) = track.start_grid_pose(usize::from(slot));
+        let initial_sector = track.sector_at(x_q8 >> POS_SHIFT, y_q8 >> POS_SHIFT);
         Self {
             slot,
             controller,
@@ -1037,7 +1098,7 @@ impl Kart {
             pose: KartPose::new(x_q8, y_q8, angle_q8),
             drift: DriftState::default(),
             status: KartStatus::clean(),
-            progress: LapProgress::starting(cup_points),
+            progress: LapProgress::starting(initial_sector, cup_points),
         }
     }
 
@@ -1165,13 +1226,23 @@ impl Kart {
     }
 
     #[must_use]
+    pub const fn lap_status(&self) -> LapStatus {
+        self.progress.status()
+    }
+
+    #[must_use]
     pub const fn next_waypoint(&self) -> u8 {
-        self.progress.next_waypoint
+        self.progress.next_waypoint()
     }
 
     #[must_use]
     pub const fn finished(&self) -> bool {
         self.progress.finished()
+    }
+
+    /// Assigns the official 1-based finish placement once this racer crosses the final line.
+    pub fn mark_finished(&mut self, place: u8) {
+        self.progress.mark_finished(place);
     }
 
     #[must_use]
@@ -1222,11 +1293,10 @@ impl Kart {
         }
     }
 
-    /// Monotonic progress score used to rank racers 1st..4th live.
+    /// Monotonic progress score used to rank racers 1st..8th live.
     #[must_use]
-    pub fn race_progress(&self, track: &TrackMap) -> i32 {
-        self.progress
-            .score(self.pose.x_texel(), self.pose.y_texel(), track)
+    pub const fn race_progress(&self) -> i32 {
+        self.progress.score()
     }
 
     /// Projects world texel `(tx, ty)` into this kart's local `(forward, lateral)` frame.
@@ -1254,7 +1324,7 @@ impl Kart {
     }
 
     /// Updates slipstream buildup based on rivals directly ahead on a matching heading.
-    pub fn update_drafting(&mut self, all_karts: &[Self; MAX_PLAYERS]) {
+    pub fn update_drafting(&mut self, all_karts: &[Self; MAX_RACERS]) {
         if self.pose.speed_q8 <= 380 || self.status.spin_ticks > 0 || self.is_ghost() {
             self.status.draft_ticks = self.status.draft_ticks.saturating_sub(2);
             return;
@@ -1347,7 +1417,6 @@ impl Kart {
         track: &TrackMap,
         class: RaceClass,
         pace: RacePace,
-        next_finish_order: &mut u8,
     ) -> KartStepEvents {
         let mut ev = KartStepEvents::default();
         self.pose.steer_visual = input.steer();
@@ -1461,14 +1530,9 @@ impl Kart {
             self.pose.y_q8 = ny;
         }
 
-        let (lap_completed, finished) = self.progress.advance(
-            self.pose.x_texel(),
-            self.pose.y_texel(),
-            track,
-            next_finish_order,
-        );
-        ev.lap_completed = lap_completed;
-        ev.finished = finished;
+        ev.lap_event = self
+            .progress
+            .advance(track.sector_at(self.pose.x_texel(), self.pose.y_texel()));
         self.update_wrong_way(track);
         ev
     }
@@ -1497,41 +1561,102 @@ impl Kart {
 /// Primary `(body, trim)` kart colors for rendering kart sprites.
 #[must_use]
 pub const fn racer_kart_colors(slot: usize) -> (Color, Color) {
-    match slot % MAX_PLAYERS {
+    match slot % MAX_RACERS {
         0 => (Color::rgb(232, 46, 46), Color::rgb(255, 198, 48)),
         1 => (Color::rgb(42, 126, 248), Color::rgb(134, 226, 255)),
         2 => (Color::rgb(38, 196, 82), Color::rgb(255, 224, 62)),
-        _ => (Color::rgb(184, 72, 244), Color::rgb(255, 212, 64)),
+        3 => (Color::rgb(184, 72, 244), Color::rgb(255, 212, 64)),
+        4 => (Color::rgb(244, 134, 34), Color::rgb(255, 236, 152)),
+        5 => (Color::rgb(24, 192, 198), Color::rgb(186, 252, 246)),
+        6 => (Color::rgb(238, 84, 168), Color::rgb(255, 214, 238)),
+        _ => (Color::rgb(236, 192, 34), Color::rgb(255, 248, 186)),
     }
 }
 
 /// Racer color theme for minimap dots and [`badger_compositor::HudPlayerStandings`].
 #[must_use]
 pub const fn racer_outfit(slot: usize) -> HudFigureColors {
-    match slot % MAX_PLAYERS {
-        0 => HudFigureColors::new(
-            Color::rgb(232, 46, 46),
-            Color::rgb(255, 198, 48),
-            Color::rgb(244, 246, 250),
-            Color::rgb(255, 92, 72),
-        ),
-        1 => HudFigureColors::new(
-            Color::rgb(42, 126, 248),
-            Color::rgb(134, 226, 255),
-            Color::rgb(244, 246, 250),
-            Color::rgb(78, 178, 255),
-        ),
-        2 => HudFigureColors::new(
-            Color::rgb(38, 196, 82),
-            Color::rgb(255, 224, 62),
-            Color::rgb(244, 246, 250),
-            Color::rgb(82, 232, 118),
-        ),
-        _ => HudFigureColors::new(
-            Color::rgb(184, 72, 244),
-            Color::rgb(255, 212, 64),
-            Color::rgb(244, 246, 250),
-            Color::rgb(220, 118, 255),
-        ),
+    const HELMET: Color = Color::rgb(244, 246, 250);
+    const ACCENTS: [Color; MAX_RACERS] = [
+        Color::rgb(255, 92, 72),
+        Color::rgb(78, 178, 255),
+        Color::rgb(82, 232, 118),
+        Color::rgb(220, 118, 255),
+        Color::rgb(255, 168, 72),
+        Color::rgb(74, 236, 232),
+        Color::rgb(255, 126, 198),
+        Color::rgb(255, 222, 82),
+    ];
+    let (body, trim) = racer_kart_colors(slot);
+    HudFigureColors::new(body, trim, HELMET, ACCENTS[slot % MAX_RACERS])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::track::TrackId;
+
+    #[test]
+    fn lap_progress_counts_three_laps_even_with_wide_offroad_excursion() {
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let (x_q8, y_q8, _) = track.start_grid_pose(0);
+        let mut progress = LapProgress::starting(
+            track.sector_at(x_q8 >> POS_SHIFT, y_q8 >> POS_SHIFT),
+            0,
+        );
+
+        let mut lap_completions = 0u8;
+        let mut crossed_finish = 0u8;
+        let wps = track.waypoints();
+        for _lap in 0..TOTAL_LAPS {
+            for (idx, wp) in wps.iter().enumerate() {
+                // Veer 125 texels off-road around waypoint 5 (well outside the old 96-texel circle).
+                let offset = if idx == 5 { 125 } else { 0 };
+                let sector = track.sector_at(wp.x + offset, wp.y - offset);
+                match progress.advance(sector) {
+                    LapEvent::LapCompleted => lap_completions += 1,
+                    LapEvent::CrossedFinish => {
+                        crossed_finish += 1;
+                        progress.mark_finished(1);
+                    }
+                    LapEvent::None => {}
+                }
+            }
+        }
+        // Final crossing of waypoint 0 completes lap 3.
+        let finish_sector = track.sector_at(wps[0].x, wps[0].y);
+        match progress.advance(finish_sector) {
+            LapEvent::LapCompleted => lap_completions += 1,
+            LapEvent::CrossedFinish => {
+                crossed_finish += 1;
+                progress.mark_finished(1);
+            }
+            LapEvent::None => {}
+        }
+
+        assert_eq!(lap_completions, 2, "laps 1 and 2 must emit LapCompleted");
+        assert_eq!(crossed_finish, 1, "lap 3 must emit CrossedFinish once");
+        assert_eq!(progress.status(), LapStatus::Finished { place: 1 });
+    }
+
+    #[test]
+    fn lap_progress_rejects_reverse_crossing_and_cross_map_shortcut() {
+        let mut progress = LapProgress::starting(TrackSector::new(15, 220), 0);
+
+        // Cross start line at race start: must stay on lap 1.
+        assert_eq!(progress.advance(TrackSector::new(0, 20)), LapEvent::None);
+        assert_eq!(progress.status(), LapStatus::Racing { lap: 1 });
+
+        // Reverse behind start line and drive forward again: must not count a lap.
+        assert_eq!(progress.advance(TrackSector::new(15, 240)), LapEvent::None);
+        assert_eq!(progress.advance(TrackSector::new(0, 40)), LapEvent::None);
+        assert_eq!(progress.status(), LapStatus::Racing { lap: 1 });
+
+        // Jump across the map from sector 2 to sector 13 and cross start: must not count a lap.
+        assert_eq!(progress.advance(TrackSector::new(2, 100)), LapEvent::None);
+        assert_eq!(progress.advance(TrackSector::new(13, 100)), LapEvent::None);
+        assert_eq!(progress.advance(TrackSector::new(15, 200)), LapEvent::None);
+        assert_eq!(progress.advance(TrackSector::new(0, 50)), LapEvent::None);
+        assert_eq!(progress.status(), LapStatus::Racing { lap: 1 });
     }
 }

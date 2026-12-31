@@ -9,8 +9,8 @@ use badger_compositor::{
 
 use crate::ai::WaypointDriver;
 use crate::entity::{
-    ControllerKind, Hazard, ItemKind, Kart, KartInput, RaceClass, RacePace, RacerLoadout,
-    CUP_POINTS, MAX_HAZARDS, MAX_PLAYERS,
+    ControllerKind, Hazard, ItemKind, Kart, KartInput, LapEvent, RaceClass, RacePace, RacerLoadout,
+    CUP_POINTS, MAX_HAZARDS, MAX_PLAYERS, MAX_RACERS,
 };
 use crate::math::LcgRng;
 use crate::mode7::{FrameSpriteCache, RaceScene, BADGER_KART_SURFACE_ID};
@@ -186,8 +186,8 @@ impl GamepadBank {
         }
     }
 
-    fn assignments(&self) -> [ControllerKind; MAX_PLAYERS] {
-        let mut out = [ControllerKind::Cpu; MAX_PLAYERS];
+    fn assignments(&self) -> [ControllerKind; MAX_RACERS] {
+        let mut out = [ControllerKind::Cpu; MAX_RACERS];
         let mut slot = 0usize;
         for pad in 0..MAX_PLAYERS {
             if (self.connected_mask & (1 << pad)) != 0 {
@@ -268,6 +268,73 @@ impl RaceClock {
     }
 }
 
+/// Verdict emitted each simulation tick by [`FinishGate`] to decide when a race concludes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinishVerdict {
+    Racing,
+    Countdown { seconds_left: u8 },
+    Concluded,
+}
+
+/// Encapsulates official finish-line placement ordering and the multiplayer finish countdown
+/// (30 seconds at 30 Hz once the first human racer crosses the finish line).
+#[derive(Clone, Copy, Debug)]
+struct FinishGate {
+    next_place: u8,
+    countdown_ticks: Option<u16>,
+}
+
+impl FinishGate {
+    const COUNTDOWN_TICKS: u16 = 30 * 30;
+    const TICKS_PER_SEC: u16 = 30;
+
+    const fn new() -> Self {
+        Self {
+            next_place: 1,
+            countdown_ticks: None,
+        }
+    }
+
+    fn claim_place(&mut self) -> u8 {
+        let place = self.next_place;
+        self.next_place = self.next_place.saturating_add(1);
+        place
+    }
+
+    const fn countdown_secs(&self) -> Option<u8> {
+        match self.countdown_ticks {
+            Some(ticks) if ticks > 0 => {
+                Some(((ticks.saturating_add(Self::TICKS_PER_SEC - 1)) / Self::TICKS_PER_SEC) as u8)
+            }
+            Some(_) => Some(0),
+            None => None,
+        }
+    }
+
+    fn step(&mut self, human_finished: usize, human_total: usize) -> FinishVerdict {
+        if human_total == 0 || human_finished >= human_total {
+            self.countdown_ticks = None;
+            return FinishVerdict::Concluded;
+        }
+        if human_finished == 0 {
+            return FinishVerdict::Racing;
+        }
+        let rem = match self.countdown_ticks {
+            Some(ticks) => ticks.saturating_sub(1),
+            None => Self::COUNTDOWN_TICKS,
+        };
+        if rem == 0 {
+            self.countdown_ticks = Some(0);
+            FinishVerdict::Concluded
+        } else {
+            self.countdown_ticks = Some(rem);
+            FinishVerdict::Countdown {
+                seconds_left: self.countdown_secs().unwrap_or(1),
+            }
+        }
+    }
+}
+
 /// Complete zero-heap, `#![no_std]` Badger Kart game session.
 #[derive(Clone, Copy)]
 pub struct BadgerKartSession {
@@ -278,10 +345,10 @@ pub struct BadgerKartSession {
     race_class: RaceClass,
     races_completed: u8,
     track: TrackMap,
-    karts: [Kart; MAX_PLAYERS],
+    karts: [Kart; MAX_RACERS],
     hazards: [Option<Hazard>; MAX_HAZARDS],
     item_box_cooldowns: [u16; MAX_ITEM_BOXES],
-    next_finish_order: u8,
+    finish_gate: FinishGate,
     bump_sfx_cooldown: u8,
     lightning_flash_ticks: u8,
     celebration_ticks: u8,
@@ -304,7 +371,7 @@ impl Default for BadgerKartSession {
 }
 
 impl BadgerKartSession {
-    /// Creates a new English session with 0 connected gamepads (P1 Keyboard + 3 CPU).
+    /// Creates a new English session with 0 connected gamepads (P1 Keyboard + 7 CPU).
     #[must_use]
     pub fn new() -> Self {
         Self::with_language_and_gamepads(LanguageTag::EN, 0)
@@ -320,13 +387,8 @@ impl BadgerKartSession {
             PlayerSelectSlot::new(i as u8, controllers[i], RacerLoadout::default_for_slot(i))
         });
         let karts = core::array::from_fn(|i| {
-            Kart::on_grid_with_loadout(
-                i as u8,
-                controllers[i],
-                select_slots[i].loadout(),
-                &track,
-                0,
-            )
+            let loadout = Self::slot_loadout(&select_slots, i);
+            Kart::on_grid_with_loadout(i as u8, controllers[i], loadout, &track, 0)
         });
         let mut session = Self {
             language,
@@ -339,7 +401,7 @@ impl BadgerKartSession {
             karts,
             hazards: [None; MAX_HAZARDS],
             item_box_cooldowns: [0; MAX_ITEM_BOXES],
-            next_finish_order: 1,
+            finish_gate: FinishGate::new(),
             bump_sfx_cooldown: 0,
             lightning_flash_ticks: 0,
             celebration_ticks: 0,
@@ -408,7 +470,7 @@ impl BadgerKartSession {
     }
 
     #[must_use]
-    pub const fn karts(&self) -> &[Kart; MAX_PLAYERS] {
+    pub const fn karts(&self) -> &[Kart; MAX_RACERS] {
         &self.karts
     }
 
@@ -451,17 +513,17 @@ impl BadgerKartSession {
             .count() as u8
     }
 
-    /// Returns 1-based live race placement (`1..=4`) for each kart slot `0..4`.
+    /// Returns 1-based live race placement (`1..=8`) for each kart slot `0..8`.
     #[must_use]
-    pub fn live_ranks(&self) -> [u8; MAX_PLAYERS] {
-        let mut progress = [0i32; MAX_PLAYERS];
+    pub fn live_ranks(&self) -> [u8; MAX_RACERS] {
+        let mut progress = [0i32; MAX_RACERS];
         for (i, k) in self.karts.iter().enumerate() {
-            progress[i] = k.race_progress(&self.track);
+            progress[i] = k.race_progress();
         }
-        let mut ranks = [1u8; MAX_PLAYERS];
-        for i in 0..MAX_PLAYERS {
+        let mut ranks = [1u8; MAX_RACERS];
+        for i in 0..MAX_RACERS {
             let mut rank = 1u8;
-            for j in 0..MAX_PLAYERS {
+            for j in 0..MAX_RACERS {
                 if progress[j] > progress[i] || (progress[j] == progress[i] && j < i) {
                     rank += 1;
                 }
@@ -591,6 +653,7 @@ impl BadgerKartSession {
         .with_lightning_flash(self.lightning_flash_ticks)
         .with_celebration(celebration)
         .with_new_record(self.new_record_ticks)
+        .with_finish_countdown(self.finish_gate.countdown_secs())
     }
 
     fn scene(&self) -> RaceScene<'_> {
@@ -602,6 +665,12 @@ impl BadgerKartSession {
         self.sprite_cache = self.build_scene_uncached().build_sprite_cache();
     }
 
+    fn slot_loadout(select_slots: &[PlayerSelectSlot; MAX_PLAYERS], slot: usize) -> RacerLoadout {
+        select_slots
+            .get(slot)
+            .map_or_else(|| RacerLoadout::default_for_slot(slot), |s| s.loadout())
+    }
+
     fn reset_grid(&mut self, keep_cup_points: bool) {
         let controllers = self.pads.assignments();
         for (idx, kart) in self.karts.iter_mut().enumerate() {
@@ -610,17 +679,13 @@ impl BadgerKartSession {
             } else {
                 0
             };
-            *kart = Kart::on_grid_with_loadout(
-                idx as u8,
-                controllers[idx],
-                self.select_slots[idx].loadout(),
-                &self.track,
-                pts,
-            );
+            let loadout = Self::slot_loadout(&self.select_slots, idx);
+            *kart =
+                Kart::on_grid_with_loadout(idx as u8, controllers[idx], loadout, &self.track, pts);
         }
         self.hazards = [None; MAX_HAZARDS];
         self.item_box_cooldowns = [0; MAX_ITEM_BOXES];
-        self.next_finish_order = 1;
+        self.finish_gate = FinishGate::new();
         self.lightning_flash_ticks = 0;
         self.celebration_ticks = 0;
         self.new_record_ticks = 0;
@@ -671,9 +736,14 @@ impl BadgerKartSession {
         }
 
         let cpu = WaypointDriver::new(&self.karts, &self.hazards, &self.track, self.clock.tick);
-        let mut inputs = [KartInput::default(); MAX_PLAYERS];
-        let mut paces = [RacePace::STANDARD; MAX_PLAYERS];
+        let mut inputs = [KartInput::default(); MAX_RACERS];
+        let mut paces = [RacePace::STANDARD; MAX_RACERS];
         for (slot, inp) in inputs.iter_mut().enumerate() {
+            if self.karts[slot].finished() {
+                paces[slot] = RacePace::STANDARD;
+                *inp = cpu.drive(slot);
+                continue;
+            }
             *inp = match self.karts[slot].controller() {
                 ControllerKind::Gamepad(pad) => self.pads.kart_input(usize::from(pad)),
                 ControllerKind::Keyboard => self.keys.sample_and_clear_item(),
@@ -685,16 +755,13 @@ impl BadgerKartSession {
         }
 
         for (slot, &inp) in inputs.iter().enumerate() {
-            if inp.use_item() && self.karts[slot].held_item() != ItemKind::None {
+            if !self.karts[slot].finished()
+                && inp.use_item()
+                && self.karts[slot].held_item() != ItemKind::None
+            {
                 self.fire_item(slot);
             }
-            let ev = self.karts[slot].step(
-                inp,
-                &self.track,
-                self.race_class,
-                paces[slot],
-                &mut self.next_finish_order,
-            );
+            let ev = self.karts[slot].step(inp, &self.track, self.race_class, paces[slot]);
             if slot == 0 {
                 if ev.hopped {
                     self.synth.play(KartSfx::Hop);
@@ -702,18 +769,27 @@ impl BadgerKartSession {
                 if ev.mini_turbo || ev.boost_pad {
                     self.synth.play(KartSfx::Boost);
                 }
-                if ev.lap_completed {
-                    self.synth.play(KartSfx::LapFanfare);
-                    self.record_p1_lap_time();
-                    self.celebration_ticks = 90;
+            }
+            match ev.lap_event {
+                LapEvent::None => {}
+                LapEvent::LapCompleted => {
+                    if slot == 0 {
+                        self.synth.play(KartSfx::LapFanfare);
+                        self.record_p1_lap_time();
+                        self.celebration_ticks = 90;
+                    }
                 }
-                if ev.finished {
-                    self.synth.play(KartSfx::FinishFanfare);
-                    self.record_p1_lap_time();
-                    self.celebration_ticks = 90;
+                LapEvent::CrossedFinish => {
+                    let place = self.finish_gate.claim_place();
+                    self.karts[slot].mark_finished(place);
+                    if self.karts[slot].controller().is_human() {
+                        self.synth.play(KartSfx::FinishFanfare);
+                        self.celebration_ticks = 90;
+                        if slot == 0 {
+                            self.record_p1_lap_time();
+                        }
+                    }
                 }
-            } else if ev.finished && self.karts[slot].controller().is_human() {
-                self.celebration_ticks = 90;
             }
         }
 
@@ -728,12 +804,17 @@ impl BadgerKartSession {
             true,
         );
 
-        if self
+        let human_total = self
             .karts
             .iter()
             .filter(|k| k.controller().is_human())
-            .all(Kart::finished)
-        {
+            .count();
+        let human_finished = self
+            .karts
+            .iter()
+            .filter(|k| k.controller().is_human() && k.finished())
+            .count();
+        if self.finish_gate.step(human_finished, human_total) == FinishVerdict::Concluded {
             self.conclude_race();
         }
     }
@@ -754,7 +835,7 @@ impl BadgerKartSession {
 
     fn resolve_kart_bumps(&mut self) {
         let mut p0_bumped = false;
-        for i in 0..MAX_PLAYERS {
+        for i in 0..MAX_RACERS {
             let (left, right) = self.karts.split_at_mut(i + 1);
             for other in right {
                 if left[i].resolve_bump_with(other, &self.track) && i == 0 {
@@ -770,7 +851,7 @@ impl BadgerKartSession {
 
     fn collect_item_boxes(&mut self) {
         let ranks = self.live_ranks();
-        for slot in 0..MAX_PLAYERS {
+        for slot in 0..MAX_RACERS {
             if self.karts[slot].held_item() != ItemKind::None {
                 continue;
             }
@@ -925,14 +1006,14 @@ impl BadgerKartSession {
 
     fn roll_item_for_rank(&mut self, rank: u8) -> ItemKind {
         const TABLES: [&[(u32, ItemKind)]; 4] = [
-            // 1st place: defensive items + occasional feather/boost
+            // 1st: defensive items + occasional feather/boost
             &[
                 (42, ItemKind::Banana),
                 (70, ItemKind::BadgerShell),
                 (86, ItemKind::Feather),
                 (100, ItemKind::TurboBerry),
             ],
-            // 2nd place: balanced offense & utility
+            // 2nd–3rd: balanced offense & utility
             &[
                 (24, ItemKind::RedShell),
                 (46, ItemKind::TurboBerry),
@@ -941,7 +1022,7 @@ impl BadgerKartSession {
                 (90, ItemKind::Feather),
                 (100, ItemKind::Ghost),
             ],
-            // 3rd place: strong catch-up items
+            // 4th–5th: strong catch-up items
             &[
                 (24, ItemKind::RedShell),
                 (44, ItemKind::TurboBerry),
@@ -951,7 +1032,7 @@ impl BadgerKartSession {
                 (94, ItemKind::BadgerShell),
                 (100, ItemKind::Lightning),
             ],
-            // 4th place: classic Super Mario Kart comeback power-ups
+            // 6th–8th: classic Super Mario Kart comeback power-ups
             &[
                 (26, ItemKind::SuperStar),
                 (46, ItemKind::Lightning),
@@ -961,7 +1042,8 @@ impl BadgerKartSession {
                 (100, ItemKind::Feather),
             ],
         ];
-        let table = TABLES[usize::from(rank.saturating_sub(1)).min(TABLES.len() - 1)];
+        let tier = usize::from(rank / 2).min(TABLES.len() - 1);
+        let table = TABLES[tier];
         let roll = self.rng.next_bounded(100);
         for &(cutoff, item) in table {
             if roll < cutoff {
@@ -975,7 +1057,7 @@ impl BadgerKartSession {
         let ranks = self.live_ranks();
         let mut winner = 0u8;
         for (slot, &rank) in ranks.iter().enumerate() {
-            let pts = CUP_POINTS[usize::from(rank.saturating_sub(1)).min(MAX_PLAYERS - 1)];
+            let pts = CUP_POINTS[usize::from(rank.saturating_sub(1)).min(MAX_RACERS - 1)];
             self.karts[slot].award_cup_points(pts);
             if rank == 1 {
                 winner = slot as u8;
@@ -986,7 +1068,7 @@ impl BadgerKartSession {
 
         if self.races_completed >= 4 {
             let mut champ = 0usize;
-            for i in 1..MAX_PLAYERS {
+            for i in 1..MAX_RACERS {
                 if self.karts[i].cup_points() > self.karts[champ].cup_points() {
                     champ = i;
                 }
@@ -1440,7 +1522,9 @@ impl ArcadeGame for BadgerKartSession {
             let controllers = self.pads.assignments();
             for (idx, kart) in self.karts.iter_mut().enumerate() {
                 kart.reassign_controller(controllers[idx]);
-                self.select_slots[idx].sync_controller(controllers[idx]);
+                if let Some(slot) = self.select_slots.get_mut(idx) {
+                    slot.sync_controller(controllers[idx]);
+                }
             }
             self.refresh_sprite_cache();
         }
@@ -1500,8 +1584,9 @@ mod tests {
         let p0y = game.karts[0].y_texel();
         move_kart_to(&mut game.karts[1], p0x + 42, p0y - 18);
         // Move other karts far away so rival 1 is the nearest target.
-        move_kart_to(&mut game.karts[2], p0x - 200, p0y - 200);
-        move_kart_to(&mut game.karts[3], p0x - 220, p0y - 200);
+        for (idx, kart) in game.karts.iter_mut().enumerate().skip(2) {
+            move_kart_to(kart, p0x - 200 - (idx as i32) * 10, p0y - 200);
+        }
 
         game.karts[0].collect_item(ItemKind::RedShell);
         game.fire_item(0);
@@ -1598,14 +1683,12 @@ mod tests {
         game.fire_item(0);
 
         // Advance 3 ticks so the kart climbs well above the hazard-clear altitude.
-        let mut order = 1;
         for _ in 0..3 {
             game.karts[0].step(
                 KartInput::new(0, true, false, false, false),
                 &game.track,
                 game.race_class,
                 RacePace::STANDARD,
-                &mut order,
             );
         }
         assert!(

@@ -33,7 +33,7 @@ pub use engine::{
 pub use entity::{
     racer_outfit, ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, KartVariant,
     RaceClass, RacerCharacter, RacerLoadout, RacerStats, CUP_POINTS, MAX_HAZARDS, MAX_PLAYERS,
-    TOTAL_LAPS,
+    MAX_RACERS, TOTAL_LAPS,
 };
 pub use mode7::BADGER_KART_SURFACE_ID;
 pub use select::{PlayerSelectSlot, SelectRow};
@@ -57,23 +57,31 @@ mod tests {
     #[test]
     fn assigns_up_to_four_gamepads_and_fills_remaining_slots_with_cpu() {
         let s0 = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0000);
+        assert_eq!(s0.karts().len(), MAX_RACERS);
         assert_eq!(s0.karts()[0].controller(), ControllerKind::Keyboard);
-        assert_eq!(s0.karts()[1].controller(), ControllerKind::Cpu);
+        for slot in 1..MAX_RACERS {
+            assert_eq!(s0.karts()[slot].controller(), ControllerKind::Cpu);
+        }
         assert_eq!(s0.human_player_count(), 1);
 
         let s2 = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0011);
         assert_eq!(s2.karts()[0].controller(), ControllerKind::Gamepad(0));
         assert_eq!(s2.karts()[1].controller(), ControllerKind::Gamepad(1));
-        assert_eq!(s2.karts()[2].controller(), ControllerKind::Cpu);
+        for slot in 2..MAX_RACERS {
+            assert_eq!(s2.karts()[slot].controller(), ControllerKind::Cpu);
+        }
         assert_eq!(s2.human_player_count(), 2);
 
         let s4 = BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, 0b1111);
         assert_eq!(s4.human_player_count(), 4);
-        for pad in 0..4 {
+        for pad in 0..MAX_PLAYERS {
             assert_eq!(
                 s4.karts()[pad].controller(),
                 ControllerKind::Gamepad(pad as u8)
             );
+        }
+        for slot in MAX_PLAYERS..MAX_RACERS {
+            assert_eq!(s4.karts()[slot].controller(), ControllerKind::Cpu);
         }
     }
 
@@ -101,7 +109,7 @@ mod tests {
                     "{id:?} spectator stand must sit strictly on offroad"
                 );
             }
-            for slot in 0..MAX_PLAYERS {
+            for slot in 0..MAX_RACERS {
                 let (x_q8, y_q8, _) = map.start_grid_pose(slot);
                 let tile = map.tile_at_texel(x_q8 >> math::POS_SHIFT, y_q8 >> math::POS_SHIFT);
                 assert!(

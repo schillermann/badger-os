@@ -4,8 +4,8 @@
 use badger_compositor::Color;
 
 use crate::entity::{
-    racer_outfit, Hazard, HazardKind, ItemKind, Kart, KartVariant, RacerCharacter, MAX_HAZARDS,
-    MAX_PLAYERS, TOTAL_LAPS,
+    racer_outfit, Hazard, HazardKind, ItemKind, Kart, KartVariant, LapStatus, RacerCharacter,
+    MAX_HAZARDS, MAX_RACERS, TOTAL_LAPS,
 };
 use crate::math::{angle_diff_i8, cos_q10_fine, sin_q10_fine, POS_SHIFT, TRIG_SHIFT};
 use crate::track::{
@@ -17,7 +17,7 @@ use crate::track::{
 pub const BADGER_KART_SURFACE_ID: u32 = 0x424B_5254;
 
 const DIVIDER_COLOR: Color = Color::rgb(18, 22, 36);
-const MAX_VISIBLE_SPRITES: usize = 48;
+const MAX_VISIBLE_SPRITES: usize = 56;
 /// Distance in world texels between the trailing Mode-7 camera and the player's kart.
 ///
 /// Chosen together with `CAMERA_HEIGHT_TEXELS` so the player's world position projects to
@@ -43,8 +43,8 @@ const SPECTATOR_BASE_H: i32 = 18;
 #[derive(Clone, Copy)]
 pub struct RaceScene<'a> {
     track: &'a TrackMap,
-    karts: &'a [Kart; MAX_PLAYERS],
-    ranks: [u8; MAX_PLAYERS],
+    karts: &'a [Kart; MAX_RACERS],
+    ranks: [u8; MAX_RACERS],
     hazards: &'a [Option<Hazard>; MAX_HAZARDS],
     item_box_cooldowns: &'a [u16; MAX_ITEM_BOXES],
     tick: u32,
@@ -53,6 +53,7 @@ pub struct RaceScene<'a> {
     lightning_flash: u8,
     celebration_ticks: u8,
     new_record_ticks: u8,
+    finish_countdown_secs: Option<u8>,
     sprite_cache: Option<&'a FrameSpriteCache>,
 }
 
@@ -62,8 +63,8 @@ impl<'a> RaceScene<'a> {
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
         track: &'a TrackMap,
-        karts: &'a [Kart; MAX_PLAYERS],
-        ranks: [u8; MAX_PLAYERS],
+        karts: &'a [Kart; MAX_RACERS],
+        ranks: [u8; MAX_RACERS],
         hazards: &'a [Option<Hazard>; MAX_HAZARDS],
         item_box_cooldowns: &'a [u16; MAX_ITEM_BOXES],
         tick: u32,
@@ -82,6 +83,7 @@ impl<'a> RaceScene<'a> {
             lightning_flash: 0,
             celebration_ticks: 0,
             new_record_ticks: 0,
+            finish_countdown_secs: None,
             sprite_cache: None,
         }
     }
@@ -101,6 +103,12 @@ impl<'a> RaceScene<'a> {
     #[must_use]
     pub const fn with_new_record(mut self, ticks: u8) -> Self {
         self.new_record_ticks = ticks;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_finish_countdown(mut self, secs: Option<u8>) -> Self {
+        self.finish_countdown_secs = secs;
         self
     }
 
@@ -178,7 +186,7 @@ impl TrackMinimap {
     fn draw_row(
         self,
         track: &TrackMap,
-        karts: &[Kart; MAX_PLAYERS],
+        karts: &[Kart; MAX_RACERS],
         x_start: u32,
         y: u32,
         dst: &mut [Color],
@@ -209,7 +217,7 @@ impl TrackMinimap {
     fn pixel_color(
         self,
         track: &TrackMap,
-        dots: &[MinimapDot; MAX_PLAYERS],
+        dots: &[MinimapDot; MAX_RACERS],
         lx: i32,
         ly: i32,
     ) -> Option<Color> {
@@ -980,16 +988,21 @@ impl<'a> RaceScene<'a> {
         if (4..14).contains(&local_y) {
             draw_hud_pill_row(local_x0, local_y, pill_x, 4, pill_w, 10, dst);
             draw_digit_row(local_x0, local_y, pill_x + 3, 6, rank, rank_color, dst);
-            // Tiny 'L' + lap number.
-            draw_lap_badge_row(
-                local_x0,
-                local_y,
-                pill_x + 16,
-                6,
-                kart.lap(),
-                TOTAL_LAPS,
-                dst,
-            );
+            match kart.lap_status() {
+                LapStatus::Racing { lap } => {
+                    draw_lap_badge_row(local_x0, local_y, pill_x + 16, 6, lap, TOTAL_LAPS, dst);
+                }
+                LapStatus::Finished { .. } => {
+                    draw_finish_badge_row(local_x0, local_y, pill_x + 18, 6, dst);
+                }
+            }
+        }
+
+        // Multiplayer finish countdown pill below the rank/lap pill for racers still on track.
+        if let Some(secs) = self.finish_countdown_secs {
+            if !kart.finished() && (16..24).contains(&local_y) {
+                draw_finish_countdown_row(local_x0, local_y, pill_x, 16, secs, dst);
+            }
         }
 
         // Brief "REC!" gold badge beneath P1's rank/lap pill when a new best lap record is set.
@@ -1114,7 +1127,7 @@ impl<'a> RaceScene<'a> {
             let left_x = spr.sx - spr.half_w;
             match spr.kind {
                 SpriteKind::Kart(slot) => {
-                    let slot_idx = usize::from(slot) % MAX_PLAYERS;
+                    let slot_idx = usize::from(slot) % MAX_RACERS;
                     let is_player = slot_idx == cam.vp.kart_slot;
                     let sprite = KartSprite::for_camera(
                         &self.karts[slot_idx],
@@ -1808,17 +1821,22 @@ fn draw_digit_row(
     color: Color,
     dst: &mut [Color],
 ) {
-    const DIGITS: [[u8; 5]; 5] = [
+    const DIGITS: [[u8; 5]; 10] = [
         [0b111, 0b101, 0b101, 0b101, 0b111], // 0
         [0b010, 0b110, 0b010, 0b010, 0b111], // 1
         [0b111, 0b001, 0b111, 0b100, 0b111], // 2
         [0b111, 0b001, 0b111, 0b001, 0b111], // 3
         [0b101, 0b101, 0b111, 0b001, 0b001], // 4
+        [0b111, 0b100, 0b111, 0b001, 0b111], // 5
+        [0b111, 0b100, 0b111, 0b101, 0b111], // 6
+        [0b111, 0b001, 0b001, 0b010, 0b010], // 7
+        [0b111, 0b101, 0b111, 0b101, 0b111], // 8
+        [0b111, 0b101, 0b111, 0b001, 0b111], // 9
     ];
     if local_y < y || local_y >= y + 5 {
         return;
     }
-    let row_bits = DIGITS[usize::from(digit.min(4))][(local_y - y) as usize];
+    let row_bits = DIGITS[usize::from(digit.min(9))][(local_y - y) as usize];
     for col in 0..3u32 {
         if ((row_bits >> (2 - col)) & 1) != 0 {
             let px = x + col;
@@ -1862,6 +1880,68 @@ fn draw_lap_badge_row(
     }
     draw_digit_row(local_x0, local_y, x + 5, y, lap, white, dst);
     draw_digit_row(local_x0, local_y, x + 13, y, total, white, dst);
+}
+
+fn draw_finish_badge_row(local_x0: u32, local_y: u32, x: u32, y: u32, dst: &mut [Color]) {
+    const GLYPHS: [[u8; 5]; 3] = [
+        [0b111, 0b100, 0b110, 0b100, 0b100], // F
+        [0b111, 0b010, 0b010, 0b010, 0b111], // I
+        [0b101, 0b111, 0b111, 0b101, 0b101], // N
+    ];
+    if local_y < y || local_y >= y + 5 {
+        return;
+    }
+    let row = (local_y - y) as usize;
+    let gold = Color::rgb(255, 224, 68);
+    let x_end = local_x0 + dst.len() as u32;
+    for (g_idx, glyph) in GLYPHS.iter().enumerate() {
+        let gx = x + (g_idx as u32) * 5;
+        let bits = glyph[row];
+        for col in 0..3u32 {
+            if ((bits >> (2 - col)) & 1) != 0 {
+                let px = gx + col;
+                if px >= local_x0 && px < x_end {
+                    dst[(px - local_x0) as usize] = gold;
+                }
+            }
+        }
+    }
+}
+
+fn draw_finish_countdown_row(
+    local_x0: u32,
+    local_y: u32,
+    x: u32,
+    y: u32,
+    secs: u8,
+    dst: &mut [Color],
+) {
+    const S_GLYPH: [u8; 5] = [0b011, 0b100, 0b010, 0b001, 0b110];
+    let badge_w = 20u32;
+    draw_hud_pill_row(local_x0, local_y, x, y, badge_w, 8, dst);
+    if local_y < y + 1 || local_y >= y + 6 {
+        return;
+    }
+    let clamped = secs.min(99);
+    let tens = clamped / 10;
+    let ones = clamped % 10;
+    let color = if clamped <= 10 {
+        Color::rgb(255, 84, 72)
+    } else {
+        Color::rgb(255, 206, 64)
+    };
+    draw_digit_row(local_x0, local_y, x + 3, y + 1, tens, color, dst);
+    draw_digit_row(local_x0, local_y, x + 8, y + 1, ones, color, dst);
+    let row = (local_y - (y + 1)) as usize;
+    let x_end = local_x0 + dst.len() as u32;
+    for col in 0..3u32 {
+        if ((S_GLYPH[row] >> (2 - col)) & 1) != 0 {
+            let px = x + 13 + col;
+            if px >= local_x0 && px < x_end {
+                dst[(px - local_x0) as usize] = color;
+            }
+        }
+    }
 }
 
 /// Animated pixel-art race marshal (`24×20`) waving a red-and-white warning flag when a racer
@@ -2571,7 +2651,22 @@ const fn blend_color(a: Color, b: Color, alpha: u8) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::entity::racer_kart_colors;
+    use crate::entity::{racer_kart_colors, ControllerKind};
+
+    const TEST_RANKS: [u8; MAX_RACERS] = [1, 2, 3, 4, 5, 6, 7, 8];
+
+    fn test_karts(track: &TrackMap, human_gamepads: usize) -> [Kart; MAX_RACERS] {
+        core::array::from_fn(|i| {
+            let ctrl = if human_gamepads == 0 && i == 0 {
+                ControllerKind::Keyboard
+            } else if i < human_gamepads {
+                ControllerKind::Gamepad(i as u8)
+            } else {
+                ControllerKind::Cpu
+            };
+            Kart::on_grid(i as u8, ctrl, track, 0)
+        })
+    }
 
     #[test]
     fn held_item_sprite_renders_distinct_silhouettes_and_empty_slot() {
@@ -2618,21 +2713,14 @@ mod tests {
 
     #[test]
     fn held_item_trails_behind_kart_in_all_viewports_without_top_right_hud_box() {
-        use crate::entity::ControllerKind;
         use crate::track::TrackId;
 
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let base_karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let base_karts = test_karts(&track, 0);
         let hazards = [None; MAX_HAZARDS];
         let cds = [0u16; MAX_ITEM_BOXES];
 
-        let empty_scene =
-            RaceScene::new(&track, &base_karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+        let empty_scene = RaceScene::new(&track, &base_karts, TEST_RANKS, &hazards, &cds, 0, 0, 1);
         let vp_1p = Viewport {
             x: 0,
             y: 0,
@@ -2656,7 +2744,7 @@ mod tests {
         let mut karts = base_karts;
         karts[0].collect_item(ItemKind::TurboBerry);
         karts[1].collect_item(ItemKind::Banana);
-        let held_scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+        let held_scene = RaceScene::new(&track, &karts, TEST_RANKS, &hazards, &cds, 0, 0, 1);
 
         // Top-right corner must remain clean sky/background (no HUD item box).
         let mut held_top_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
@@ -2725,17 +2813,11 @@ mod tests {
 
     #[test]
     fn rival_side_by_side_matches_player_kart_scale_and_baseline() {
-        use crate::entity::ControllerKind;
         use crate::math::POS_SHIFT;
         use crate::track::TrackId;
 
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let mut karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let mut karts = test_karts(&track, 0);
         // Place rival 1 exactly side-by-side with player 0 (same forward, 16 texels lateral).
         let ang = karts[0].angle_q8();
         let cos_a = cos_q10_fine(ang);
@@ -2751,7 +2833,7 @@ mod tests {
 
         let hazards = [None; MAX_HAZARDS];
         let cds = [0u16; MAX_ITEM_BOXES];
-        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+        let scene = RaceScene::new(&track, &karts, TEST_RANKS, &hazards, &cds, 0, 0, 1);
 
         let vp = Viewport {
             x: 0,
@@ -2826,17 +2908,11 @@ mod tests {
 
     #[test]
     fn rival_behind_player_is_sorted_in_front_of_player_kart() {
-        use crate::entity::ControllerKind;
         use crate::math::POS_SHIFT;
         use crate::track::TrackId;
 
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let mut karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let mut karts = test_karts(&track, 0);
         // Move rival 1 to 6 texels directly behind player 0 (between camera and player).
         let ang = karts[0].angle_q8();
         let cos_a = cos_q10_fine(ang);
@@ -2850,7 +2926,7 @@ mod tests {
 
         let hazards = [None; MAX_HAZARDS];
         let cds = [0u16; MAX_ITEM_BOXES];
-        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+        let scene = RaceScene::new(&track, &karts, TEST_RANKS, &hazards, &cds, 0, 0, 1);
 
         // At row y=150 (lower center where both karts overlap), rival 1 (blue) is closer to
         // camera than player 0 (red), so rival 1's body color must occlude player 0's body.
@@ -2905,41 +2981,23 @@ mod tests {
 
     #[test]
     fn wrong_way_marshal_renders_only_in_wrong_way_player_viewport() {
-        use crate::entity::{ControllerKind, KartInput, RaceClass, RacePace};
+        use crate::entity::{KartInput, RaceClass, RacePace};
         use crate::track::TrackId;
 
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let mut karts = [
-            Kart::on_grid(0, ControllerKind::Gamepad(0), &track, 0),
-            Kart::on_grid(1, ControllerKind::Gamepad(1), &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
-        let mut finish_order = 1u8;
+        let mut karts = test_karts(&track, 2);
         let reverse = KartInput::new(0, false, true, false, false);
         let forward = KartInput::new(0, true, false, false, false);
         for _ in 0..20 {
-            karts[0].step(
-                reverse,
-                &track,
-                RaceClass::Cc100,
-                RacePace::STANDARD,
-                &mut finish_order,
-            );
-            karts[1].step(
-                forward,
-                &track,
-                RaceClass::Cc100,
-                RacePace::STANDARD,
-                &mut finish_order,
-            );
+            karts[0].step(reverse, &track, RaceClass::Cc100, RacePace::STANDARD);
+            karts[1].step(forward, &track, RaceClass::Cc100, RacePace::STANDARD);
         }
         assert!(karts[0].is_wrong_way());
         assert!(!karts[1].is_wrong_way());
 
         let hazards = [None; MAX_HAZARDS];
         let cds = [0u16; MAX_ITEM_BOXES];
-        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 5, 0, 2);
+        let scene = RaceScene::new(&track, &karts, TEST_RANKS, &hazards, &cds, 5, 0, 2);
 
         let vest_yellow = Color::rgb(252, 206, 36);
         let flag_red = Color::rgb(236, 40, 46);
@@ -2972,29 +3030,17 @@ mod tests {
 
     #[test]
     fn banana_hazard_renders_visibly_ahead_of_player_kart_until_impact() {
-        use crate::entity::{ControllerKind, KartInput, RaceClass, RacePace};
+        use crate::entity::{KartInput, RaceClass, RacePace};
         use crate::track::TrackId;
 
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let karts = test_karts(&track, 0);
 
         // Drive a temporary clone forward so its dropped banana lands ~10 texels ahead of P0.
         let mut ahead = karts[0];
-        let mut finish_order = 1u8;
         let throttle = KartInput::new(0, true, false, false, false);
         for _ in 0..24 {
-            ahead.step(
-                throttle,
-                &track,
-                RaceClass::Cc100,
-                RacePace::STANDARD,
-                &mut finish_order,
-            );
+            ahead.step(throttle, &track, RaceClass::Cc100, RacePace::STANDARD);
         }
         let mut banana = Hazard::dropped_banana(&ahead);
         while !banana.is_active() {
@@ -3004,7 +3050,7 @@ mod tests {
         hazards[0] = Some(banana);
         let cds = [0u16; MAX_ITEM_BOXES];
 
-        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 10, 0, 1);
+        let scene = RaceScene::new(&track, &karts, TEST_RANKS, &hazards, &cds, 10, 0, 1);
         let vp = Viewport {
             x: 0,
             y: 0,
@@ -3057,7 +3103,6 @@ mod tests {
 
     #[test]
     fn shared_minimap_renders_in_1p_2p_and_4p_with_expected_placement() {
-        use crate::entity::ControllerKind;
         use crate::track::TrackId;
 
         let track = TrackMap::generate(TrackId::BadgerCircuit);
@@ -3093,43 +3138,11 @@ mod tests {
         );
 
         for (human_count, rect) in [(1u8, r1), (2u8, r2), (4u8, r4)] {
-            let karts = [
-                Kart::on_grid(0, ControllerKind::Gamepad(0), &track, 0),
-                Kart::on_grid(
-                    1,
-                    if human_count >= 2 {
-                        ControllerKind::Gamepad(1)
-                    } else {
-                        ControllerKind::Cpu
-                    },
-                    &track,
-                    0,
-                ),
-                Kart::on_grid(
-                    2,
-                    if human_count >= 3 {
-                        ControllerKind::Gamepad(2)
-                    } else {
-                        ControllerKind::Cpu
-                    },
-                    &track,
-                    0,
-                ),
-                Kart::on_grid(
-                    3,
-                    if human_count >= 4 {
-                        ControllerKind::Gamepad(3)
-                    } else {
-                        ControllerKind::Cpu
-                    },
-                    &track,
-                    0,
-                ),
-            ];
+            let karts = test_karts(&track, usize::from(human_count));
             let scene = RaceScene::new(
                 &track,
                 &karts,
-                [1, 2, 3, 4],
+                TEST_RANKS,
                 &hazards,
                 &cds,
                 0,
@@ -3171,19 +3184,13 @@ mod tests {
 
     #[test]
     fn four_player_hud_pills_mirror_right_column_away_from_centered_minimap() {
-        use crate::entity::ControllerKind;
         use crate::track::TrackId;
 
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let karts = [
-            Kart::on_grid(0, ControllerKind::Gamepad(0), &track, 0),
-            Kart::on_grid(1, ControllerKind::Gamepad(1), &track, 0),
-            Kart::on_grid(2, ControllerKind::Gamepad(2), &track, 0),
-            Kart::on_grid(3, ControllerKind::Gamepad(3), &track, 0),
-        ];
+        let karts = test_karts(&track, 4);
         let hazards = [None; MAX_HAZARDS];
         let cds = [0u16; MAX_ITEM_BOXES];
-        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 4);
+        let scene = RaceScene::new(&track, &karts, TEST_RANKS, &hazards, &cds, 0, 0, 4);
 
         // P4 viewport starts at (161, 91), w=159. Its HUD pill (w=48) is mirrored to top-right:
         // local_x = 159 - 52 = 107 -> global x = 268..316, rank digit at y = 97..102.
@@ -3211,19 +3218,13 @@ mod tests {
 
     #[test]
     fn finish_gantry_and_cheering_spectators_render_on_start_straight() {
-        use crate::entity::ControllerKind;
         use crate::track::TrackId;
 
         let track = TrackMap::generate(TrackId::BadgerCircuit);
-        let karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let karts = test_karts(&track, 0);
         let hazards = [None; MAX_HAZARDS];
         let cds = [0u16; MAX_ITEM_BOXES];
-        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+        let scene = RaceScene::new(&track, &karts, TEST_RANKS, &hazards, &cds, 0, 0, 1);
 
         let vp = Viewport {
             x: 0,
@@ -3329,16 +3330,10 @@ mod tests {
 
     #[test]
     fn gantry_countdown_lights_confetti_and_boost_speedlines_render() {
-        use crate::entity::ControllerKind;
         use crate::track::TrackId;
 
         let track = TrackMap::generate(TrackId::FrostLake);
-        let karts = [
-            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
-            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
-            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
-        ];
+        let karts = test_karts(&track, 0);
         let hazards = [None; MAX_HAZARDS];
         let cds = [0u16; MAX_ITEM_BOXES];
 
@@ -3355,13 +3350,12 @@ mod tests {
         );
 
         // Celebration confetti + boost speedlines must alter pixels visibly.
-        let base_scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 12, 0, 1);
+        let base_scene = RaceScene::new(&track, &karts, TEST_RANKS, &hazards, &cds, 12, 0, 1);
         let mut boost_karts = karts;
         boost_karts[0].trigger_boost(20);
-        let hype_scene =
-            RaceScene::new(&track, &boost_karts, [1, 2, 3, 4], &hazards, &cds, 12, 0, 1)
-                .with_celebration(60)
-                .with_new_record(60);
+        let hype_scene = RaceScene::new(&track, &boost_karts, TEST_RANKS, &hazards, &cds, 12, 0, 1)
+            .with_celebration(60)
+            .with_new_record(60);
 
         let mut base_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
         let mut hype_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
