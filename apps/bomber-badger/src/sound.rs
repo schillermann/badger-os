@@ -108,6 +108,189 @@ impl SfxKind {
     }
 }
 
+/// 24-bit fixed-point phase accumulator for clean integer oscillators at 48 kHz.
+#[derive(Clone, Copy, Debug)]
+struct Phase(u32);
+
+impl Phase {
+    const fn zero() -> Self {
+        Self(0)
+    }
+
+    fn advance(&mut self, hz: u32) -> u32 {
+        let step = (((hz as u64) << 24) / AUDIO_SAMPLE_RATE_HZ as u64) as u32;
+        self.0 = self.0.wrapping_add(step);
+        self.0
+    }
+
+    fn sine(&mut self, hz: u32) -> i32 {
+        let p = self.advance(hz);
+        i32::from(SINE_64[((p >> 18) & 63) as usize])
+    }
+}
+
+/// 1-pole integer low-pass filter (`alpha_q12` in `0..=4096`).
+#[derive(Clone, Copy, Debug)]
+struct LowPass(i32);
+
+impl LowPass {
+    const fn zero() -> Self {
+        Self(0)
+    }
+
+    fn filter(&mut self, input: i32, alpha_q12: i32) -> i32 {
+        self.0 += ((input - self.0) * alpha_q12) >> 12;
+        self.0
+    }
+}
+
+/// Layered bomb explosion voice: pitch-dropping sine sub-bass (`145 Hz -> 34 Hz`, ~260 ms),
+/// sweeping 2-pole low-pass filtered rumble (`~1000 Hz -> ~105 Hz`, ~520 ms), and brief initial
+/// blast crack (~30 ms).
+#[derive(Clone, Copy, Debug)]
+struct ExplosionVoice {
+    elapsed: u32,
+    prng: u32,
+    sub: Phase,
+    rumble: [LowPass; 2],
+    crack: LowPass,
+}
+
+impl ExplosionVoice {
+    const fn new() -> Self {
+        Self {
+            elapsed: 0,
+            prng: 0xACE1_BEEF,
+            sub: Phase::zero(),
+            rumble: [LowPass::zero(), LowPass::zero()],
+            crack: LowPass::zero(),
+        }
+    }
+
+    fn next_sample(&mut self) -> Option<i32> {
+        if self.elapsed >= EXPLOSION_TOTAL_SAMPLES {
+            return None;
+        }
+        let elapsed = self.elapsed;
+        self.elapsed += 1;
+
+        let white = next_white_noise(&mut self.prng);
+        let rem_q10 = decay_q10(EXPLOSION_TOTAL_SAMPLES - elapsed, EXPLOSION_TOTAL_SAMPLES);
+        let curve_q10 = (rem_q10 * rem_q10) >> 10;
+
+        // 1. Cascaded 2-pole low-pass filtered rumble with downward cutoff sweep (~1000 Hz -> ~105 Hz).
+        let alpha_q12 = 55 + ((405 * curve_q10) >> 10) as i32;
+        let lp1 = self.rumble[0].filter(white, alpha_q12);
+        let lp2 = self.rumble[1].filter(lp1, alpha_q12);
+        let rumble = (lp2 * ((rem_q10 + curve_q10) >> 1) as i32) >> 10;
+
+        // 2. Pitch-dropping sine sub-bass boom (145 Hz -> 34 Hz over the first half).
+        let sub_bass = if elapsed < EXPLOSION_SUB_SAMPLES {
+            let sub_curve = quad_decay_q10(EXPLOSION_SUB_SAMPLES - elapsed, EXPLOSION_SUB_SAMPLES);
+            let sub_freq = 34 + ((111 * sub_curve) >> 10);
+            let sub_env = ((8200 * sub_curve) >> 10) as i32;
+            (self.sub.sine(sub_freq) * sub_env) >> 15
+        } else {
+            0
+        };
+
+        // 3. Brief initial blast punch (~1500 Hz 1-pole LPF, fast quadratic decay over ~30 ms).
+        let crack = if elapsed < EXPLOSION_CRACK_SAMPLES {
+            let c_curve =
+                quad_decay_q10(EXPLOSION_CRACK_SAMPLES - elapsed, EXPLOSION_CRACK_SAMPLES) as i32;
+            (self.crack.filter(white, 650) * c_curve) >> 14
+        } else {
+            0
+        };
+
+        let mixed = soft_clip(rumble + sub_bass + crack);
+        Some(if elapsed < EXPLOSION_ATTACK_SAMPLES {
+            ((mixed as i64 * (elapsed + 1) as i64) / EXPLOSION_ATTACK_SAMPLES as i64) as i32
+        } else {
+            mixed
+        })
+    }
+}
+
+/// Dramatic `Hurry Up` sudden-death fanfare voice: brassy 25% pulse lead climbing a 7-note
+/// minor/diminished motif into a 12 Hz vibrato climax (`294 Hz -> 831 Hz`, `1.35 s`) layered over
+/// a pounding sine sub-bass pulse.
+#[derive(Clone, Copy, Debug)]
+struct HurryUpVoice {
+    elapsed: u32,
+    lead: Phase,
+    bass: Phase,
+    lfo: Phase,
+    lead_lp: LowPass,
+}
+
+impl HurryUpVoice {
+    const fn new() -> Self {
+        Self {
+            elapsed: 0,
+            lead: Phase::zero(),
+            bass: Phase::zero(),
+            lfo: Phase::zero(),
+            lead_lp: LowPass::zero(),
+        }
+    }
+
+    fn next_sample(&mut self) -> Option<i32> {
+        if self.elapsed >= HURRY_UP_TOTAL_SAMPLES {
+            return None;
+        }
+        let elapsed = self.elapsed;
+        self.elapsed += 1;
+
+        let raw_step = (elapsed / HURRY_UP_STEP_SAMPLES) as usize;
+        let is_climax = raw_step >= HURRY_UP_NOTES.len() - 1;
+        let step_idx = raw_step.min(HURRY_UP_NOTES.len() - 1);
+        let step_start = (step_idx as u32) * HURRY_UP_STEP_SAMPLES;
+        let in_step = elapsed - step_start;
+        let step_len = if is_climax {
+            HURRY_UP_TOTAL_SAMPLES.saturating_sub(step_start).max(1)
+        } else {
+            HURRY_UP_STEP_SAMPLES
+        };
+
+        let (base_lead_hz, bass_hz) = HURRY_UP_NOTES[step_idx];
+        let lead_hz = if is_climax {
+            let vib = (self.lfo.sine(12) * 18) >> 15;
+            (base_lead_hz as i32 + vib).max(100) as u32
+        } else {
+            base_lead_hz
+        };
+
+        let env_q10: i32 = if in_step < ATTACK_SAMPLES {
+            (((in_step + 1) as u64 * 1024) / ATTACK_SAMPLES as u64) as i32
+        } else if is_climax {
+            quad_decay_q10(step_len.saturating_sub(in_step), step_len) as i32
+        } else {
+            let release_start = (step_len * 17) / 20;
+            if in_step < release_start {
+                1024 - (((in_step as u64) * 256) / release_start as u64) as i32
+            } else {
+                let rel_len = step_len.saturating_sub(release_start).max(1);
+                ((step_len.saturating_sub(in_step) as u64 * 768) / rel_len as u64) as i32
+            }
+        };
+
+        // 1. Zero-DC 25% duty pulse lead (+3 / -1) warmed by a 1-pole low-pass filter.
+        let raw_pulse = if (self.lead.advance(lead_hz) >> 22) == 0 {
+            4_800
+        } else {
+            -1_600
+        };
+        let lead = (self.lead_lp.filter(raw_pulse, 760) * env_q10) >> 10;
+
+        // 2. Pounding sine sub-bass pulse matching each dramatic step.
+        let bass_peak = if is_climax { 3_600 } else { 4_400 };
+        let bass = (((self.bass.sine(bass_hz) * bass_peak) >> 15) * env_q10) >> 10;
+
+        Some(soft_clip(lead + bass))
+    }
+}
+
 /// Active single-voice one-shot sound effect.
 #[derive(Clone, Copy, Debug)]
 enum SfxVoice {
@@ -120,23 +303,8 @@ enum SfxVoice {
         total_samples: u32,
         phase: u32,
     },
-    Explosion {
-        elapsed: u32,
-        total_samples: u32,
-        prng: u32,
-        sub_phase: u32,
-        lp1: i32,
-        lp2: i32,
-        crack_lp: i32,
-    },
-    HurryUp {
-        elapsed: u32,
-        total_samples: u32,
-        lead_phase: u32,
-        bass_phase: u32,
-        lfo_phase: u32,
-        lead_lp: i32,
-    },
+    Explosion(ExplosionVoice),
+    HurryUp(HurryUpVoice),
 }
 
 impl SfxVoice {
@@ -144,8 +312,8 @@ impl SfxVoice {
         match *self {
             Self::Silent => None,
             Self::Tone { kind, elapsed, .. } => Some((kind, elapsed)),
-            Self::Explosion { elapsed, .. } => Some((SfxKind::Explosion, elapsed)),
-            Self::HurryUp { elapsed, .. } => Some((SfxKind::HurryUp, elapsed)),
+            Self::Explosion(voice) => Some((SfxKind::Explosion, voice.elapsed)),
+            Self::HurryUp(voice) => Some((SfxKind::HurryUp, voice.elapsed)),
         }
     }
 
@@ -159,6 +327,44 @@ impl SfxVoice {
             false
         } else {
             elapsed >= cur_kind.min_retrigger_samples()
+        }
+    }
+
+    fn next_sample(&mut self) -> i32 {
+        let sample = match self {
+            Self::Silent => return 0,
+            Self::Tone {
+                freq_hz,
+                end_freq_hz,
+                elapsed,
+                total_samples,
+                phase,
+                ..
+            } => {
+                if *total_samples == 0 || *elapsed >= *total_samples {
+                    None
+                } else {
+                    let cur_freq = if *end_freq_hz >= *freq_hz {
+                        *freq_hz + ((*end_freq_hz - *freq_hz) * *elapsed) / *total_samples
+                    } else {
+                        *freq_hz - ((*freq_hz - *end_freq_hz) * *elapsed) / *total_samples
+                    };
+                    let step = (cur_freq.max(40) * 65536) / AUDIO_SAMPLE_RATE_HZ;
+                    *phase = phase.wrapping_add(step);
+                    let env = envelope(*elapsed, *total_samples, 4500);
+                    *elapsed += 1;
+                    Some(if (*phase & 0x8000) != 0 { env } else { -env })
+                }
+            }
+            Self::Explosion(voice) => voice.next_sample(),
+            Self::HurryUp(voice) => voice.next_sample(),
+        };
+        match sample {
+            Some(s) => s,
+            None => {
+                *self = Self::Silent;
+                0
+            }
         }
     }
 }
@@ -223,18 +429,9 @@ impl BomberBadgerSynth {
     /// Triggers a deep, punchy bomb explosion (pitch-dropping sub-bass boom + sweeping 2-pole
     /// low-pass filtered rumble + brief initial blast crack).
     pub fn play_explosion(&mut self) {
-        if !self.voice.can_accept(SfxKind::Explosion) {
-            return;
+        if self.voice.can_accept(SfxKind::Explosion) {
+            self.voice = SfxVoice::Explosion(ExplosionVoice::new());
         }
-        self.voice = SfxVoice::Explosion {
-            elapsed: 0,
-            total_samples: EXPLOSION_TOTAL_SAMPLES,
-            prng: 0xACE1_BEEF,
-            sub_phase: 0,
-            lp1: 0,
-            lp2: 0,
-            crack_lp: 0,
-        };
     }
 
     /// Triggers a bright rising chime on power-up pickup.
@@ -276,97 +473,8 @@ impl BomberBadgerSynth {
     /// `Hurry Up` appears (brassy 25% pulse lead climbing a diminished/minor motif + pounding
     /// sub-bass + vibrating climax hold).
     pub fn play_hurry_up(&mut self) {
-        if !self.voice.can_accept(SfxKind::HurryUp) {
-            return;
-        }
-        self.voice = SfxVoice::HurryUp {
-            elapsed: 0,
-            total_samples: HURRY_UP_TOTAL_SAMPLES,
-            lead_phase: 0,
-            bass_phase: 0,
-            lfo_phase: 0,
-            lead_lp: 0,
-        };
-    }
-
-    fn step_voice(voice: &mut SfxVoice) -> i32 {
-        match voice {
-            SfxVoice::Silent => 0,
-            SfxVoice::Tone {
-                freq_hz,
-                end_freq_hz,
-                elapsed,
-                total_samples,
-                phase,
-                ..
-            } => {
-                if *total_samples == 0 || *elapsed >= *total_samples {
-                    *voice = SfxVoice::Silent;
-                    return 0;
-                }
-                let cur_freq = if *end_freq_hz >= *freq_hz {
-                    *freq_hz + ((*end_freq_hz - *freq_hz) * *elapsed) / *total_samples
-                } else {
-                    *freq_hz - ((*freq_hz - *end_freq_hz) * *elapsed) / *total_samples
-                };
-                let step = (cur_freq.max(40) * 65536) / AUDIO_SAMPLE_RATE_HZ;
-                *phase = phase.wrapping_add(step);
-                let env = envelope(*elapsed, *total_samples, 4500);
-                *elapsed += 1;
-                if (*phase & 0x8000) != 0 {
-                    env
-                } else {
-                    -env
-                }
-            }
-            SfxVoice::Explosion {
-                elapsed,
-                total_samples,
-                prng,
-                sub_phase,
-                lp1,
-                lp2,
-                crack_lp,
-            } => {
-                if *total_samples == 0 || *elapsed >= *total_samples {
-                    *voice = SfxVoice::Silent;
-                    return 0;
-                }
-                let sample = step_explosion(
-                    *elapsed,
-                    *total_samples,
-                    prng,
-                    sub_phase,
-                    lp1,
-                    lp2,
-                    crack_lp,
-                );
-                *elapsed += 1;
-                sample
-            }
-            SfxVoice::HurryUp {
-                elapsed,
-                total_samples,
-                lead_phase,
-                bass_phase,
-                lfo_phase,
-                lead_lp,
-            } => {
-                if *total_samples == 0 || *elapsed >= *total_samples {
-                    *voice = SfxVoice::Silent;
-                    return 0;
-                }
-                let sample = step_hurry_up(
-                    *elapsed,
-                    *total_samples,
-                    lead_phase,
-                    bass_phase,
-                    lfo_phase,
-                    lead_lp,
-                );
-                *elapsed += 1;
-                sample
-            }
+        if self.voice.can_accept(SfxKind::HurryUp) {
+            self.voice = SfxVoice::HurryUp(HurryUpVoice::new());
         }
     }
 }
@@ -378,11 +486,26 @@ impl AudioSource for BomberBadgerSynth {
             return;
         }
         for frame in out.iter_mut() {
-            let sample = Self::step_voice(&mut self.voice)
+            let sample = self
+                .voice
+                .next_sample()
                 .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             *frame = [sample, sample];
         }
     }
+}
+
+const fn decay_q10(rem: u32, total: u32) -> u32 {
+    if total == 0 {
+        0
+    } else {
+        ((rem as u64 * 1024) / total as u64) as u32
+    }
+}
+
+const fn quad_decay_q10(rem: u32, total: u32) -> u32 {
+    let q = decay_q10(rem, total);
+    (q * q) >> 10
 }
 
 const fn envelope(elapsed: u32, total_samples: u32, peak: u32) -> i32 {
@@ -432,147 +555,6 @@ const fn soft_clip(sample: i32) -> i32 {
     }
 }
 
-/// Synthesizes one 48 kHz sample of a layered bomb explosion:
-/// 1. Pitch-dropping sine sub-bass boom (`145 Hz -> 36 Hz` over ~260 ms)
-/// 2. Sweeping 2-pole low-pass filtered noise rumble (`~1700 Hz -> ~135 Hz` over ~520 ms)
-/// 3. Short filtered initial blast crack (~45 ms)
-fn step_explosion(
-    elapsed: u32,
-    total_samples: u32,
-    prng: &mut u32,
-    sub_phase: &mut u32,
-    lp1: &mut i32,
-    lp2: &mut i32,
-    crack_lp: &mut i32,
-) -> i32 {
-    let white = next_white_noise(prng);
-
-    // Normalized remaining time and quadratic curve in Q10 (`[0, 1024]`).
-    let rem = total_samples - elapsed;
-    let rem_q10 = ((rem as u64 * 1024) / total_samples as u64) as u32;
-    let curve_q10 = (rem_q10 * rem_q10) >> 10;
-
-    // 1. Cascaded 2-pole low-pass filtered rumble with downward cutoff sweep (~1000 Hz -> ~105 Hz).
-    let alpha_q12 = 55 + ((405 * curve_q10) >> 10) as i32;
-    *lp1 += ((white - *lp1) * alpha_q12) >> 12;
-    *lp2 += ((*lp1 - *lp2) * alpha_q12) >> 12;
-    let rumble_env = ((rem_q10 + curve_q10) >> 1) as i32;
-    let rumble = (*lp2 * rumble_env) >> 10;
-
-    // 2. Pitch-dropping sine sub-bass boom (145 Hz -> 34 Hz over the first half).
-    let sub_bass = if elapsed < EXPLOSION_SUB_SAMPLES {
-        let sub_rem = EXPLOSION_SUB_SAMPLES - elapsed;
-        let sub_rem_q10 = ((sub_rem as u64 * 1024) / EXPLOSION_SUB_SAMPLES as u64) as u32;
-        let sub_curve_q10 = (sub_rem_q10 * sub_rem_q10) >> 10;
-        let sub_freq = 34 + ((111 * sub_curve_q10) >> 10);
-        let phase_step = (((sub_freq as u64) << 24) / AUDIO_SAMPLE_RATE_HZ as u64) as u32;
-        *sub_phase = sub_phase.wrapping_add(phase_step);
-        let idx = ((*sub_phase >> 18) & 63) as usize;
-        let sine = i32::from(SINE_64[idx]);
-        let sub_env = ((8200 * sub_curve_q10) >> 10) as i32;
-        (sine * sub_env) >> 15
-    } else {
-        0
-    };
-
-    // 3. Brief initial blast punch (~1500 Hz 1-pole LPF, fast quadratic decay over ~30 ms).
-    let crack = if elapsed < EXPLOSION_CRACK_SAMPLES {
-        *crack_lp += ((white - *crack_lp) * 650) >> 12;
-        let c_rem = EXPLOSION_CRACK_SAMPLES - elapsed;
-        let c_rem_q10 = ((c_rem as u64 * 1024) / EXPLOSION_CRACK_SAMPLES as u64) as u32;
-        let c_curve_q10 = ((c_rem_q10 * c_rem_q10) >> 10) as i32;
-        (*crack_lp * c_curve_q10) >> 14
-    } else {
-        0
-    };
-
-    let mixed = soft_clip(rumble + sub_bass + crack);
-    if elapsed < EXPLOSION_ATTACK_SAMPLES {
-        ((mixed as i64 * (elapsed + 1) as i64) / EXPLOSION_ATTACK_SAMPLES as i64) as i32
-    } else {
-        mixed
-    }
-}
-
-/// Synthesizes one 48 kHz sample of the dramatic `Hurry Up` sudden-death alarm fanfare:
-/// 1. Brassy low-pass-warmed 25% pulse lead climbing a 7-note minor/diminished motif into a
-///    vibrating climax sustain (`294 Hz -> 831 Hz` over `1.35 s`)
-/// 2. Pounding sine sub-bass pulse (`73 Hz -> 175 Hz`) reinforcing every rhythmic hit
-fn step_hurry_up(
-    elapsed: u32,
-    total_samples: u32,
-    lead_phase: &mut u32,
-    bass_phase: &mut u32,
-    lfo_phase: &mut u32,
-    lead_lp: &mut i32,
-) -> i32 {
-    let raw_step = (elapsed / HURRY_UP_STEP_SAMPLES) as usize;
-    let is_climax = raw_step >= HURRY_UP_NOTES.len() - 1;
-    let step_idx = if is_climax {
-        HURRY_UP_NOTES.len() - 1
-    } else {
-        raw_step
-    };
-    let step_start = (step_idx as u32) * HURRY_UP_STEP_SAMPLES;
-    let in_step = elapsed - step_start;
-    let step_len = if is_climax {
-        total_samples.saturating_sub(step_start).max(1)
-    } else {
-        HURRY_UP_STEP_SAMPLES
-    };
-
-    let (base_lead_hz, bass_hz) = HURRY_UP_NOTES[step_idx];
-
-    // Add 12 Hz dramatic tension vibrato (±18 Hz) on the held climax note.
-    let lead_hz = if is_climax {
-        let lfo_step = (((12u64) << 24) / AUDIO_SAMPLE_RATE_HZ as u64) as u32;
-        *lfo_phase = lfo_phase.wrapping_add(lfo_step);
-        let lfo_sin = i32::from(SINE_64[((*lfo_phase >> 18) & 63) as usize]);
-        let vib = (lfo_sin * 18) >> 15;
-        (base_lead_hz as i32 + vib).max(100) as u32
-    } else {
-        base_lead_hz
-    };
-
-    // Per-step envelope in Q10 (`[0, 1024]`): click-free attack + crisp staccato / smooth climax release.
-    let env_q10: i32 = if in_step < ATTACK_SAMPLES {
-        (((in_step + 1) as u64 * 1024) / ATTACK_SAMPLES as u64) as i32
-    } else if is_climax {
-        let rem = step_len.saturating_sub(in_step);
-        let rem_q10 = ((rem as u64 * 1024) / step_len as u64) as i32;
-        (rem_q10 * rem_q10) >> 10
-    } else {
-        let release_start = (step_len * 17) / 20;
-        if in_step < release_start {
-            1024 - (((in_step as u64) * 256) / release_start as u64) as i32
-        } else {
-            let rel_len = step_len.saturating_sub(release_start).max(1);
-            let rem = step_len.saturating_sub(in_step);
-            ((rem as u64 * 768) / rel_len as u64) as i32
-        }
-    };
-
-    // 1. Zero-DC 25% duty pulse lead (+3 / -1) smoothed by a warm 1-pole low-pass filter.
-    let lead_step = (((lead_hz as u64) << 24) / AUDIO_SAMPLE_RATE_HZ as u64) as u32;
-    *lead_phase = lead_phase.wrapping_add(lead_step);
-    let raw_pulse = if (*lead_phase >> 22) == 0 {
-        4_800
-    } else {
-        -1_600
-    };
-    *lead_lp += ((raw_pulse - *lead_lp) * 760) >> 12;
-    let lead = (*lead_lp * env_q10) >> 10;
-
-    // 2. Pounding sine sub-bass pulse matching each dramatic step.
-    let bass_step = (((bass_hz as u64) << 24) / AUDIO_SAMPLE_RATE_HZ as u64) as u32;
-    *bass_phase = bass_phase.wrapping_add(bass_step);
-    let bass_sine = i32::from(SINE_64[((*bass_phase >> 18) & 63) as usize]);
-    let bass_peak = if is_climax { 3_600 } else { 4_400 };
-    let bass = (((bass_sine * bass_peak) >> 15) * env_q10) >> 10;
-
-    soft_clip(lead + bass)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,7 +602,7 @@ mod tests {
         let mut buf = [[0i16; 2]; 1024];
         synth.mix_stereo_i16(&mut buf);
         let elapsed_before = match synth.voice {
-            SfxVoice::Explosion { elapsed, .. } => elapsed,
+            SfxVoice::Explosion(voice) => voice.elapsed,
             _ => panic!("expected active explosion"),
         };
         assert_eq!(elapsed_before, 1024);
@@ -628,7 +610,7 @@ mod tests {
         // Retriggering within 125 ms (6000 samples) must not hard-restart the explosion.
         synth.play_explosion();
         let elapsed_after = match synth.voice {
-            SfxVoice::Explosion { elapsed, .. } => elapsed,
+            SfxVoice::Explosion(voice) => voice.elapsed,
             _ => panic!("expected active explosion"),
         };
         assert_eq!(elapsed_after, 1024);
@@ -638,7 +620,7 @@ mod tests {
         synth.mix_stereo_i16(&mut advance);
         synth.play_explosion();
         let elapsed_restarted = match synth.voice {
-            SfxVoice::Explosion { elapsed, .. } => elapsed,
+            SfxVoice::Explosion(voice) => voice.elapsed,
             _ => panic!("expected restarted explosion"),
         };
         assert_eq!(elapsed_restarted, 0);

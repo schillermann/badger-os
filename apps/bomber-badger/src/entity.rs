@@ -1391,6 +1391,11 @@ impl EffectGrid {
         self.cells[pos.index()] = CellEffect::Crumble(Crumble::new());
     }
 
+    /// Clears any active bomb, flame, or crumble animation at `pos`.
+    pub fn clear_at(&mut self, pos: GridPos) {
+        self.cells[pos.index()] = CellEffect::Empty;
+    }
+
     /// Advances all per-tile timers by `dt_ms`, writing expired bomb positions into `detonations`
     /// and returning the count of expired bombs (`0..=MAX_DETONATIONS`).
     pub fn tick(

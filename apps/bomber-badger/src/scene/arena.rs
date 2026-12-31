@@ -1,16 +1,16 @@
-//! Main playable arena surface, embedded top-border countdown bar, 12 themed terrain palettes,
-//! floor gimmicks (springs, conveyors, tunnels, warp pads, flowers), moving bombs, and Light Zone
-//! integer spotlight shading.
+//! Main playable arena surface, embedded top-border countdown clock, `Hurry Up` sudden-death
+//! banner, 12 themed terrain palettes, floor gimmicks (springs, conveyors, tunnels, warp pads,
+//! flowers), moving bombs, and Light Zone integer spotlight shading.
 
 use badger_compositor::Color;
 
 use crate::arena::{ArenaDesign, Direction, FloorFeature, GridPos, Tile, TILE_SIZE};
-use crate::engine::{BomberBadgerSession, ROUND_DURATION_MS};
+use crate::engine::{BomberBadgerSession, HURRY_UP_TRIGGER_MS};
 use crate::entity::{CellEffect, Spotlight};
 
 use super::palette::{
-    dim_half, StagePalette, FLAME_CORE, FLAME_MID, FLAME_OUTER, SPARK_BRIGHT, TIMER_EMPTY,
-    TIMER_SAFE,
+    dim_half, StagePalette, ACCENT_GOLD, CLOCK_BG, CLOCK_BORDER, CLOCK_TEXT, FLAME_CORE, FLAME_MID,
+    FLAME_OUTER, HURRY_BANNER_BG, SHADOW_DARK, SPARK_BRIGHT,
 };
 use super::sprites::{
     BombSprite, CrumbleSprite, FlameSprite, LawnmowerSprite, MovingBombSprite, PlayerFigure,
@@ -31,11 +31,28 @@ impl<'a> ArenaScene<'a> {
 
     #[must_use]
     pub(crate) fn pixel(self, x: u32, y: u32) -> Color {
-        // Top-border SNES round countdown bar (never darkened by Light Zone).
-        if let Some(color) =
-            TimerBar::new(self.session.round_ms_left(), self.session.surface_width()).color_at(x, y)
+        // Top-border centered MM:SS round countdown clock (never darkened by Light Zone).
+        if let Some(color) = CountdownClock::new(
+            self.session.round_ms_left(),
+            self.session.surface_width(),
+            self.session.ticks(),
+        )
+        .color_at(x, y)
         {
             return color;
+        }
+
+        // Brief centered "Hurry Up" sudden-death banner at 40 seconds remaining.
+        if self.session.is_hurry_up_banner_active() {
+            if let Some(color) = HurryUpBanner::new(
+                self.session.surface_width(),
+                self.session.surface_height(),
+                self.session.ticks(),
+            )
+            .color_at(x, y)
+            {
+                return color;
+            }
         }
 
         let raw = self.lit_pixel(x, y);
@@ -244,49 +261,226 @@ impl<'a> ArenaScene<'a> {
     }
 }
 
+/// Immutable 5×7 monochrome bitmap glyph (MSB = left column bit 4).
 #[derive(Clone, Copy)]
-struct TimerBar {
-    round_ms_left: u32,
-    surface_width: u32,
+struct Glyph5x7([u8; 7]);
+
+impl Glyph5x7 {
+    #[inline]
+    const fn is_lit(self, col: u32, row: u32) -> bool {
+        col < 5 && row < 7 && ((self.0[row as usize] >> (4 - col)) & 1) != 0
+    }
 }
 
-impl TimerBar {
-    const TOP: u32 = 6;
-    const BOTTOM: u32 = 12;
-    const LEFT: u32 = 22;
+/// Crisp 5×7 bitmap font for digits `'0'..='9'`.
+const DIGIT_GLYPHS: [Glyph5x7; 10] = [
+    Glyph5x7([
+        0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+    ]), // 0
+    Glyph5x7([
+        0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+    ]), // 1
+    Glyph5x7([
+        0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+    ]), // 2
+    Glyph5x7([
+        0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110,
+    ]), // 3
+    Glyph5x7([
+        0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+    ]), // 4
+    Glyph5x7([
+        0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+    ]), // 5
+    Glyph5x7([
+        0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+    ]), // 6
+    Glyph5x7([
+        0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+    ]), // 7
+    Glyph5x7([
+        0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+    ]), // 8
+    Glyph5x7([
+        0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+    ]), // 9
+];
+
+/// Crisp 5×7 bitmap glyphs for the `"Hurry Up"` sudden-death banner (8 characters).
+const HURRY_UP_GLYPHS: [Glyph5x7; 8] = [
+    // H
+    Glyph5x7([
+        0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+    ]),
+    // u
+    Glyph5x7([
+        0b00000, 0b00000, 0b10001, 0b10001, 0b10001, 0b10011, 0b01101,
+    ]),
+    // r
+    Glyph5x7([
+        0b00000, 0b00000, 0b10110, 0b11001, 0b10000, 0b10000, 0b10000,
+    ]),
+    // r
+    Glyph5x7([
+        0b00000, 0b00000, 0b10110, 0b11001, 0b10000, 0b10000, 0b10000,
+    ]),
+    // y
+    Glyph5x7([
+        0b00000, 0b00000, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110,
+    ]),
+    // space
+    Glyph5x7([
+        0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000,
+    ]),
+    // U
+    Glyph5x7([
+        0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+    ]),
+    // p
+    Glyph5x7([
+        0b00000, 0b00000, 0b11110, 0b10001, 0b11110, 0b10000, 0b10000,
+    ]),
+];
+
+/// Top-centered `MM:SS` countdown scoreboard plaque embedded in the top arena border.
+#[derive(Clone, Copy)]
+struct CountdownClock {
+    round_ms_left: u32,
+    surface_width: u32,
+    ticks: u32,
+}
+
+impl CountdownClock {
+    const WIDTH: u32 = 44;
+    const TOP: u32 = 3;
+    const BOTTOM: u32 = 15;
+    const TEXT_PAD_X: u32 = 7;
+    const TEXT_PAD_Y: u32 = 3;
 
     #[must_use]
-    const fn new(round_ms_left: u32, surface_width: u32) -> Self {
+    const fn new(round_ms_left: u32, surface_width: u32, ticks: u32) -> Self {
         Self {
             round_ms_left,
             surface_width,
+            ticks,
+        }
+    }
+
+    #[must_use]
+    const fn text_lit(self, gx: u32, gy: u32) -> bool {
+        if gx >= 30 || gy >= 7 {
+            return false;
+        }
+        let total_secs = self.round_ms_left.div_ceil(1000);
+        let raw_mins = total_secs / 60;
+        let mins = if raw_mins > 99 { 99 } else { raw_mins as usize };
+        let secs = (total_secs % 60) as usize;
+        match gx {
+            0..=4 => DIGIT_GLYPHS[mins / 10].is_lit(gx, gy),
+            7..=11 => DIGIT_GLYPHS[mins % 10].is_lit(gx - 7, gy),
+            14..=15 => gy == 1 || gy == 2 || gy == 4 || gy == 5,
+            18..=22 => DIGIT_GLYPHS[secs / 10].is_lit(gx - 18, gy),
+            25..=29 => DIGIT_GLYPHS[secs % 10].is_lit(gx - 25, gy),
+            _ => false,
         }
     }
 
     #[must_use]
     const fn color_at(self, x: u32, y: u32) -> Option<Color> {
-        let right = self.surface_width - 23;
-        if y < Self::TOP || y > Self::BOTTOM || x < Self::LEFT || x > right {
+        let left = self.surface_width.saturating_sub(Self::WIDTH) / 2;
+        let right = left + Self::WIDTH - 1;
+        if y < Self::TOP || y > Self::BOTTOM || x < left || x > right {
             return None;
         }
-        if y == Self::TOP || y == Self::BOTTOM || x == Self::LEFT || x == right {
-            return Some(Color::rgb(0x16, 0x1E, 0x28));
+        let urgent = self.round_ms_left <= HURRY_UP_TRIGGER_MS;
+        let flash = ((self.ticks / 10) & 1) == 0;
+        if y == Self::TOP || y == Self::BOTTOM || x == left || x == right {
+            return Some(if urgent && flash {
+                FLAME_OUTER
+            } else {
+                CLOCK_BORDER
+            });
         }
-        let inner_w = right - Self::LEFT - 1;
-        let fill_w =
-            (((self.round_ms_left as u64) * (inner_w as u64)) / (ROUND_DURATION_MS as u64)) as u32;
-        let fill_color = if self.round_ms_left <= 20_000 {
-            FLAME_OUTER
-        } else if self.round_ms_left <= 45_000 {
-            FLAME_MID
-        } else {
-            TIMER_SAFE
-        };
-        if (x - Self::LEFT - 1) < fill_w {
-            Some(fill_color)
-        } else {
-            Some(TIMER_EMPTY)
+
+        let tx = left + Self::TEXT_PAD_X;
+        let ty = Self::TOP + Self::TEXT_PAD_Y;
+        if x >= tx && y >= ty && self.text_lit(x - tx, y - ty) {
+            return Some(if !urgent {
+                CLOCK_TEXT
+            } else if flash {
+                FLAME_OUTER
+            } else {
+                ACCENT_GOLD
+            });
         }
+        Some(CLOCK_BG)
+    }
+}
+
+/// Centered `"Hurry Up"` sudden-death banner briefly overlaid at 40 seconds remaining.
+#[derive(Clone, Copy)]
+struct HurryUpBanner {
+    surface_width: u32,
+    surface_height: u32,
+    ticks: u32,
+}
+
+impl HurryUpBanner {
+    const WIDTH: u32 = 118;
+    const HEIGHT: u32 = 28;
+    const TEXT_PAD_X: u32 = 12;
+    const TEXT_PAD_Y: u32 = 7;
+    const CHAR_PITCH: u32 = 12;
+    const TEXT_W: u32 = 8 * Self::CHAR_PITCH - 2;
+    const TEXT_H: u32 = 14;
+
+    #[must_use]
+    const fn new(surface_width: u32, surface_height: u32, ticks: u32) -> Self {
+        Self {
+            surface_width,
+            surface_height,
+            ticks,
+        }
+    }
+
+    #[must_use]
+    const fn text_lit(gx: u32, gy: u32) -> bool {
+        if gx >= Self::TEXT_W || gy >= Self::TEXT_H {
+            return false;
+        }
+        let char_idx = (gx / Self::CHAR_PITCH) as usize;
+        let in_char = gx % Self::CHAR_PITCH;
+        if char_idx >= HURRY_UP_GLYPHS.len() || in_char >= 10 {
+            return false;
+        }
+        HURRY_UP_GLYPHS[char_idx].is_lit(in_char / 2, gy / 2)
+    }
+
+    #[must_use]
+    const fn color_at(self, x: u32, y: u32) -> Option<Color> {
+        let left = self.surface_width.saturating_sub(Self::WIDTH) / 2;
+        let right = left + Self::WIDTH - 1;
+        let top = self.surface_height.saturating_sub(Self::HEIGHT) / 2;
+        let bottom = top + Self::HEIGHT - 1;
+        if x < left || x > right || y < top || y > bottom {
+            return None;
+        }
+        let lx = x - left;
+        let ly = y - top;
+        let pulse = ((self.ticks / 6) & 1) == 0;
+        if lx < 2 || lx >= Self::WIDTH - 2 || ly < 2 || ly >= Self::HEIGHT - 2 {
+            return Some(if pulse { ACCENT_GOLD } else { FLAME_OUTER });
+        }
+
+        let tx = left + Self::TEXT_PAD_X;
+        let ty = top + Self::TEXT_PAD_Y;
+        if x >= tx && y >= ty && Self::text_lit(x - tx, y - ty) {
+            return Some(if pulse { ACCENT_GOLD } else { FLAME_CORE });
+        }
+        if x > tx && y > ty && Self::text_lit(x - tx - 1, y - ty - 1) {
+            return Some(SHADOW_DARK);
+        }
+        Some(HURRY_BANNER_BG)
     }
 }
 

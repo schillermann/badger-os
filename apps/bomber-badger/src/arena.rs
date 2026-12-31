@@ -991,6 +991,19 @@ impl ArenaMap {
         }
     }
 
+    /// Permanently seals `pos` into an indestructible [`Tile::BorderWall`] during sudden-death
+    /// spiral closing, clearing any floor feature and hidden or exposed power-up.
+    pub fn seal_border_wall(&mut self, pos: GridPos) {
+        if !self.spec.size.contains(pos) {
+            return;
+        }
+        let idx = pos.index();
+        self.tiles[idx] = Tile::BorderWall;
+        self.features[idx] = FloorFeature::None;
+        self.hidden_items[idx] = None;
+        self.visible_items[idx] = None;
+    }
+
     /// Destroys any exposed power-up at `pos` when hit by a subsequent explosion.
     pub fn burn_item(&mut self, pos: GridPos) -> bool {
         if !self.spec.size.contains(pos) {
@@ -1019,5 +1032,192 @@ impl ArenaMap {
             }
         }
         n
+    }
+}
+
+/// Inclusive interior rectangle `(min_c..=max_c, min_r..=max_r)` remaining for [`SpiralCloser`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpiralBounds {
+    min_c: u8,
+    max_c: u8,
+    min_r: u8,
+    max_r: u8,
+}
+
+impl SpiralBounds {
+    const fn step(&mut self, mut pos: GridPos, dir: Direction) -> (GridPos, Direction) {
+        match dir {
+            Direction::Up if pos.row > self.min_r => {
+                pos.row -= 1;
+                (pos, dir)
+            }
+            Direction::Up => {
+                self.min_c += 1;
+                pos.col = self.min_c;
+                (pos, Direction::Right)
+            }
+            Direction::Right if pos.col < self.max_c => {
+                pos.col += 1;
+                (pos, dir)
+            }
+            Direction::Right => {
+                self.min_r += 1;
+                pos.row = self.min_r;
+                (pos, Direction::Down)
+            }
+            Direction::Down if pos.row < self.max_r => {
+                pos.row += 1;
+                (pos, dir)
+            }
+            Direction::Down => {
+                self.max_c -= 1;
+                pos.col = self.max_c;
+                (pos, Direction::Left)
+            }
+            Direction::Left if pos.col > self.min_c => {
+                pos.col -= 1;
+                (pos, dir)
+            }
+            Direction::Left => {
+                self.max_r -= 1;
+                pos.row = self.max_r;
+                (pos, Direction::Up)
+            }
+        }
+    }
+}
+
+/// Deterministic clockwise inward spiral cursor starting at bottom-left `(1, rows - 2)` inside
+/// the arena border and covering every interior tile exactly once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpiralCloser {
+    bounds: SpiralBounds,
+    cursor: GridPos,
+    dir: Direction,
+    placed: u16,
+    total: u16,
+}
+
+impl SpiralCloser {
+    /// Constructs a fresh [`SpiralCloser`] for `size` starting at bottom-left `(1, rows - 2)`.
+    #[must_use]
+    pub(crate) const fn for_size(size: ArenaSize) -> Self {
+        let min_c = 1u8;
+        let max_c = size.cols() - 2;
+        let min_r = 1u8;
+        let max_r = size.rows() - 2;
+        let inner_w = (max_c - min_c + 1) as u16;
+        let inner_h = (max_r - min_r + 1) as u16;
+        Self {
+            bounds: SpiralBounds {
+                min_c,
+                max_c,
+                min_r,
+                max_r,
+            },
+            cursor: GridPos::new(min_c, max_r),
+            dir: Direction::Up,
+            placed: 0,
+            total: inner_w * inner_h,
+        }
+    }
+
+    /// Returns `true` once every interior tile inside the border has been sealed.
+    #[must_use]
+    pub(crate) const fn is_complete(&self) -> bool {
+        self.placed >= self.total
+    }
+
+    /// Yields the next due tile for `elapsed_ms` out of `duration_ms`, pacing evenly from the
+    /// first tile at `elapsed_ms == 0` to completion at `elapsed_ms >= duration_ms`.
+    pub(crate) fn next_due(&mut self, elapsed_ms: u32, duration_ms: u32) -> Option<GridPos> {
+        if self.is_complete() {
+            return None;
+        }
+        let total = u32::from(self.total);
+        let target = if elapsed_ms >= duration_ms {
+            total
+        } else {
+            let span = total.saturating_sub(1);
+            1 + ((u64::from(elapsed_ms) * u64::from(span)) / u64::from(duration_ms.max(1))) as u32
+        }
+        .min(total) as u16;
+
+        if self.placed < target {
+            self.next_tile()
+        } else {
+            None
+        }
+    }
+
+    /// Yields the next interior tile in clockwise spiral order, advancing the cursor inward.
+    fn next_tile(&mut self) -> Option<GridPos> {
+        if self.is_complete() {
+            return None;
+        }
+        let pos = self.cursor;
+        self.placed += 1;
+        if !self.is_complete() {
+            let (next_pos, next_dir) = self.bounds.step(self.cursor, self.dir);
+            self.cursor = next_pos;
+            self.dir = next_dir;
+        }
+        Some(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spiral_closer_starts_bottom_left_and_covers_every_interior_tile_once() {
+        for cols in [15u8, 17, 19, 21, 23] {
+            let size = ArenaSize::new(cols);
+            let mut closer = SpiralCloser::for_size(size);
+            let expected_total = u16::from(size.cols() - 2) * u16::from(size.rows() - 2);
+
+            let mut visited = [false; ARENA_CELLS];
+            let first = closer.next_tile().expect("first tile");
+            assert_eq!(
+                first,
+                GridPos::new(1, size.rows() - 2),
+                "spiral must start at bottom-left inside the border"
+            );
+            visited[first.index()] = true;
+
+            let second = closer.next_tile().expect("second tile");
+            assert_eq!(
+                second,
+                GridPos::new(1, size.rows() - 3),
+                "spiral must proceed clockwise upward from bottom-left"
+            );
+            visited[second.index()] = true;
+
+            let mut count = 2u16;
+            while let Some(pos) = closer.next_tile() {
+                assert!(pos.col >= 1 && pos.col <= size.cols() - 2);
+                assert!(pos.row >= 1 && pos.row <= size.rows() - 2);
+                assert!(
+                    !visited[pos.index()],
+                    "duplicate spiral tile {:?} for width {}",
+                    pos,
+                    cols
+                );
+                visited[pos.index()] = true;
+                count += 1;
+            }
+            assert_eq!(count, expected_total);
+            assert!(closer.is_complete());
+
+            for row in 1..(size.rows() - 1) {
+                for col in 1..(size.cols() - 1) {
+                    assert!(
+                        visited[GridPos::new(col, row).index()],
+                        "missed interior tile ({col}, {row}) for width {cols}"
+                    );
+                }
+            }
+        }
     }
 }

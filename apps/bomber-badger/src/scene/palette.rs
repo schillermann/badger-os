@@ -41,8 +41,10 @@ pub(crate) const SKULL_BONE: Color = Color::rgb(0xEE, 0xE8, 0xF8);
 pub(crate) const CURSE_AURA: Color = Color::rgb(0xB8, 0x40, 0xF0);
 
 pub(crate) const SHADOW_DARK: Color = Color::rgb(0x14, 0x18, 0x20);
-pub(crate) const TIMER_SAFE: Color = Color::rgb(0x4E, 0xD8, 0x64);
-pub(crate) const TIMER_EMPTY: Color = Color::rgb(0x1E, 0x26, 0x30);
+pub(crate) const CLOCK_BG: Color = Color::rgb(0x0E, 0x14, 0x22);
+pub(crate) const CLOCK_BORDER: Color = Color::rgb(0x16, 0x1E, 0x28);
+pub(crate) const CLOCK_TEXT: Color = Color::rgb(0xFF, 0xF8, 0xE0);
+pub(crate) const HURRY_BANNER_BG: Color = Color::rgb(0x1A, 0x0C, 0x1C);
 
 pub(crate) const SPRITE_OUTLINE: Color = Color::rgb(0x14, 0x16, 0x1E);
 const BADGER_FUR_WHITE: Color = Color::rgb(0xF6, 0xF8, 0xFC);

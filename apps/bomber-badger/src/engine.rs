@@ -9,7 +9,7 @@ use badger_compositor::{
 use crate::ai::CpuBrain;
 use crate::arena::{
     warp_pad_positions, ArenaDesign, ArenaMap, ArenaSize, Direction, FloorFeature, GridPos,
-    PowerUpKind, Tile, ARENA_CELLS, MAX_ARENA_COLS, TILE_SIZE, WARP_PAD_COUNT,
+    PowerUpKind, SpiralCloser, Tile, ARENA_CELLS, MAX_ARENA_COLS, TILE_SIZE, WARP_PAD_COUNT,
 };
 use crate::entity::{
     Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Lawnmower, MovingBomb,
@@ -24,6 +24,14 @@ use crate::ui::BomberBadgerUi;
 pub const STEP_INTERVAL_MS: u64 = 25;
 /// Round countdown duration in milliseconds (2:00 = 120 seconds).
 pub const ROUND_DURATION_MS: u32 = 120_000;
+/// Remaining round time in milliseconds when `Hurry Up` triggers (40 seconds left).
+pub const HURRY_UP_TRIGGER_MS: u32 = 40_000;
+/// Duration in milliseconds that the `Hurry Up` banner is briefly displayed.
+pub const HURRY_UP_BANNER_MS: u32 = 2_000;
+/// Remaining round time in milliseconds when spiral border closing begins (after the banner).
+pub const SPIRAL_CLOSE_START_MS: u32 = HURRY_UP_TRIGGER_MS - HURRY_UP_BANNER_MS;
+/// Duration in milliseconds over which all interior tiles are sealed (completes at 1.0 s left).
+const SPIRAL_CLOSE_DURATION_MS: u32 = SPIRAL_CLOSE_START_MS - 1_000;
 /// Deterministic initial arena seed for round 1 and setup previews.
 const INITIAL_ARENA_SEED: u32 = 0xB0BB_0001;
 /// Grace window after `<= 1` player remains alive so simultaneous KOs count as a Draw.
@@ -154,14 +162,52 @@ impl StageRuntime {
     }
 }
 
-/// Complete arena simulation state (5 cohesive fields, O(1) effect grid + moving bombs + runtime).
+/// Per-round dynamic stage runtime paired with the sudden-death [`SpiralCloser`] (2 fields).
+#[derive(Clone, Copy, Debug)]
+struct ArenaDynamics {
+    stage: StageRuntime,
+    closer: SpiralCloser,
+}
+
+impl ArenaDynamics {
+    const fn for_stage(design: ArenaDesign, size: ArenaSize) -> Self {
+        Self {
+            stage: StageRuntime::for_design(design, size),
+            closer: SpiralCloser::for_size(size),
+        }
+    }
+
+    const fn is_spiral_complete(&self) -> bool {
+        self.closer.is_complete()
+    }
+
+    fn next_spiral_tile(&mut self, round_ms_left: u32) -> Option<GridPos> {
+        if round_ms_left > SPIRAL_CLOSE_START_MS {
+            return None;
+        }
+        let elapsed = SPIRAL_CLOSE_START_MS - round_ms_left;
+        self.closer.next_due(elapsed, SPIRAL_CLOSE_DURATION_MS)
+    }
+
+    fn clear_flower_regrow(&mut self, pos: GridPos) {
+        if let StageRuntime::FlowerZone {
+            ref mut regrow_ticks,
+            ..
+        } = self.stage
+        {
+            regrow_ticks[pos.index()] = 0;
+        }
+    }
+}
+
+/// Complete arena simulation state (5 cohesive fields, O(1) effect grid + moving bombs + dynamics).
 #[derive(Clone, Copy, Debug)]
 struct ArenaWorld {
     map: ArenaMap,
     players: [Player; MAX_PLAYERS],
     effects: EffectGrid,
     moving: MovingBombPool,
-    runtime: StageRuntime,
+    dynamics: ArenaDynamics,
 }
 
 impl ArenaWorld {
@@ -185,7 +231,7 @@ impl ArenaWorld {
             players,
             effects: EffectGrid::empty(),
             moving: MovingBombPool::empty(),
-            runtime: StageRuntime::for_design(design, size),
+            dynamics: ArenaDynamics::for_stage(design, size),
         }
     }
 
@@ -465,10 +511,12 @@ impl ArenaWorld {
         dt_ms: u16,
     ) -> Option<MovingBomb> {
         if remaining_ms <= dt_ms {
-            let pass_mask = self.pass_mask_at(target);
-            let _ = self
-                .effects
-                .place_bomb(mb.into_bomb(target, pass_mask, mb.fuse_ms()));
+            if self.map.tile(target).is_walkable() {
+                let pass_mask = self.pass_mask_at(target);
+                let _ = self
+                    .effects
+                    .place_bomb(mb.into_bomb(target, pass_mask, mb.fuse_ms()));
+            }
             None
         } else {
             Some(mb.updated(
@@ -583,6 +631,9 @@ impl ArenaWorld {
             cur_tile = cur_tile.step_wrapped_interior_in(dir, self.map.size());
             steps_left = steps_left.saturating_sub(1);
             if steps_left == 0 {
+                if self.dynamics.is_spiral_complete() {
+                    return None;
+                }
                 let can_land = self.map.tile(cur_tile).is_walkable()
                     && !self.effects.has_bomb_at(cur_tile)
                     && !self.is_occupied_by_alive_player(cur_tile);
@@ -610,7 +661,7 @@ impl ArenaWorld {
 
     /// Advances stage-specific runtime gimmicks in-place without copying large arrays on the stack.
     fn tick_stage_runtime(&mut self, dt_ms: u16, ticks: u32, round_ms_left: u32) {
-        match &mut self.runtime {
+        match &mut self.dynamics.stage {
             StageRuntime::None => {}
             StageRuntime::BombZone { drop_cooldown_ms } => {
                 if *drop_cooldown_ms > dt_ms {
@@ -648,7 +699,7 @@ impl ArenaWorld {
             regrow_ticks,
             accum_ms,
             mowers,
-        } = &mut self.runtime
+        } = &mut self.dynamics.stage
         {
             // 1. Tick flower regrowth timers every 100 ms.
             *accum_ms = accum_ms.saturating_add(dt_ms);
@@ -740,7 +791,7 @@ impl ArenaWorld {
                                 if let StageRuntime::FlowerZone {
                                     ref mut regrow_ticks,
                                     ..
-                                } = self.runtime
+                                } = self.dynamics.stage
                                 {
                                     regrow_ticks[next.index()] = FLOWER_REGROW_TICKS;
                                 }
@@ -807,16 +858,40 @@ impl ArenaWorld {
         }
     }
 
-    /// Eliminates every alive grounded player standing on an active flame tile.
+    /// Advances sudden-death spiral wall closing after the `Hurry Up` banner finishes.
+    fn tick_spiral_closing(&mut self, round_ms_left: u32) {
+        while let Some(pos) = self.dynamics.next_spiral_tile(round_ms_left) {
+            self.seal_closing_tile(pos);
+        }
+    }
+
+    /// Seals `pos` into an indestructible border wall, clearing effects and moving bombs on `pos`.
+    fn seal_closing_tile(&mut self, pos: GridPos) {
+        self.map.seal_border_wall(pos);
+        self.effects.clear_at(pos);
+        self.dynamics.clear_flower_regrow(pos);
+        for idx in 0..MAX_MOVING_BOMBS {
+            let Some(mb) = self.moving.get(idx) else {
+                continue;
+            };
+            let hit = match mb.kind() {
+                MovingBombKind::SkyDrop { target, .. } => target == pos,
+                MovingBombKind::Sliding { .. } => mb.pos().tile() == pos,
+                MovingBombKind::Airborne { .. } => false,
+            };
+            if hit {
+                self.moving.set_at(idx, None);
+            }
+        }
+    }
+
+    /// Eliminates every alive grounded player standing on an active flame or crushed by a border wall.
     fn eliminate_burned_players(&mut self) -> bool {
         let mut any_ko = false;
         for player in &mut self.players {
             let tile = player.tile();
-            if player.is_alive()
-                && !player.is_airborne()
-                && self.effects.has_flame_at(tile)
-                && player.eliminate()
-            {
+            let lethal = self.effects.has_flame_at(tile) || self.map.tile(tile) == Tile::BorderWall;
+            if player.is_alive() && !player.is_airborne() && lethal && player.eliminate() {
                 any_ko = true;
             }
         }
@@ -1239,6 +1314,14 @@ impl BomberBadgerSession {
         self.clock.round_ms_left
     }
 
+    /// Returns `true` while the brief `Hurry Up` banner should be displayed (`38..=40 s` left).
+    #[must_use]
+    pub const fn is_hurry_up_banner_active(&self) -> bool {
+        matches!(self.clock.phase, GamePhase::Playing)
+            && self.clock.round_ms_left <= HURRY_UP_TRIGGER_MS
+            && self.clock.round_ms_left > SPIRAL_CLOSE_START_MS
+    }
+
     /// Simulation animation tick counter.
     #[must_use]
     pub const fn ticks(&self) -> u32 {
@@ -1272,7 +1355,7 @@ impl BomberBadgerSession {
     /// Read-only view of patrolling lawnmowers when playing [`ArenaDesign::FlowerZone`].
     #[must_use]
     pub const fn lawnmowers(&self) -> Option<&[Lawnmower; 2]> {
-        match &self.world.runtime {
+        match &self.world.dynamics.stage {
             StageRuntime::FlowerZone { mowers, .. } => Some(mowers),
             _ => None,
         }
@@ -1281,7 +1364,7 @@ impl BomberBadgerSession {
     /// Read-only view of moving spotlights when playing [`ArenaDesign::LightZone`].
     #[must_use]
     pub const fn spotlights(&self) -> Option<&[Spotlight; 3]> {
-        match &self.world.runtime {
+        match &self.world.dynamics.stage {
             StageRuntime::LightZone { spots } => Some(spots),
             _ => None,
         }
@@ -1290,7 +1373,7 @@ impl BomberBadgerSession {
     /// Returns `true` when a destroyed flower at `pos` is about to sprout back in `FlowerZone`.
     #[must_use]
     pub const fn flower_sprout_at(&self, pos: GridPos) -> bool {
-        match &self.world.runtime {
+        match &self.world.dynamics.stage {
             StageRuntime::FlowerZone { regrow_ticks, .. } => {
                 let t = regrow_ticks[pos.index()];
                 t > 0 && t <= 15
@@ -1724,7 +1807,11 @@ impl BomberBadgerSession {
             return;
         }
         self.clock.ticks = self.clock.ticks.wrapping_add(1);
+        let prev_ms_left = self.clock.round_ms_left;
         self.clock.round_ms_left = self.clock.round_ms_left.saturating_sub(u32::from(dt));
+        if prev_ms_left > HURRY_UP_TRIGGER_MS && self.clock.round_ms_left <= HURRY_UP_TRIGGER_MS {
+            self.synth.play_hurry_up();
+        }
         if self.clock.round_ms_left == 0 {
             self.clock.phase = GamePhase::RoundOver { winner: None };
             return;
@@ -1749,6 +1836,7 @@ impl BomberBadgerSession {
             self.synth.play_explosion();
         }
 
+        self.world.tick_spiral_closing(self.clock.round_ms_left);
         if self.world.eliminate_burned_players() {
             self.synth.play_player_ko();
         }

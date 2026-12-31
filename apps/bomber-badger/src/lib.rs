@@ -25,8 +25,8 @@ pub use arena::{
 pub use engine::{
     BomberBadgerSession, GamePhase, MatchConfig, SetupField, ACTION_DESIGN_NEXT, ACTION_NEXT_ROUND,
     ACTION_RESET_MATCH, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_WINS_DEC, ACTION_WINS_INC,
-    DEFAULT_TARGET_WINS, MAX_TARGET_WINS, MIN_TARGET_WINS, ROUND_DURATION_MS, STEP_INTERVAL_MS,
-    WINNER_SLIDE_MS,
+    DEFAULT_TARGET_WINS, HURRY_UP_BANNER_MS, HURRY_UP_TRIGGER_MS, MAX_TARGET_WINS, MIN_TARGET_WINS,
+    ROUND_DURATION_MS, SPIRAL_CLOSE_START_MS, STEP_INTERVAL_MS, WINNER_SLIDE_MS,
 };
 pub use entity::{
     Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Lawnmower, MovingBomb,
@@ -698,5 +698,99 @@ mod tests {
                 Some(badger_compositor::HudOverlay::Champion(_))
             ));
         }
+    }
+
+    #[test]
+    fn top_centered_countdown_replaces_progress_bar_and_hurry_up_triggers_spiral_crush() {
+        // 4 human gamepads (no CPU bombs) so we can deterministically observe the 40 s Hurry Up
+        // banner, the bottom-left clockwise spiral fill, and player crush deaths!
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::DE, 0b1111);
+        game.start_match();
+
+        // Top border far-left (x = 30, y = 9) is normal border wall (no wide progress bar!).
+        let left_border_px = game.sample(BOMBER_BADGER_SURFACE_ID, 30, 9);
+        let corner_border_px = game.sample(BOMBER_BADGER_SURFACE_ID, 10, 9);
+        assert_eq!(
+            left_border_px, corner_border_px,
+            "old wide progress bar must not be drawn on top border"
+        );
+
+        // Centered countdown clock plaque sits in the middle of the top border (x = width/2, y = 9).
+        let center_x = game.surface_width() / 2;
+        let clock_center_px = game.sample(BOMBER_BADGER_SURFACE_ID, center_x, 9);
+        assert_ne!(
+            clock_center_px, corner_border_px,
+            "centered MM:SS countdown clock must render in top border center"
+        );
+
+        let bottom_left = GridPos::new(1, (ARENA_ROWS - 2) as u8);
+
+        // Step down to 40_025 ms: Hurry Up has NOT triggered yet.
+        let steps_before_hurry =
+            ((ROUND_DURATION_MS - HURRY_UP_TRIGGER_MS) / (STEP_INTERVAL_MS as u32)) - 1;
+        for _ in 0..steps_before_hurry {
+            game.step_once();
+        }
+        assert_eq!(
+            game.round_ms_left(),
+            HURRY_UP_TRIGGER_MS + STEP_INTERVAL_MS as u32
+        );
+        assert!(!game.is_hurry_up_banner_active());
+        assert_eq!(game.map().tile(bottom_left), Tile::Floor);
+
+        // One more step crosses 40_000 ms -> Hurry Up banner activates immediately!
+        game.step_once();
+        assert_eq!(game.round_ms_left(), HURRY_UP_TRIGGER_MS);
+        assert!(game.is_hurry_up_banner_active());
+        assert_eq!(game.map().tile(bottom_left), Tile::Floor);
+
+        // Center of arena renders the Hurry Up banner border/background.
+        let banner_px = game.sample(
+            BOMBER_BADGER_SURFACE_ID,
+            game.surface_width() / 2,
+            game.surface_height() / 2,
+        );
+        let floor_px = game.sample(BOMBER_BADGER_SURFACE_ID, 2 * TILE_SIZE + 10, TILE_SIZE + 10);
+        assert_ne!(banner_px, floor_px);
+
+        // Step through the 2-second Hurry Up banner until SPIRAL_CLOSE_START_MS (38_000 ms).
+        let banner_steps = HURRY_UP_BANNER_MS / (STEP_INTERVAL_MS as u32);
+        for _ in 0..banner_steps {
+            game.step_once();
+        }
+        assert_eq!(game.round_ms_left(), SPIRAL_CLOSE_START_MS);
+        assert!(!game.is_hurry_up_banner_active());
+
+        // First spiral tile at bottom-left (1, 11) is immediately sealed, crushing P4 who spawns at (1, 11)!
+        assert_eq!(game.map().tile(bottom_left), Tile::BorderWall);
+        assert!(
+            !game.players()[3].is_alive(),
+            "P4 at bottom-left (1, 11) must die when built over by the closing spiral"
+        );
+        // P1 at top-left (1, 1) is still alive right after only the first tile dropped.
+        assert!(game.players()[0].is_alive());
+
+        // Keep stepping until P1 at (1, 1) is also reached and crushed by the upward left-edge spiral!
+        for _ in 0..200 {
+            if !game.players()[0].is_alive() {
+                break;
+            }
+            game.step_once();
+        }
+        assert_eq!(game.map().tile(GridPos::new(1, 1)), Tile::BorderWall);
+        assert!(
+            !game.players()[0].is_alive(),
+            "P1 at top-left (1, 1) must die when built over by the closing spiral"
+        );
+
+        // Continue stepping until the round concludes (all 4 corner players are crushed in order,
+        // leaving the last survivor or a draw).
+        for _ in 0..1600 {
+            if game.phase() != GamePhase::Playing {
+                break;
+            }
+            game.step_once();
+        }
+        assert!(matches!(game.phase(), GamePhase::RoundOver { .. }));
     }
 }
