@@ -7,7 +7,7 @@ use crate::entity::{
     racer_kart_colors, racer_outfit, Hazard, HazardKind, ItemKind, Kart, MAX_HAZARDS, MAX_PLAYERS,
     TOTAL_LAPS,
 };
-use crate::math::{angle_diff_i8, cos_q10_fine, sin_q10_fine, TRIG_SHIFT};
+use crate::math::{angle_diff_i8, cos_q10_fine, sin_q10_fine, POS_SHIFT, TRIG_SHIFT};
 use crate::track::{
     TileKind, TrackMap, TrackTheme, MAX_ITEM_BOXES, SURFACE_HEIGHT, SURFACE_WIDTH, WORLD_TEXELS,
 };
@@ -16,7 +16,7 @@ use crate::track::{
 pub const BADGER_KART_SURFACE_ID: u32 = 0x424B_5254;
 
 const DIVIDER_COLOR: Color = Color::rgb(18, 22, 36);
-const MAX_VISIBLE_SPRITES: usize = 32;
+const MAX_VISIBLE_SPRITES: usize = 36;
 /// Distance in world texels between the trailing Mode-7 camera and the player's kart.
 ///
 /// Chosen so the player's world position projects to `bottom_y ≈ vp.h - 10 * scale` on the
@@ -26,6 +26,10 @@ const CAMERA_HEIGHT_TEXELS: i32 = 24;
 /// World-space kart billboard dimensions in texels (projects to 48×40 in 1P at `CAMERA_TRAIL_TEXELS`).
 const KART_BASE_W: i32 = 12;
 const KART_BASE_H: i32 = 10;
+/// Distance in world texels behind a kart where its held item trails.
+const HELD_ITEM_TRAIL_TEXELS: i32 = 4;
+/// World-space billboard size in texels for a kart's trailing held item.
+const HELD_ITEM_BASE_SIZE: i32 = 5;
 
 /// Immutable snapshot of race state needed to render a scanline or pixel.
 #[derive(Clone, Copy)]
@@ -38,6 +42,7 @@ pub struct RaceScene<'a> {
     tick: u32,
     countdown_stage: u8,
     human_count: u8,
+    lightning_flash: u8,
 }
 
 impl<'a> RaceScene<'a> {
@@ -63,7 +68,14 @@ impl<'a> RaceScene<'a> {
             tick,
             countdown_stage,
             human_count,
+            lightning_flash: 0,
         }
+    }
+
+    #[must_use]
+    pub const fn with_lightning_flash(mut self, ticks: u8) -> Self {
+        self.lightning_flash = ticks;
+        self
     }
 }
 
@@ -106,9 +118,11 @@ impl KartView {
 #[derive(Clone, Copy)]
 enum SpriteKind {
     Kart(KartSprite),
+    HeldItem(ItemKind),
     ItemBox,
     Banana,
     BadgerShell,
+    RedShell,
     Prop(u8),
 }
 
@@ -218,10 +232,22 @@ impl Mode7Camera {
         let dx = wx - self.x_tex;
         let dy = wy - self.y_tex;
         let forward = (dx * self.cos_a + dy * self.sin_a) >> TRIG_SHIFT;
+        let lateral = (-dx * self.sin_a + dy * self.cos_a) >> TRIG_SHIFT;
+        self.project_camera_space(forward, lateral, base_w, base_h, lift_z, kind)
+    }
+
+    fn project_camera_space(
+        &self,
+        forward: i32,
+        lateral: i32,
+        base_w: i32,
+        base_h: i32,
+        lift_z: u8,
+        kind: SpriteKind,
+    ) -> Option<ProjectedSprite> {
         if !(10..=420).contains(&forward) {
             return None;
         }
-        let lateral = (-dx * self.sin_a + dy * self.cos_a) >> TRIG_SHIFT;
         let half_span =
             ((forward * (self.vp.w as i32) * 58) / ((self.vp.h as i32) * 100).max(1)).max(1);
         let sx = (self.vp.w as i32 / 2) + (lateral * (self.vp.w as i32 / 2)) / half_span;
@@ -383,6 +409,14 @@ impl<'a> RaceScene<'a> {
         // 1. Sky + parallax horizon OR Mode-7 perspective ground scanline.
         cam.render_background_row(self.track, theme, local_x0, local_y, dst);
 
+        // Brief electric flash when Lightning strikes.
+        if self.lightning_flash > 0 && (self.lightning_flash & 1) == 1 {
+            let flash = Color::rgb(236, 244, 255);
+            for px in dst.iter_mut() {
+                *px = blend_color(*px, flash, 128);
+            }
+        }
+
         // 2. Depth-sorted billboard sprites (ALL karts including player, item boxes, hazards, props).
         let (sprites, sprite_count) = self.collect_projected_sprites(cam);
         draw_billboard_sprites_row(
@@ -399,7 +433,7 @@ impl<'a> RaceScene<'a> {
             self.draw_minimap_row(vp, local_x0, local_y, dst);
         }
 
-        // 4. Crisp per-viewport micro-HUD (rank, lap, held item box, start traffic light).
+        // 4. Crisp per-viewport micro-HUD (rank, lap, start traffic light).
         self.draw_viewport_hud_row(vp, kart, local_x0, local_y, dst);
     }
 
@@ -428,22 +462,70 @@ impl<'a> RaceScene<'a> {
             }
         };
 
-        // All karts (including the viewport's own player kart) projected through the same camera.
+        // All karts (including the viewport's own player kart) and their trailing held items
+        // projected through the same camera.
+        let bob = ((self.tick / 6) & 1) as u8;
         for (slot, k) in self.karts.iter().enumerate() {
             let is_player = slot == cam.vp.kart_slot;
             let sprite = KartSprite::for_camera(k, is_player, cam.angle_u8, self.tick);
+            let (base_w, base_h) = if k.is_shrunk() {
+                ((KART_BASE_W * 2) / 3, (KART_BASE_H * 2) / 3)
+            } else {
+                (KART_BASE_W, KART_BASE_H)
+            };
+            let mut drift_shift = 0i32;
             if let Some(mut spr) = cam.project(
                 k.x_texel(),
                 k.y_texel(),
-                KART_BASE_W,
-                KART_BASE_H,
+                base_w,
+                base_h,
                 k.hop_z(),
                 SpriteKind::Kart(sprite),
             ) {
                 if is_player && k.drifting() != 0 {
-                    spr.sx += i32::from(k.drifting()) * (spr.half_w / 4).max(2);
+                    drift_shift = i32::from(k.drifting()) * (spr.half_w / 4).max(2);
+                    spr.sx += drift_shift;
                 }
                 push(Some(spr));
+            }
+
+            let held = k.held_item();
+            if held != ItemKind::None {
+                let lift_z = 3 + bob + (k.hop_z() / 2);
+                let item_spr = if is_player {
+                    cam.project_camera_space(
+                        CAMERA_TRAIL_TEXELS - HELD_ITEM_TRAIL_TEXELS,
+                        0,
+                        HELD_ITEM_BASE_SIZE,
+                        HELD_ITEM_BASE_SIZE,
+                        lift_z,
+                        SpriteKind::HeldItem(held),
+                    )
+                    .map(|mut s| {
+                        s.sx += drift_shift;
+                        s
+                    })
+                } else {
+                    let k_cos = cos_q10_fine(k.angle_q8());
+                    let k_sin = sin_q10_fine(k.angle_q8());
+                    let item_x = (k.x_q8()
+                        - ((k_cos * HELD_ITEM_TRAIL_TEXELS) >> (TRIG_SHIFT - POS_SHIFT))
+                        + 128)
+                        >> POS_SHIFT;
+                    let item_y = (k.y_q8()
+                        - ((k_sin * HELD_ITEM_TRAIL_TEXELS) >> (TRIG_SHIFT - POS_SHIFT))
+                        + 128)
+                        >> POS_SHIFT;
+                    cam.project(
+                        item_x,
+                        item_y,
+                        HELD_ITEM_BASE_SIZE,
+                        HELD_ITEM_BASE_SIZE,
+                        lift_z,
+                        SpriteKind::HeldItem(held),
+                    )
+                };
+                push(item_spr);
             }
         }
 
@@ -459,6 +541,7 @@ impl<'a> RaceScene<'a> {
             let kind = match hazard.kind() {
                 HazardKind::Banana => SpriteKind::Banana,
                 HazardKind::BadgerShell => SpriteKind::BadgerShell,
+                HazardKind::RedShell => SpriteKind::RedShell,
             };
             push(cam.project(hazard.x_texel(), hazard.y_texel(), 8, 8, 0, kind));
         }
@@ -549,20 +632,6 @@ impl<'a> RaceScene<'a> {
             draw_digit_row(local_x0, local_y, 7, 6, rank, rank_color, dst);
             // Tiny 'L' + lap number.
             draw_lap_badge_row(local_x0, local_y, 20, 6, kart.lap(), TOTAL_LAPS, dst);
-        }
-
-        // Top-right held item box (20x20 framed badge around a 16x16 pixel-art icon).
-        let bx = vp.w.saturating_sub(ItemBadge::SIZE + 4);
-        let by = 4u32;
-        if local_y >= by && local_y < by + ItemBadge::SIZE {
-            let badge = ItemBadge::new(kart.held_item());
-            let ly = local_y - by;
-            for lx in 0..ItemBadge::SIZE {
-                let px = bx + lx;
-                if px >= local_x0 && px < local_x0 + dst.len() as u32 {
-                    dst[(px - local_x0) as usize] = badge.pixel(lx, ly);
-                }
-            }
         }
 
         // Center countdown traffic light bar (3 - 2 - 1 - GO!).
@@ -664,17 +733,22 @@ fn draw_billboard_sprites_row(
     let row_x1 = row_x0 + (dst.len() as i32);
 
     for spr in sprites {
-        // Ground shadow beneath karts (stays grounded at `ground_y` during hops).
-        if matches!(spr.kind, SpriteKind::Kart { .. })
-            && row_y >= spr.ground_y - 2
-            && row_y <= spr.ground_y + 1
-        {
-            let inset = (spr.half_w / 8).max(1);
+        // Ground shadow beneath karts and hovering held items (stays grounded at `ground_y`).
+        let shadow_spec = match spr.kind {
+            SpriteKind::Kart(_) if row_y >= spr.ground_y - 2 && row_y <= spr.ground_y + 1 => {
+                Some(((spr.half_w / 8).max(1), 140u8))
+            }
+            SpriteKind::HeldItem(_) if row_y >= spr.ground_y - 1 && row_y <= spr.ground_y => {
+                Some(((spr.half_w / 3).max(1), 110u8))
+            }
+            _ => None,
+        };
+        if let Some((inset, alpha)) = shadow_spec {
             let sx0 = (spr.sx - spr.half_w + inset).max(row_x0);
             let sx1 = (spr.sx + spr.half_w - inset).min(row_x1);
             for px in sx0..sx1 {
                 let i = (px - row_x0) as usize;
-                dst[i] = blend_color(dst[i], Color::rgb(12, 14, 22), 140);
+                dst[i] = blend_color(dst[i], Color::rgb(12, 14, 22), alpha);
             }
         }
 
@@ -709,6 +783,7 @@ fn sample_billboard_pixel(
 ) -> Option<Color> {
     match kind {
         SpriteKind::Kart(sprite) => sprite.pixel(u, v),
+        SpriteKind::HeldItem(item) => HeldItemSprite::new(item).pixel(u, v),
         SpriteKind::ItemBox => {
             if !(2..=13).contains(&u) || !(2..=13).contains(&v) {
                 return None;
@@ -749,21 +824,20 @@ fn sample_billboard_pixel(
                 None
             }
         }
-        SpriteKind::BadgerShell => {
-            let dx = u - 8;
-            let dy = v - 9;
-            if dx * dx + dy * dy <= 28 {
-                if dy < -1 && (dx.abs() <= 2) {
-                    Some(Color::rgb(142, 248, 128))
-                } else if dy >= 3 {
-                    Some(Color::rgb(242, 232, 186))
-                } else {
-                    Some(Color::rgb(32, 176, 56))
-                }
-            } else {
-                None
-            }
-        }
+        SpriteKind::BadgerShell => shell_billboard_pixel(
+            u,
+            v,
+            Color::rgb(142, 248, 128),
+            Color::rgb(242, 232, 186),
+            Color::rgb(32, 176, 56),
+        ),
+        SpriteKind::RedShell => shell_billboard_pixel(
+            u,
+            v,
+            Color::rgb(255, 148, 136),
+            Color::rgb(248, 240, 212),
+            Color::rgb(228, 36, 42),
+        ),
         SpriteKind::Prop(variant) => {
             if variant == 2 && theme.night_stars {
                 // Neon pylon for Starlight Raceway.
@@ -809,6 +883,8 @@ struct KartSprite {
     drifting: i8,
     drift_charge: u8,
     boost: bool,
+    star: bool,
+    ghost: bool,
     spin: u8,
     steer_tilt: i8,
     view: KartView,
@@ -829,6 +905,8 @@ impl KartSprite {
             drifting: kart.drifting(),
             drift_charge: kart.drift_charge(),
             boost: kart.boost_ticks() > 0,
+            star: kart.is_starred(),
+            ghost: kart.is_ghost(),
             spin: kart.spin_ticks(),
             steer_tilt: if is_player { kart.steer_visual() } else { 0 },
             view,
@@ -843,6 +921,9 @@ impl KartSprite {
             u
         };
         if !(0..16).contains(&u) || !(0..16).contains(&v) {
+            return None;
+        }
+        if self.ghost && ((u + v + (self.tick as i32)) & 1) == 0 {
             return None;
         }
         let u = if self.spin > 0 && ((self.spin / 3) & 1) == 1 {
@@ -866,11 +947,26 @@ impl KartSprite {
             });
         }
 
-        match self.view {
+        let base = match self.view {
             KartView::Rear => self.pixel_rear(u, v),
             KartView::SideRight => self.pixel_side(u, v),
             KartView::SideLeft => self.pixel_side(15 - u, v),
             KartView::Front => self.pixel_front(u, v),
+        }?;
+
+        if self.star {
+            let phase = ((self.tick as i32 + u + v) & 3) as u8;
+            let rainbow = match phase {
+                0 => Color::rgb(255, 72, 112),
+                1 => Color::rgb(255, 224, 52),
+                2 => Color::rgb(64, 238, 124),
+                _ => Color::rgb(72, 196, 255),
+            };
+            Some(blend_color(base, rainbow, 150))
+        } else if self.ghost {
+            Some(blend_color(base, Color::rgb(208, 236, 255), 145))
+        } else {
+            Some(base)
         }
     }
 
@@ -1059,37 +1155,99 @@ const BADGER_SHELL_ICON: [&[u8; 16]; 16] = [
     b"................",
 ];
 
-/// Immutable 20×20 HUD badge rendering a framed 16×16 pixel-art item icon.
+const SUPER_STAR_ICON: [&[u8; 16]; 16] = [
+    b"................",
+    b".......oo.......",
+    b"......oYYo......",
+    b"......oHYo......",
+    b".....oYHHYo.....",
+    b".ooooYHHHHYoooo.",
+    b"oYYYYYeYYeYYYYYo",
+    b".oYYYYeYYeYYYYo.",
+    b"..ooYYYYYYYYoo..",
+    b"...oYYYYYYYYo...",
+    b"...oYYYYYYYYo...",
+    b"..oYYYooooYYYo..",
+    b"..oYYo....oYYo..",
+    b"..ooo......ooo..",
+    b"................",
+    b"................",
+];
+
+const LIGHTNING_ICON: [&[u8; 16]; 16] = [
+    b"................",
+    b".......oooooo...",
+    b"......oYYYYYo...",
+    b".....oYWWYYo....",
+    b"....oYWWYYo.....",
+    b"...oYWWYYo......",
+    b"..oYWWYYYYoooo..",
+    b"..oYYYYWWYYYYo..",
+    b"...ooooYWWYYo...",
+    b"......oYWWYo....",
+    b".....oYWWYo.....",
+    b"....oYWWYo......",
+    b"...oYWWYo.......",
+    b"...oYYo.........",
+    b"...ooo..........",
+    b"................",
+];
+
+const FEATHER_ICON: [&[u8; 16]; 16] = [
+    b"................",
+    b".........ooooo..",
+    b".......ooWYYYo..",
+    b"......oWWYYYYo..",
+    b".....oWWYYWYYo..",
+    b"....oWWYYWWYo...",
+    b"...oWWYYWWYo....",
+    b"...oWYYWWYo.....",
+    b"..oWYYWWYo......",
+    b"..oYYWWYo.......",
+    b"..oYWWYo........",
+    b"..oQYYo.........",
+    b"..oQoo..........",
+    b".oQo............",
+    b".oo.............",
+    b"................",
+];
+
+const GHOST_ICON: [&[u8; 16]; 16] = [
+    b"................",
+    b".....oooooo.....",
+    b"...ooWWWWWWoo...",
+    b"..oWWWWWCCWWWo..",
+    b".oWWWWWWWWCCWWo.",
+    b".oWWeeWWeeWCWWo.",
+    b".oWWeeWWeeWCWWo.",
+    b".oWWWWWWWWWCWWo.",
+    b".oWWoeeeeoWCWWo.",
+    b".oWWWooooWWCWWo.",
+    b".oWWWWWWWWCCWWo.",
+    b"..oWWWWWWCCWWo..",
+    b"..oWWooWWooWWo..",
+    b"...oo..oo..oo...",
+    b"................",
+    b"................",
+];
+
+/// Immutable 16×16 pixel-art billboard sprite for a kart's trailing held item.
 #[derive(Clone, Copy)]
-struct ItemBadge {
+struct HeldItemSprite {
     item: ItemKind,
 }
 
-impl ItemBadge {
-    const SIZE: u32 = 20;
-    const BORDER: Color = Color::rgb(255, 218, 64);
-    const BEVEL: Color = Color::rgb(124, 92, 26);
-    const BG: Color = Color::rgb(18, 24, 46);
-
+impl HeldItemSprite {
     const fn new(item: ItemKind) -> Self {
         Self { item }
     }
 
-    fn pixel(&self, lx: u32, ly: u32) -> Color {
-        if lx == 0 || ly == 0 || lx + 1 == Self::SIZE || ly + 1 == Self::SIZE {
-            Self::BORDER
-        } else if lx == 1 || ly == 1 || lx + 2 == Self::SIZE || ly + 2 == Self::SIZE {
-            Self::BEVEL
-        } else {
-            self.icon_pixel((lx - 2) as usize, (ly - 2) as usize)
-                .unwrap_or(Self::BG)
-        }
-    }
-
-    fn icon_pixel(&self, ix: usize, iy: usize) -> Option<Color> {
-        if ix >= 16 || iy >= 16 {
+    fn pixel(&self, u: i32, v: i32) -> Option<Color> {
+        if !(0..16).contains(&u) || !(0..16).contains(&v) {
             return None;
         }
+        let ix = u as usize;
+        let iy = v as usize;
         match self.item {
             ItemKind::None => None,
             ItemKind::TurboBerry => match TURBO_BERRY_ICON[iy][ix] {
@@ -1121,6 +1279,43 @@ impl ItemBadge {
                 b'L' => Some(Color::rgb(138, 246, 118)),
                 b'W' => Some(Color::rgb(246, 248, 250)),
                 b'C' => Some(Color::rgb(226, 208, 152)),
+                _ => None,
+            },
+            ItemKind::RedShell => match BADGER_SHELL_ICON[iy][ix] {
+                b'o' => Some(Color::rgb(58, 12, 16)),
+                b'd' => Some(Color::rgb(126, 18, 24)),
+                b'D' => Some(Color::rgb(176, 24, 32)),
+                b'G' => Some(Color::rgb(232, 42, 48)),
+                b'L' => Some(Color::rgb(255, 142, 132)),
+                b'W' => Some(Color::rgb(248, 248, 252)),
+                b'C' => Some(Color::rgb(238, 222, 174)),
+                _ => None,
+            },
+            ItemKind::SuperStar => match SUPER_STAR_ICON[iy][ix] {
+                b'o' => Some(Color::rgb(112, 68, 12)),
+                b'Y' => Some(Color::rgb(255, 212, 36)),
+                b'H' => Some(Color::rgb(255, 248, 176)),
+                b'e' => Some(Color::rgb(24, 24, 32)),
+                _ => None,
+            },
+            ItemKind::Lightning => match LIGHTNING_ICON[iy][ix] {
+                b'o' => Some(Color::rgb(82, 58, 12)),
+                b'Y' => Some(Color::rgb(255, 216, 36)),
+                b'W' => Some(Color::rgb(248, 252, 255)),
+                _ => None,
+            },
+            ItemKind::Feather => match FEATHER_ICON[iy][ix] {
+                b'o' => Some(Color::rgb(78, 52, 22)),
+                b'Y' => Some(Color::rgb(255, 198, 64)),
+                b'W' => Some(Color::rgb(248, 246, 236)),
+                b'Q' => Some(Color::rgb(196, 142, 72)),
+                _ => None,
+            },
+            ItemKind::Ghost => match GHOST_ICON[iy][ix] {
+                b'o' => Some(Color::rgb(46, 54, 78)),
+                b'W' => Some(Color::rgb(244, 248, 255)),
+                b'C' => Some(Color::rgb(176, 206, 242)),
+                b'e' => Some(Color::rgb(24, 26, 40)),
                 _ => None,
             },
         }
@@ -1213,6 +1408,28 @@ fn draw_lap_badge_row(
 }
 
 #[inline]
+const fn shell_billboard_pixel(
+    u: i32,
+    v: i32,
+    highlight: Color,
+    rim: Color,
+    body: Color,
+) -> Option<Color> {
+    let dx = u - 8;
+    let dy = v - 9;
+    if dx * dx + dy * dy > 28 {
+        return None;
+    }
+    if dy < -1 && dx.abs() <= 2 {
+        Some(highlight)
+    } else if dy >= 3 {
+        Some(rim)
+    } else {
+        Some(body)
+    }
+}
+
+#[inline]
 const fn blend_color(a: Color, b: Color, alpha: u8) -> Color {
     let inv = 255u16 - alpha as u16;
     let al = alpha as u16;
@@ -1228,34 +1445,151 @@ mod tests {
     use super::*;
 
     #[test]
-    fn item_badge_renders_distinct_silhouettes_and_empty_slot() {
+    fn held_item_sprite_renders_distinct_silhouettes_and_empty_slot() {
         let render = |item| {
-            let badge = ItemBadge::new(item);
-            let mut out = [ItemBadge::BG; 256];
-            for y in 0..16u32 {
-                for x in 0..16u32 {
-                    out[(y * 16 + x) as usize] = badge.pixel(x + 2, y + 2);
+            let spr = HeldItemSprite::new(item);
+            let mut out = [None; 256];
+            for y in 0..16i32 {
+                for x in 0..16i32 {
+                    out[(y * 16 + x) as usize] = spr.pixel(x, y);
                 }
             }
             out
         };
 
         let empty = render(ItemKind::None);
-        let berry = render(ItemKind::TurboBerry);
-        let banana = render(ItemKind::Banana);
-        let shell = render(ItemKind::BadgerShell);
+        let all_items = [
+            ItemKind::TurboBerry,
+            ItemKind::Banana,
+            ItemKind::BadgerShell,
+            ItemKind::RedShell,
+            ItemKind::SuperStar,
+            ItemKind::Lightning,
+            ItemKind::Feather,
+            ItemKind::Ghost,
+        ];
+        let rendered: [[Option<Color>; 256]; 8] = all_items.map(render);
 
-        assert!(empty.iter().all(|&c| c == ItemBadge::BG));
-        assert_eq!(
-            ItemBadge::new(ItemKind::None).pixel(0, 0),
-            ItemBadge::BORDER
-        );
-        for icon in [berry, banana, shell] {
-            assert!(icon.iter().filter(|&&c| c != ItemBadge::BG).count() >= 50);
+        assert!(empty.iter().all(Option::is_none));
+        for (idx, icon) in rendered.iter().enumerate() {
+            assert!(
+                icon.iter().filter(|c| c.is_some()).count() >= 50,
+                "item {:?} must render a visible silhouette",
+                all_items[idx]
+            );
+            for other in (idx + 1)..rendered.len() {
+                assert_ne!(
+                    *icon, rendered[other],
+                    "items {:?} and {:?} must render distinct icons",
+                    all_items[idx], all_items[other]
+                );
+            }
         }
-        assert_ne!(berry, banana);
-        assert_ne!(banana, shell);
-        assert_ne!(berry, shell);
+    }
+
+    #[test]
+    fn held_item_trails_behind_kart_in_all_viewports_without_top_right_hud_box() {
+        use crate::entity::ControllerKind;
+        use crate::track::TrackId;
+
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let base_karts = [
+            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
+            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
+        ];
+        let hazards = [None; MAX_HAZARDS];
+        let cds = [0u16; MAX_ITEM_BOXES];
+
+        let empty_scene =
+            RaceScene::new(&track, &base_karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+        let vp_1p = Viewport {
+            x: 0,
+            y: 0,
+            w: SURFACE_WIDTH,
+            h: SURFACE_HEIGHT,
+            kart_slot: 0,
+        };
+        let (empty_sprites, empty_count) =
+            empty_scene.collect_projected_sprites(Mode7Camera::trailing(vp_1p, &base_karts[0]));
+        assert!(
+            !empty_sprites[..empty_count]
+                .iter()
+                .any(|s| matches!(s.kind, SpriteKind::HeldItem(_))),
+            "no held item sprite should be emitted when karts hold nothing"
+        );
+
+        let mut empty_top_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        empty_scene.sample_row(0, 4, &mut empty_top_row);
+
+        let mut karts = base_karts;
+        karts[0].collect_item(ItemKind::TurboBerry);
+        karts[1].collect_item(ItemKind::Banana);
+        let held_scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+
+        // Top-right corner must remain clean sky/background (no HUD item box).
+        let mut held_top_row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        held_scene.sample_row(0, 4, &mut held_top_row);
+        assert_eq!(
+            &empty_top_row[SURFACE_WIDTH as usize - 28..],
+            &held_top_row[SURFACE_WIDTH as usize - 28..],
+            "top-right corner must not draw a held item HUD box"
+        );
+
+        // Across 1P (320x180), 2P (320x89), and 4P (159x89), the player's held item must project
+        // closer to the camera than the player's kart and fit cleanly within the viewport.
+        let (p0_body, _) = racer_kart_colors(0);
+        for (w, h) in [
+            (SURFACE_WIDTH, SURFACE_HEIGHT),
+            (SURFACE_WIDTH, 89),
+            (159, 89),
+        ] {
+            let vp = Viewport {
+                x: 0,
+                y: 0,
+                w,
+                h,
+                kart_slot: 0,
+            };
+            let cam = Mode7Camera::trailing(vp, &karts[0]);
+            let (sprites, count) = held_scene.collect_projected_sprites(cam);
+            let player = sprites[..count]
+                .iter()
+                .find(|s| matches!(s.kind, SpriteKind::Kart(k) if k.body == p0_body))
+                .expect("player kart must be projected");
+            let held = sprites[..count]
+                .iter()
+                .find(|s| matches!(s.kind, SpriteKind::HeldItem(ItemKind::TurboBerry)))
+                .expect("player held item must be projected behind kart");
+
+            assert!(
+                held.depth < player.depth,
+                "held item must trail behind player kart (closer to camera)"
+            );
+            assert_eq!(held.sx, player.sx);
+            assert!(
+                held.bottom_y < h as i32,
+                "held item must stay inside viewport"
+            );
+            assert!(held.bottom_y - held.height >= 0);
+        }
+
+        // Held item pixels (Turbo Berry red) must appear directly behind the player kart.
+        let berry_red = Color::rgb(232, 34, 48);
+        let mut found_berry = false;
+        let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        for y in 150..176u32 {
+            held_scene.sample_row(0, y, &mut row);
+            if row[148..172].contains(&berry_red) {
+                found_berry = true;
+                break;
+            }
+        }
+        assert!(
+            found_berry,
+            "held item sprite must be visible behind the player's kart"
+        );
     }
 
     #[test]
@@ -1331,6 +1665,8 @@ mod tests {
                 drifting: 0,
                 drift_charge: 0,
                 boost: false,
+                star: false,
+                ghost: false,
                 spin: 0,
                 steer_tilt: 0,
                 view,

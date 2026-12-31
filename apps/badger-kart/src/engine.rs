@@ -9,8 +9,8 @@ use badger_compositor::{
 
 use crate::ai::WaypointDriver;
 use crate::entity::{
-    ControllerKind, Hazard, ItemKind, Kart, KartInput, RaceClass, CUP_POINTS, MAX_HAZARDS,
-    MAX_PLAYERS,
+    ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, RaceClass, CUP_POINTS,
+    MAX_HAZARDS, MAX_PLAYERS,
 };
 use crate::math::LcgRng;
 use crate::mode7::{RaceScene, BADGER_KART_SURFACE_ID};
@@ -220,6 +220,7 @@ pub struct BadgerKartSession {
     item_box_cooldowns: [u16; MAX_ITEM_BOXES],
     next_finish_order: u8,
     bump_sfx_cooldown: u8,
+    lightning_flash_ticks: u8,
     pads: GamepadBank,
     keys: KeyboardDriver,
     clock: RaceClock,
@@ -264,6 +265,7 @@ impl BadgerKartSession {
             item_box_cooldowns: [0; MAX_ITEM_BOXES],
             next_finish_order: 1,
             bump_sfx_cooldown: 0,
+            lightning_flash_ticks: 0,
             pads,
             keys: KeyboardDriver::default(),
             clock: RaceClock::default(),
@@ -448,6 +450,7 @@ impl BadgerKartSession {
             self.countdown_stage(),
             self.human_player_count(),
         )
+        .with_lightning_flash(self.lightning_flash_ticks)
     }
 
     fn reset_grid(&mut self, keep_cup_points: bool) {
@@ -463,6 +466,7 @@ impl BadgerKartSession {
         self.hazards = [None; MAX_HAZARDS];
         self.item_box_cooldowns = [0; MAX_ITEM_BOXES];
         self.next_finish_order = 1;
+        self.lightning_flash_ticks = 0;
         self.keys.reset();
     }
 
@@ -492,6 +496,7 @@ impl BadgerKartSession {
 
         self.keys.decay();
         self.bump_sfx_cooldown = self.bump_sfx_cooldown.saturating_sub(1);
+        self.lightning_flash_ticks = self.lightning_flash_ticks.saturating_sub(1);
         for cd in &mut self.item_box_cooldowns {
             *cd = cd.saturating_sub(1);
         }
@@ -598,27 +603,85 @@ impl BadgerKartSession {
     }
 
     fn fire_item(&mut self, slot: usize) {
-        match self.karts[slot].consume_item() {
-            ItemKind::None => {}
+        let local_sfx = match self.karts[slot].consume_item() {
+            ItemKind::None => return,
             ItemKind::TurboBerry => {
                 self.karts[slot].trigger_boost(36);
-                if slot == 0 {
-                    self.synth.play(KartSfx::Boost);
-                }
+                Some(KartSfx::Boost)
             }
             ItemKind::Banana => {
                 self.spawn_hazard(Hazard::dropped_banana(&self.karts[slot]));
-                if slot == 0 {
-                    self.synth.play(KartSfx::ItemFire);
-                }
+                Some(KartSfx::ItemFire)
             }
             ItemKind::BadgerShell => {
                 self.spawn_hazard(Hazard::fired_shell(&self.karts[slot]));
-                if slot == 0 {
-                    self.synth.play(KartSfx::ItemFire);
+                Some(KartSfx::ItemFire)
+            }
+            ItemKind::RedShell => {
+                self.spawn_hazard(Hazard::fired_red_shell(&self.karts[slot]));
+                Some(KartSfx::ItemFire)
+            }
+            ItemKind::SuperStar => {
+                self.karts[slot].trigger_star(180);
+                Some(KartSfx::StarPower)
+            }
+            ItemKind::Lightning => {
+                self.lightning_flash_ticks = 12;
+                for (other_idx, kart) in self.karts.iter_mut().enumerate() {
+                    if other_idx != slot {
+                        kart.trigger_lightning_hit(150);
+                    }
                 }
+                self.synth.play(KartSfx::Lightning);
+                None
+            }
+            ItemKind::Feather => {
+                self.karts[slot].trigger_feather_jump();
+                Some(KartSfx::FeatherJump)
+            }
+            ItemKind::Ghost => {
+                self.karts[slot].trigger_ghost(150);
+                if let Some(victim) = self.nearest_rival_matching(
+                    self.karts[slot].x_texel(),
+                    self.karts[slot].y_texel(),
+                    slot,
+                    |k| k.held_item() != ItemKind::None,
+                ) {
+                    let stolen = self.karts[victim].consume_item();
+                    self.karts[slot].collect_item(stolen);
+                }
+                Some(KartSfx::GhostSteal)
+            }
+        };
+        if slot == 0 {
+            if let Some(sfx) = local_sfx {
+                self.synth.play(sfx);
             }
         }
+    }
+
+    fn nearest_rival_matching(
+        &self,
+        origin_x: i32,
+        origin_y: i32,
+        exclude_slot: usize,
+        matches: impl Fn(&Kart) -> bool,
+    ) -> Option<usize> {
+        let mut best_slot = None;
+        let mut best_dist_sq = i32::MAX;
+        for (idx, kart) in self.karts.iter().enumerate() {
+            if idx == exclude_slot || kart.is_ghost() || !matches(kart) {
+                continue;
+            }
+            let dx = kart.x_texel() - origin_x;
+            let dy = kart.y_texel() - origin_y;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq < best_dist_sq {
+                best_dist_sq = dist_sq;
+                best_slot = Some(idx);
+            }
+        }
+        best_slot
     }
 
     fn spawn_hazard(&mut self, hazard: Hazard) {
@@ -630,58 +693,88 @@ impl BadgerKartSession {
     }
 
     fn step_hazards(&mut self) {
-        for slot in &mut self.hazards {
-            let Some(mut h) = *slot else {
+        for idx in 0..MAX_HAZARDS {
+            let Some(mut h) = self.hazards[idx] else {
                 continue;
             };
+            if h.kind() == HazardKind::RedShell {
+                if let Some(target_idx) = self.nearest_rival_matching(
+                    h.x_texel(),
+                    h.y_texel(),
+                    usize::from(h.owner()),
+                    |_| true,
+                ) {
+                    let target = &self.karts[target_idx];
+                    h.steer_homing(target.x_texel(), target.y_texel());
+                }
+            }
             if !h.advance(&self.track) {
-                *slot = None;
+                self.hazards[idx] = None;
                 continue;
             }
             let mut hit = false;
             for (k_idx, kart) in self.karts.iter_mut().enumerate() {
                 if h.hits(kart) {
-                    kart.trigger_spinout();
-                    if k_idx == 0 {
-                        self.synth.play(KartSfx::Spinout);
+                    if !kart.is_starred() {
+                        kart.trigger_spinout();
+                        if k_idx == 0 {
+                            self.synth.play(KartSfx::Spinout);
+                        }
                     }
                     hit = true;
                     break;
                 }
             }
-            *slot = if hit { None } else { Some(h) };
+            self.hazards[idx] = if hit { None } else { Some(h) };
         }
     }
 
     fn roll_item_for_rank(&mut self, rank: u8) -> ItemKind {
-        let r = self.rng.next_bounded(100);
-        match rank {
-            1 => {
-                if r < 60 {
-                    ItemKind::Banana
-                } else if r < 88 {
-                    ItemKind::BadgerShell
-                } else {
-                    ItemKind::TurboBerry
-                }
-            }
-            2 | 3 => {
-                if r < 40 {
-                    ItemKind::TurboBerry
-                } else if r < 75 {
-                    ItemKind::BadgerShell
-                } else {
-                    ItemKind::Banana
-                }
-            }
-            _ => {
-                if r < 65 {
-                    ItemKind::TurboBerry
-                } else {
-                    ItemKind::BadgerShell
-                }
+        const TABLES: [&[(u32, ItemKind)]; 4] = [
+            // 1st place: defensive items + occasional feather/boost
+            &[
+                (42, ItemKind::Banana),
+                (70, ItemKind::BadgerShell),
+                (86, ItemKind::Feather),
+                (100, ItemKind::TurboBerry),
+            ],
+            // 2nd place: balanced offense & utility
+            &[
+                (24, ItemKind::RedShell),
+                (46, ItemKind::TurboBerry),
+                (64, ItemKind::BadgerShell),
+                (78, ItemKind::Banana),
+                (90, ItemKind::Feather),
+                (100, ItemKind::Ghost),
+            ],
+            // 3rd place: strong catch-up items
+            &[
+                (24, ItemKind::RedShell),
+                (44, ItemKind::TurboBerry),
+                (60, ItemKind::Ghost),
+                (74, ItemKind::SuperStar),
+                (86, ItemKind::Feather),
+                (94, ItemKind::BadgerShell),
+                (100, ItemKind::Lightning),
+            ],
+            // 4th place: classic Super Mario Kart comeback power-ups
+            &[
+                (26, ItemKind::SuperStar),
+                (46, ItemKind::Lightning),
+                (66, ItemKind::RedShell),
+                (84, ItemKind::TurboBerry),
+                (94, ItemKind::Ghost),
+                (100, ItemKind::Feather),
+            ],
+        ];
+        let table = TABLES[usize::from(rank.saturating_sub(1)).min(TABLES.len() - 1)];
+        let roll = self.rng.next_bounded(100);
+        for &(cutoff, item) in table {
+            if roll < cutoff {
+                return item;
             }
         }
+        ItemKind::TurboBerry
     }
 
     fn conclude_race(&mut self) {
@@ -1060,5 +1153,171 @@ mod tests {
         game.collect_item_boxes();
         assert_ne!(game.karts[0].held_item(), ItemKind::None);
         assert_eq!(game.item_box_cooldowns[0], ITEM_BOX_RESPAWN_TICKS);
+    }
+
+    #[test]
+    fn red_shell_homes_onto_rival_and_spins_them_out() {
+        let mut game = BadgerKartSession::new();
+        game.start_racing_now();
+        // Place rival 1 offset ahead and to the side of player 0 so a straight shell would miss.
+        let p0x = game.karts[0].x_texel();
+        let p0y = game.karts[0].y_texel();
+        move_kart_to(&mut game.karts[1], p0x + 42, p0y - 18);
+        // Move other karts far away so rival 1 is the nearest target.
+        move_kart_to(&mut game.karts[2], p0x - 200, p0y - 200);
+        move_kart_to(&mut game.karts[3], p0x - 220, p0y - 200);
+
+        game.karts[0].collect_item(ItemKind::RedShell);
+        game.fire_item(0);
+        assert_eq!(game.karts[0].held_item(), ItemKind::None);
+        assert!(game
+            .hazards
+            .iter()
+            .flatten()
+            .any(|h| h.kind() == HazardKind::RedShell));
+
+        for _ in 0..40 {
+            game.step_hazards();
+            if game.karts[1].spin_ticks() > 0 {
+                break;
+            }
+        }
+        assert!(
+            game.karts[1].spin_ticks() > 0,
+            "homing red shell must steer into and spin out rival 1"
+        );
+    }
+
+    #[test]
+    fn super_star_grants_invincibility_and_knocks_out_rivals_on_bump() {
+        let mut game = BadgerKartSession::new();
+        game.start_racing_now();
+        game.karts[0].collect_item(ItemKind::SuperStar);
+        game.fire_item(0);
+        assert!(game.karts[0].is_starred());
+
+        // Bumping into rival 1 while starred must spin out rival 1 and leave player 0 intact.
+        let p0x = game.karts[0].x_texel();
+        let p0y = game.karts[0].y_texel();
+        move_kart_to(&mut game.karts[1], p0x + 6, p0y);
+        game.resolve_kart_bumps();
+        assert_eq!(game.karts[0].spin_ticks(), 0);
+        assert!(
+            game.karts[1].spin_ticks() > 0,
+            "starred kart must spin out rival on contact"
+        );
+
+        // Starred kart must destroy a banana hazard without spinning out.
+        game.hazards[0] = Some(Hazard::dropped_banana(&game.karts[1]));
+        let hx = game.hazards[0].unwrap().x_texel();
+        let hy = game.hazards[0].unwrap().y_texel();
+        move_kart_to(&mut game.karts[0], hx, hy);
+        game.step_hazards();
+        assert!(game.hazards[0].is_none());
+        assert_eq!(game.karts[0].spin_ticks(), 0);
+    }
+
+    #[test]
+    fn lightning_shrinks_and_spins_out_rivals_while_sparing_user_and_starred() {
+        let mut game = BadgerKartSession::new();
+        game.start_racing_now();
+        game.karts[2].trigger_star(90);
+        game.karts[0].collect_item(ItemKind::Lightning);
+        game.fire_item(0);
+
+        assert!(game.lightning_flash_ticks > 0);
+        assert!(!game.karts[0].is_shrunk());
+        assert_eq!(game.karts[0].spin_ticks(), 0);
+
+        assert!(game.karts[1].is_shrunk());
+        assert!(game.karts[1].spin_ticks() > 0);
+
+        // Starred kart 2 must be immune to Lightning.
+        assert!(!game.karts[2].is_shrunk());
+        assert_eq!(game.karts[2].spin_ticks(), 0);
+
+        assert!(game.karts[3].is_shrunk());
+        assert!(game.karts[3].spin_ticks() > 0);
+    }
+
+    #[test]
+    fn feather_super_jump_leaps_cleanly_over_hazards() {
+        let mut game = BadgerKartSession::new();
+        game.start_racing_now();
+        game.karts[0].collect_item(ItemKind::Feather);
+        game.fire_item(0);
+
+        // Advance 3 ticks so the kart climbs well above the hazard-clear altitude.
+        let mut order = 1;
+        for _ in 0..3 {
+            game.karts[0].step(
+                KartInput::new(0, true, false, false, false),
+                &game.track,
+                game.race_class,
+                &mut order,
+            );
+        }
+        assert!(
+            game.karts[0].hop_z() >= 18,
+            "feather jump must lift kart above normal hop height, got {}",
+            game.karts[0].hop_z()
+        );
+
+        let banana = Hazard::dropped_banana(&game.karts[1]);
+        move_kart_to(&mut game.karts[0], banana.x_texel(), banana.y_texel());
+        assert!(
+            !banana.hits(&game.karts[0]),
+            "airborne feather-jumping kart must leap over ground hazards"
+        );
+    }
+
+    #[test]
+    fn ghost_steals_rival_item_and_phases_through_hazards() {
+        let mut game = BadgerKartSession::new();
+        game.start_racing_now();
+        game.karts[1].collect_item(ItemKind::SuperStar);
+        game.karts[0].collect_item(ItemKind::Ghost);
+        game.fire_item(0);
+
+        assert!(game.karts[0].is_ghost());
+        assert_eq!(
+            game.karts[0].held_item(),
+            ItemKind::SuperStar,
+            "ghost must steal rival's held item"
+        );
+        assert_eq!(game.karts[1].held_item(), ItemKind::None);
+
+        let banana = Hazard::dropped_banana(&game.karts[2]);
+        move_kart_to(&mut game.karts[0], banana.x_texel(), banana.y_texel());
+        assert!(
+            !banana.hits(&game.karts[0]),
+            "ghost kart must phase through hazards"
+        );
+    }
+
+    #[test]
+    fn rank_item_rolls_cover_all_eight_items() {
+        let mut game = BadgerKartSession::new();
+        let mut seen = [false; 8];
+        for rank in 1..=4u8 {
+            for _ in 0..80 {
+                let idx = match game.roll_item_for_rank(rank) {
+                    ItemKind::TurboBerry => 0,
+                    ItemKind::Banana => 1,
+                    ItemKind::BadgerShell => 2,
+                    ItemKind::RedShell => 3,
+                    ItemKind::SuperStar => 4,
+                    ItemKind::Lightning => 5,
+                    ItemKind::Feather => 6,
+                    ItemKind::Ghost => 7,
+                    ItemKind::None => panic!("item box must never roll ItemKind::None"),
+                };
+                seen[idx] = true;
+            }
+        }
+        assert!(
+            seen.iter().all(|&s| s),
+            "all 8 Super Mario Kart-inspired items must be rollable across ranks: {seen:?}"
+        );
     }
 }

@@ -8,8 +8,9 @@
 //! - Automatic 1P fullscreen, 2P horizontal split, and 3–4P 2×2 splitscreen with up to 4 USB
 //!   controllers (`GamepadState`) and zero-heap waypoint CPU drivers.
 //! - SNES-style hop & drift with Mini-Turbo boost, 4 Grand Prix circuits (`Badger Circuit`,
-//!   `Dune Drift`, `Frost Lake`, `Starlight Raceway`), Item Boxes (`Turbo Berry`, `Banana`,
-//!   `Badger Shell`), and 48 kHz integer stereo engine + racing synth (`AudioSource`).
+//!   `Dune Drift`, `Frost Lake`, `Starlight Raceway`), 8 Super Mario Kart-inspired Item Box
+//!   power-ups (`Turbo Berry`, `Banana`, `Badger Shell`, `Red Shell`, `Super Star`, `Lightning`,
+//!   `Feather`, `Ghost`), and 48 kHz integer stereo engine + racing synth (`AudioSource`).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -292,13 +293,23 @@ mod tests {
             panic!("expected InfoList overlay in Items phase");
         };
         assert_eq!(list.title(), "ITEMS");
-        assert_eq!(list.entries().len(), 3);
+        assert_eq!(list.entries().len(), 8);
         assert_eq!(list.entries()[0].name(), "TURBO BERRY");
         assert!(list.entries()[0].description().contains("boost"));
         assert_eq!(list.entries()[1].name(), "BANANA");
         assert!(list.entries()[1].description().contains("spin out"));
         assert_eq!(list.entries()[2].name(), "BADGER SHELL");
         assert!(list.entries()[2].description().contains("bounces"));
+        assert_eq!(list.entries()[3].name(), "RED SHELL");
+        assert!(list.entries()[3].description().contains("Homing"));
+        assert_eq!(list.entries()[4].name(), "SUPER STAR");
+        assert!(list.entries()[4].description().contains("Invincible"));
+        assert_eq!(list.entries()[5].name(), "LIGHTNING");
+        assert!(list.entries()[5].description().contains("shrinks"));
+        assert_eq!(list.entries()[6].name(), "FEATHER");
+        assert!(list.entries()[6].description().contains("leap"));
+        assert_eq!(list.entries()[7].name(), "GHOST");
+        assert!(list.entries()[7].description().contains("steal"));
 
         // Release and press B2 -> returns to Setup with focus preserved on ITEMS.
         session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));

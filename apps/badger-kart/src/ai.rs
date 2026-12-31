@@ -111,7 +111,26 @@ impl<'a> WaypointDriver<'a> {
             }
             ItemKind::Banana => (self.tick.wrapping_add(slot as u32 * 13) % 45) == 0,
             ItemKind::BadgerShell => self.rival_ahead(slot, me),
+            ItemKind::RedShell => {
+                self.rival_ahead(slot, me) || (self.tick.wrapping_add(slot as u32 * 5) % 28) == 0
+            }
+            ItemKind::SuperStar => (self.tick.wrapping_add(slot as u32 * 5) % 12) == 0,
+            ItemKind::Lightning => (self.tick.wrapping_add(slot as u32 * 9) % 18) == 0,
+            ItemKind::Feather => {
+                diff.abs() < 18 && (self.tick.wrapping_add(slot as u32 * 11) % 30) == 0
+            }
+            ItemKind::Ghost => {
+                self.any_rival_holds_item(slot)
+                    || (self.tick.wrapping_add(slot as u32 * 17) % 40) == 0
+            }
         }
+    }
+
+    fn any_rival_holds_item(&self, slot: usize) -> bool {
+        self.karts
+            .iter()
+            .enumerate()
+            .any(|(idx, k)| idx != slot && k.held_item() != ItemKind::None)
     }
 
     fn rival_ahead(&self, slot: usize, me: &Kart) -> bool {

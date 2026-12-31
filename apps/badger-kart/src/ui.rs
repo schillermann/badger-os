@@ -19,6 +19,11 @@ const ACCENT_GOLD: Color = Color::rgb(255, 208, 42);
 const ACCENT_BERRY: Color = Color::rgb(255, 86, 92);
 const ACCENT_BANANA: Color = Color::rgb(255, 224, 38);
 const ACCENT_SHELL: Color = Color::rgb(52, 214, 84);
+const ACCENT_RED_SHELL: Color = Color::rgb(238, 52, 58);
+const ACCENT_STAR: Color = Color::rgb(255, 216, 48);
+const ACCENT_LIGHTNING: Color = Color::rgb(122, 220, 255);
+const ACCENT_FEATHER: Color = Color::rgb(255, 198, 84);
+const ACCENT_GHOST: Color = Color::rgb(198, 222, 255);
 
 /// English item reference entries displayed in the Badger Kart Items modal.
 pub const ITEM_GUIDE_ENTRIES: &[HudInfoEntry] = &[
@@ -32,6 +37,31 @@ pub const ITEM_GUIDE_ENTRIES: &[HudInfoEntry] = &[
         "BADGER SHELL",
         "Fires ahead, bounces & spins rivals",
         ACCENT_SHELL,
+    ),
+    HudInfoEntry::new(
+        "RED SHELL",
+        "Homing shell locks onto rivals ahead",
+        ACCENT_RED_SHELL,
+    ),
+    HudInfoEntry::new(
+        "SUPER STAR",
+        "Invincible rainbow speed, knocks rivals",
+        ACCENT_STAR,
+    ),
+    HudInfoEntry::new(
+        "LIGHTNING",
+        "Zaps, spins & shrinks all rival karts",
+        ACCENT_LIGHTNING,
+    ),
+    HudInfoEntry::new(
+        "FEATHER",
+        "High leap over hazards & off-road",
+        ACCENT_FEATHER,
+    ),
+    HudInfoEntry::new(
+        "GHOST",
+        "Phase through hazards & steal an item",
+        ACCENT_GHOST,
     ),
 ];
 

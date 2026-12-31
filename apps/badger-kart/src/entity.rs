@@ -3,7 +3,10 @@
 
 use badger_compositor::{Color, HudFigureColors};
 
-use crate::math::{cos_q10, cos_q10_fine, isqrt_u32, sin_q10, sin_q10_fine, POS_SHIFT, TRIG_SHIFT};
+use crate::math::{
+    angle_diff_i8, atan2_u8, cos_q10, cos_q10_fine, isqrt_u32, sin_q10, sin_q10_fine, POS_SHIFT,
+    TRIG_SHIFT,
+};
 use crate::track::{TileKind, TrackMap, WAYPOINT_COUNT, WORLD_TEXELS};
 
 /// Maximum simultaneous racers (up to 4 human controllers, rest filled by CPU).
@@ -12,6 +15,8 @@ pub const MAX_PLAYERS: usize = 4;
 pub const TOTAL_LAPS: u8 = 3;
 /// Maximum simultaneous track hazards (dropped bananas + flying badger shells).
 pub const MAX_HAZARDS: usize = 16;
+/// Minimum hop altitude (above normal hop peak of 15) that clears ground hazards and off-road.
+const SUPER_JUMP_CLEAR_Z: u8 = 18;
 
 /// Classic SNES Mario Kart Grand Prix points awarded for 1st..4th place.
 pub const CUP_POINTS: [u8; MAX_PLAYERS] = [9, 6, 3, 1];
@@ -133,6 +138,11 @@ pub enum ItemKind {
     TurboBerry,
     Banana,
     BadgerShell,
+    RedShell,
+    SuperStar,
+    Lightning,
+    Feather,
+    Ghost,
 }
 
 /// Active hazard type on the track.
@@ -140,6 +150,7 @@ pub enum ItemKind {
 pub enum HazardKind {
     Banana,
     BadgerShell,
+    RedShell,
 }
 
 /// Live hazard entity on the 2D track (`Q8` world coordinates).
@@ -156,6 +167,8 @@ pub struct Hazard {
 }
 
 impl Hazard {
+    const RED_SHELL_SPEED_Q8: i32 = 1_220;
+
     /// Drops a stationary banana behind `kart`.
     #[must_use]
     pub const fn dropped_banana(kart: &Kart) -> Self {
@@ -193,9 +206,32 @@ impl Hazard {
         }
     }
 
+    /// Launches a homing red shell ahead of `kart` that curves toward rivals.
+    #[must_use]
+    pub const fn fired_red_shell(kart: &Kart) -> Self {
+        let ang = kart.angle_q8();
+        let vx = (cos_q10_fine(ang) * Self::RED_SHELL_SPEED_Q8) >> TRIG_SHIFT;
+        let vy = (sin_q10_fine(ang) * Self::RED_SHELL_SPEED_Q8) >> TRIG_SHIFT;
+        Self {
+            kind: HazardKind::RedShell,
+            x_q8: kart.x_q8() + vx * 2,
+            y_q8: kart.y_q8() + vy * 2,
+            vx_q8: vx,
+            vy_q8: vy,
+            owner: kart.slot(),
+            grace_ticks: 10,
+            ttl_ticks: 210,
+        }
+    }
+
     #[must_use]
     pub const fn kind(&self) -> HazardKind {
         self.kind
+    }
+
+    #[must_use]
+    pub const fn owner(&self) -> u8 {
+        self.owner
     }
 
     #[must_use]
@@ -208,6 +244,19 @@ impl Hazard {
         self.y_q8 >> POS_SHIFT
     }
 
+    /// Smoothly steers a homing red shell toward `(target_x, target_y)` in world texels.
+    pub fn steer_homing(&mut self, target_x: i32, target_y: i32) {
+        if self.kind != HazardKind::RedShell {
+            return;
+        }
+        let cur_ang = atan2_u8(self.vy_q8, self.vx_q8);
+        let desired = atan2_u8(target_y - self.y_texel(), target_x - self.x_texel());
+        let step = angle_diff_i8(desired, cur_ang).clamp(-9, 9);
+        let next_ang = cur_ang.wrapping_add(step as u8);
+        self.vx_q8 = (cos_q10(next_ang) * Self::RED_SHELL_SPEED_Q8) >> TRIG_SHIFT;
+        self.vy_q8 = (sin_q10(next_ang) * Self::RED_SHELL_SPEED_Q8) >> TRIG_SHIFT;
+    }
+
     /// Advances this hazard by one tick; returns `false` when expired.
     pub fn advance(&mut self, track: &TrackMap) -> bool {
         if self.ttl_ticks == 0 {
@@ -217,17 +266,29 @@ impl Hazard {
         if self.grace_ticks > 0 {
             self.grace_ticks -= 1;
         }
-        if self.kind == HazardKind::BadgerShell {
-            let nx = self.x_q8 + self.vx_q8;
-            let ny = self.y_q8 + self.vy_q8;
-            if track.tile_at_texel(nx >> POS_SHIFT, self.y_q8 >> POS_SHIFT) == TileKind::Wall {
-                self.vx_q8 = -self.vx_q8;
-            } else {
-                self.x_q8 = nx;
+        match self.kind {
+            HazardKind::Banana => {}
+            HazardKind::BadgerShell => {
+                let nx = self.x_q8 + self.vx_q8;
+                let ny = self.y_q8 + self.vy_q8;
+                if track.tile_at_texel(nx >> POS_SHIFT, self.y_q8 >> POS_SHIFT) == TileKind::Wall {
+                    self.vx_q8 = -self.vx_q8;
+                } else {
+                    self.x_q8 = nx;
+                }
+                if track.tile_at_texel(self.x_q8 >> POS_SHIFT, ny >> POS_SHIFT) == TileKind::Wall {
+                    self.vy_q8 = -self.vy_q8;
+                } else {
+                    self.y_q8 = ny;
+                }
             }
-            if track.tile_at_texel(self.x_q8 >> POS_SHIFT, ny >> POS_SHIFT) == TileKind::Wall {
-                self.vy_q8 = -self.vy_q8;
-            } else {
+            HazardKind::RedShell => {
+                let nx = self.x_q8 + self.vx_q8;
+                let ny = self.y_q8 + self.vy_q8;
+                if track.tile_at_texel(nx >> POS_SHIFT, ny >> POS_SHIFT) == TileKind::Wall {
+                    return false;
+                }
+                self.x_q8 = nx;
                 self.y_q8 = ny;
             }
         }
@@ -237,6 +298,9 @@ impl Hazard {
     /// Returns `true` when this hazard hits `kart`.
     #[must_use]
     pub fn hits(&self, kart: &Kart) -> bool {
+        if kart.is_ghost() || kart.hop_z() >= SUPER_JUMP_CLEAR_Z {
+            return false;
+        }
         if self.grace_ticks > 0 && self.owner == kart.slot() {
             return false;
         }
@@ -305,6 +369,12 @@ impl DriftState {
         self.charge = 0;
     }
 
+    fn trigger_super_jump(&mut self) {
+        self.reset();
+        self.hop_vz = 10;
+        self.hop_z = self.hop_z.max(1);
+    }
+
     /// Updates hop/drift state; returns `(hopped, mini_turbo_boost_ticks)`.
     fn step(&mut self, drift_btn: bool, steer: i8, speed_q8: i32) -> (bool, u8) {
         let pressed = drift_btn && !self.prev_btn;
@@ -353,6 +423,9 @@ impl DriftState {
 struct KartStatus {
     boost_ticks: u8,
     spin_ticks: u8,
+    star_ticks: u8,
+    shrink_ticks: u8,
+    ghost_ticks: u8,
     held_item: ItemKind,
 }
 
@@ -361,8 +434,17 @@ impl KartStatus {
         Self {
             boost_ticks: 0,
             spin_ticks: 0,
+            star_ticks: 0,
+            shrink_ticks: 0,
+            ghost_ticks: 0,
             held_item: ItemKind::None,
         }
+    }
+
+    fn tick(&mut self) {
+        self.star_ticks = self.star_ticks.saturating_sub(1);
+        self.shrink_ticks = self.shrink_ticks.saturating_sub(1);
+        self.ghost_ticks = self.ghost_ticks.saturating_sub(1);
     }
 }
 
@@ -537,6 +619,21 @@ impl Kart {
     }
 
     #[must_use]
+    pub const fn is_starred(&self) -> bool {
+        self.status.star_ticks > 0
+    }
+
+    #[must_use]
+    pub const fn is_shrunk(&self) -> bool {
+        self.status.shrink_ticks > 0
+    }
+
+    #[must_use]
+    pub const fn is_ghost(&self) -> bool {
+        self.status.ghost_ticks > 0
+    }
+
+    #[must_use]
     pub const fn held_item(&self) -> ItemKind {
         self.status.held_item
     }
@@ -579,7 +676,33 @@ impl Kart {
         self.status.boost_ticks = self.status.boost_ticks.max(ticks);
     }
 
+    pub fn trigger_star(&mut self, ticks: u8) {
+        self.status.star_ticks = self.status.star_ticks.max(ticks);
+        self.status.spin_ticks = 0;
+        self.status.shrink_ticks = 0;
+    }
+
+    /// Zaps this kart with Lightning unless currently invincible or ghostly.
+    pub fn trigger_lightning_hit(&mut self, shrink_ticks: u8) {
+        if self.is_starred() || self.is_ghost() {
+            return;
+        }
+        self.status.shrink_ticks = self.status.shrink_ticks.max(shrink_ticks);
+        self.trigger_spinout();
+    }
+
+    pub fn trigger_feather_jump(&mut self) {
+        self.drift.trigger_super_jump();
+    }
+
+    pub fn trigger_ghost(&mut self, ticks: u8) {
+        self.status.ghost_ticks = self.status.ghost_ticks.max(ticks);
+    }
+
     pub fn trigger_spinout(&mut self) {
+        if self.is_starred() || self.is_ghost() {
+            return;
+        }
         if self.status.spin_ticks == 0 {
             self.status.spin_ticks = 26;
             self.drift.reset();
@@ -605,12 +728,22 @@ impl Kart {
         const MIN_SEP_TEXELS: i32 = 14;
         const MIN_SEP_Q8: i32 = MIN_SEP_TEXELS << POS_SHIFT;
 
+        if self.is_ghost() || other.is_ghost() {
+            return false;
+        }
+
         let dx = other.pose.x_q8 - self.pose.x_q8;
         let dy = other.pose.y_q8 - self.pose.y_q8;
         let dx_tex = dx >> POS_SHIFT;
         let dy_tex = dy >> POS_SHIFT;
         if dx_tex * dx_tex + dy_tex * dy_tex >= MIN_SEP_TEXELS * MIN_SEP_TEXELS {
             return false;
+        }
+
+        if self.is_starred() && !other.is_starred() {
+            other.trigger_spinout();
+        } else if other.is_starred() && !self.is_starred() {
+            self.trigger_spinout();
         }
 
         let (push_x, push_y) = if dx == 0 && dy == 0 {
@@ -647,6 +780,8 @@ impl Kart {
     ) -> KartStepEvents {
         let mut ev = KartStepEvents::default();
         self.pose.steer_visual = input.steer();
+
+        self.status.tick();
 
         if self.status.spin_ticks > 0 {
             self.status.spin_ticks -= 1;
@@ -691,16 +826,33 @@ impl Kart {
             ev.boost_pad = true;
         }
 
-        let mut max_speed = class.max_speed_q8();
-        if !tile.is_road() && self.status.boost_ticks == 0 {
+        let ignores_offroad = self.status.boost_ticks > 0
+            || self.is_starred()
+            || self.is_ghost()
+            || self.drift.hop_z >= SUPER_JUMP_CLEAR_Z;
+        let mut max_speed = if self.is_starred() {
+            (class.max_speed_q8() * 130) / 100
+        } else {
+            class.max_speed_q8()
+        };
+        if !tile.is_road() && !ignores_offroad {
             max_speed = (max_speed * 56) / 100;
+        }
+        if self.is_shrunk() {
+            max_speed = (max_speed * 72) / 100;
         }
         if self.status.boost_ticks > 0 {
             self.status.boost_ticks -= 1;
             max_speed = (class.max_speed_q8() * 138) / 100;
             self.pose.speed_q8 = (self.pose.speed_q8 + 58).min(max_speed);
         } else if input.throttle() {
-            let accel = if tile.is_road() { 26 } else { 14 };
+            let accel = if self.is_starred() {
+                44
+            } else if tile.is_road() || ignores_offroad {
+                26
+            } else {
+                14
+            };
             if self.pose.speed_q8 < max_speed {
                 self.pose.speed_q8 = (self.pose.speed_q8 + accel).min(max_speed);
             } else {

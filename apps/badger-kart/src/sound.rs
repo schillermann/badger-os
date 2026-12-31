@@ -36,6 +36,10 @@ pub enum KartSfx {
     ItemPickup,
     ItemFire,
     Spinout,
+    StarPower,
+    Lightning,
+    FeatherJump,
+    GhostSteal,
     LapFanfare,
     FinishFanfare,
 }
@@ -241,6 +245,10 @@ impl BadgerKartSynth {
             KartSfx::ItemPickup => self.sfx.trigger(660, 5, sr / 8),
             KartSfx::ItemFire => self.sfx.trigger(520, -4, sr / 9),
             KartSfx::Spinout => self.sfx.trigger(480, -3, sr / 3),
+            KartSfx::StarPower => self.sfx.trigger(523, 7, sr / 3),
+            KartSfx::Lightning => self.sfx.trigger(1_320, -14, sr / 2),
+            KartSfx::FeatherJump => self.sfx.trigger(360, 9, sr / 7),
+            KartSfx::GhostSteal => self.sfx.trigger(740, -5, sr / 4),
             KartSfx::LapFanfare => self.sfx.trigger(587, 3, sr / 3),
             KartSfx::FinishFanfare => self.sfx.trigger(784, 2, sr / 2),
         }
