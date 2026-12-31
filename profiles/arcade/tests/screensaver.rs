@@ -225,8 +225,9 @@ fn screensaver_can_be_started_manually_from_launcher_and_game_menus_without_rele
     assert_eq!(session.mode(), ConsoleMode::Launcher);
     assert_eq!(session.modal(), ConsoleModal::None);
 
-    // Also works from the in-game menu and returns to the active game on wake.
+    // Also works from the in-game menu (Select -> Controls, second Select -> Game Menu) and returns to the active game on wake.
     session.launch_selected();
+    assert!(tap(&mut session, PAD_SELECT));
     assert!(tap(&mut session, PAD_SELECT));
     for _ in 0..3 {
         assert!(tap(&mut session, PAD_DOWN));

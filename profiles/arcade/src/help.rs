@@ -97,7 +97,14 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
         | ControllerHelpContext::BadgerFall
         | ControllerHelpContext::BadgerKart => Some("B10: PAUSE"),
     };
-    if let Some(c) = draw_label(x, y, 112, 8, "B9: MENU", ACCENT_HELP) {
+    let select_txt = match ctx {
+        ControllerHelpContext::Launcher => "B9: MENU",
+        ControllerHelpContext::BadgerMaze
+        | ControllerHelpContext::BomberBadger
+        | ControllerHelpContext::BadgerFall
+        | ControllerHelpContext::BadgerKart => "B9: HELP",
+    };
+    if let Some(c) = draw_label(x, y, 112, 8, select_txt, ACCENT_HELP) {
         return Some(c);
     }
     if let Some(txt) = start_txt {
@@ -184,7 +191,7 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
 }
 
 fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color> {
-    // Leader line: B9: MENU -> B9 (Select) pill.
+    // Leader line: B9: MENU/HELP -> B9 (Select) pill.
     if x == 150 && (18..=58).contains(&y) {
         return Some(ACCENT_HELP);
     }

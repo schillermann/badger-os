@@ -20,7 +20,13 @@ pub(crate) struct HelpModal<'a> {
 }
 
 impl<'a> HelpModal<'a> {
-    const FOOTER: &'static str = "SELECT: MENU  |  START + SELECT: EXIT GAME";
+    const fn footer_for(ctx: ControllerHelpContext, return_to_menu: bool) -> &'static str {
+        match (ctx, return_to_menu) {
+            (ControllerHelpContext::Launcher, _) => "B2: BACK TO MENU",
+            (_, true) => "B2: BACK TO MENU  |  START + SELECT: EXIT GAME",
+            (_, false) => "SELECT: GAME MENU  |  START + SELECT: EXIT GAME",
+        }
+    }
 
     pub(crate) const fn new(
         session: &'a ConsoleSession,
@@ -71,7 +77,7 @@ impl Drawable for HelpModal<'_> {
                 title: ctx.title(),
                 close,
             },
-            Self::FOOTER,
+            Self::footer_for(ctx, self.return_to_menu),
             scale,
         );
         card.draw(fb);

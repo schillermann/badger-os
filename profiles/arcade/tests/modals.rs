@@ -152,29 +152,48 @@ fn power_off_menu_action_sets_one_shot_power_off_request() {
 }
 
 #[test]
-fn in_game_menu_freezes_simulation_and_exit_game_returns_to_launcher() {
+fn in_game_select_opens_game_controls_and_second_select_opens_game_menu() {
     let mut session = ConsoleSession::new();
     session.launch_selected();
     assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
 
     let (play_plain, _) = render_checksum(&session, 640, 360);
     assert!(tap(&mut session, PAD_SELECT));
-    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+    assert_eq!(
+        session.modal(),
+        ConsoleModal::Controls {
+            return_to_menu: false,
+        }
+    );
+    assert!(session.is_help_open());
+    assert!(!session.is_menu_open());
     assert!(
         !session.tick(1_000),
-        "gameplay simulation must freeze while Game Menu modal is open"
+        "gameplay simulation must freeze while Controller Guide modal is open"
     );
-    let (play_menu, play_bg) = render_checksum(&session, 640, 360);
+    let (play_controls, play_bg) = render_checksum(&session, 640, 360);
     assert_eq!(play_bg, Color::rgb(0, 0, 0));
-    assert_ne!(play_plain, play_menu);
+    assert_ne!(play_plain, play_controls);
 
-    // Back closes Game Menu and resumes gameplay.
+    // Back closes Controller Guide and resumes gameplay.
     assert!(tap(&mut session, PAD_BACK));
     assert_eq!(session.modal(), ConsoleModal::None);
     assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerMaze));
 
-    // Reopen, navigate to EXIT GAME (index 4), confirm -> returns to Launcher.
+    // Select opens Controller Guide; a second Select opens GAME MENU; EXIT GAME returns to Launcher.
     assert!(tap(&mut session, PAD_SELECT));
+    assert_eq!(
+        session.modal(),
+        ConsoleModal::Controls {
+            return_to_menu: false,
+        }
+    );
+    assert!(tap(&mut session, PAD_SELECT));
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+    assert!(
+        !session.tick(2_000),
+        "gameplay simulation must freeze while Game Menu modal is open"
+    );
     for _ in 0..4 {
         assert!(tap(&mut session, PAD_DOWN));
     }
@@ -182,6 +201,31 @@ fn in_game_menu_freezes_simulation_and_exit_game_returns_to_launcher() {
     assert!(tap(&mut session, PAD_CONFIRM));
     assert_eq!(session.mode(), ConsoleMode::Launcher);
     assert_eq!(session.modal(), ConsoleModal::None);
+}
+
+#[test]
+fn in_game_select_opens_controls_in_every_game() {
+    for (idx, &game) in GameId::ALL.iter().enumerate() {
+        let mut session = ConsoleSession::new();
+        let _ = session.select_index(idx);
+        session.launch_selected();
+        assert_eq!(session.mode(), ConsoleMode::Playing(game));
+
+        let (plain_crc, _) = render_checksum(&session, 640, 360);
+        assert!(tap(&mut session, PAD_SELECT));
+        assert_eq!(
+            session.modal(),
+            ConsoleModal::Controls {
+                return_to_menu: false,
+            },
+            "Select in {game:?} must open the game-specific Controller Guide instead of GAME MENU"
+        );
+        let (controls_crc, _) = render_checksum(&session, 640, 360);
+        assert_ne!(plain_crc, controls_crc);
+
+        assert!(tap(&mut session, PAD_BACK));
+        assert_eq!(session.modal(), ConsoleModal::None);
+    }
 }
 
 #[test]

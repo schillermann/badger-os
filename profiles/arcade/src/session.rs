@@ -807,28 +807,19 @@ impl ConsoleSession {
         }
     }
 
-    /// Opens the centered `Select` menu modal (freezes gameplay ticks while open).
-    pub fn open_menu(&mut self) -> bool {
+    fn open_modal(&mut self, modal: ConsoleModal, dirty: RenderDirty) -> bool {
         if let Some(game) = self.active_game.as_game_mut() {
             game.suspend_clock();
         }
-        self.modal = ConsoleModal::Menu { selected: 0 };
+        self.modal = modal;
         self.exit_hold.reset();
-        self.dirty = self.dirty.merge(RenderDirty::Modal);
+        self.dirty = self.dirty.merge(dirty);
         true
     }
 
-    /// Opens the centered Controller Guide (`CONTROLS`) modal directly (freezes gameplay ticks while open).
-    pub fn open_controls(&mut self) -> bool {
-        if let Some(game) = self.active_game.as_game_mut() {
-            game.suspend_clock();
-        }
-        self.modal = ConsoleModal::Controls {
-            return_to_menu: false,
-        };
-        self.exit_hold.reset();
-        self.dirty = self.dirty.merge(RenderDirty::Modal);
-        true
+    /// Opens the centered `Select` menu modal (freezes gameplay ticks while open).
+    pub fn open_menu(&mut self) -> bool {
+        self.open_modal(ConsoleModal::Menu { selected: 0 }, RenderDirty::Modal)
     }
 
     /// Opens or closes the centered `Select` menu modal (freezes gameplay ticks while open).
@@ -1276,13 +1267,15 @@ impl ConsoleSession {
                 }
 
                 // When Controls was opened directly via Select in gameplay, pressing Select opens GAME MENU.
-                if return_action.is_none()
-                    && matches!(self.mode, ConsoleMode::Playing(_))
+                if matches!(
+                    self.modal,
+                    ConsoleModal::Controls {
+                        return_to_menu: false
+                    }
+                ) && matches!(self.mode, ConsoleMode::Playing(_))
                     && button_pressed(pad, prev, MENU_GAMEPAD_BUTTON)
                 {
-                    self.open_menu();
-                    self.dirty = RenderDirty::Full;
-                    return true;
+                    return self.open_modal(ConsoleModal::Menu { selected: 0 }, RenderDirty::Full);
                 }
 
                 // Only B2 (right face button, PS4 Circle) exits/returns from sub-modals.
@@ -1423,7 +1416,12 @@ impl ConsoleSession {
                 }
                 // Select (B9) opens the game-specific Controller Guide modal directly and freezes gameplay.
                 if button_pressed(pad, prev, MENU_GAMEPAD_BUTTON) {
-                    return self.open_controls();
+                    return self.open_modal(
+                        ConsoleModal::Controls {
+                            return_to_menu: false,
+                        },
+                        RenderDirty::Modal,
+                    );
                 }
                 // Right analog stick is strictly a launcher screenshot-switcher and does nothing in-game.
                 if pad.dirs() == prev.dirs() && pad.buttons() == prev.buttons() {
