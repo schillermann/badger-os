@@ -98,7 +98,7 @@ pub enum ConsoleModal {
     Menu { selected: usize },
     /// Controller Guide diagram (`CONTROLS`), remembering whether to return to the menu on Back.
     Controls { return_to_menu: bool },
-    /// System version and live diagnostic data (`ABOUT`), returning to the menu on Back/Confirm.
+    /// System version and live diagnostic data (`ABOUT`), returning to the menu on Back (`B2`).
     About,
 }
 
@@ -187,17 +187,35 @@ impl ActiveGame {
 /// Duration in milliseconds that holding `Start` returns from gameplay to the launcher.
 const EXIT_HOLD_DURATION_MS: u64 = 800;
 
+/// USB HID gamepad button number (`1`-indexed) exiting/closing Badger Arcade modals
+/// (right face button `B2`, matching PlayStation Circle).
+pub const BACK_GAMEPAD_BUTTON: u8 = 2;
+
 /// USB HID gamepad button number (`1`-indexed) confirming buttons in Badger Arcade modals
-/// (bottom face button `B3`, matching PlayStation Cross).
+/// and launching the selected game in the launcher (bottom face button `B3`, matching PlayStation Cross).
 pub const CONFIRM_GAMEPAD_BUTTON: u8 = 3;
 
 /// Reserved USB HID gamepad button number (`1`-indexed) opening the Badger Arcade menu modal
 /// (`Select` / `B9` on the Hama USB controller).
 pub const MENU_GAMEPAD_BUTTON: u8 = 9;
 
-/// USB HID gamepad button number (`1`-indexed) launching the selected game in the Badger Arcade
-/// launcher (`Start` / `B10` on the Hama USB controller).
+/// USB HID gamepad button number (`1`-indexed) for the controller `Start` button (`B10` on the
+/// Hama USB controller, used in-game and for exit chords; does not launch games from the launcher).
 pub const START_GAMEPAD_BUTTON: u8 = 10;
+
+/// USB HID gamepad button number (`1`-indexed) for the controller `Home`/`Guide` exit button.
+const HOME_GAMEPAD_BUTTON: u8 = 13;
+
+/// Returns `true` when `button` transitioned from released (`prev`) to pressed (`pad`).
+fn button_pressed(pad: GamepadState, prev: GamepadState, button: u8) -> bool {
+    pad.button(button) && !prev.button(button)
+}
+
+/// Returns `true` when the gamepad holds the instant-exit chord (`Select + Start` or `Home`).
+fn is_exit_chord(pad: GamepadState) -> bool {
+    (pad.button(MENU_GAMEPAD_BUTTON) && pad.button(START_GAMEPAD_BUTTON))
+        || pad.button(HOME_GAMEPAD_BUTTON)
+}
 
 /// Cohesive hold-to-exit timer tracking whether `Start` (B10) has been held
 /// continuously for [`EXIT_HOLD_DURATION_MS`] during gameplay.
@@ -220,7 +238,7 @@ impl ExitHoldTimer {
     }
 
     fn observe(&mut self, pad: GamepadState) {
-        if pad.button(10) {
+        if pad.button(START_GAMEPAD_BUTTON) {
             if self.held_since.is_none() {
                 self.held_since = Some((pad.pad_id(), self.now_ms));
             }
@@ -931,6 +949,12 @@ impl ConsoleSession {
         true
     }
 
+    fn close_modal(&mut self) -> bool {
+        self.modal = ConsoleModal::None;
+        self.dirty = RenderDirty::Full;
+        true
+    }
+
     fn activate_menu_action(&mut self, selected: usize) -> bool {
         let actions = self.menu_actions();
         let action = actions[selected.min(actions.len().saturating_sub(1))];
@@ -939,9 +963,7 @@ impl ConsoleSession {
                 if action == MenuAction::Sound {
                     self.audio_volume.confirm();
                 }
-                self.modal = ConsoleModal::None;
-                self.dirty = RenderDirty::Full;
-                true
+                self.close_modal()
             }
             MenuAction::Controls => {
                 self.modal = ConsoleModal::Controls {
@@ -1013,18 +1035,12 @@ impl ConsoleSession {
             ConsoleInput::Confirm | ConsoleInput::App(AppInput::Enter | AppInput::Char(' ')) => {
                 self.activate_menu_action(selected)
             }
-            ConsoleInput::MenuBack | ConsoleInput::App(AppInput::Escape) => {
-                self.modal = ConsoleModal::None;
-                self.dirty = RenderDirty::Full;
-                true
-            }
+            ConsoleInput::MenuBack | ConsoleInput::App(AppInput::Escape) => self.close_modal(),
             ConsoleInput::Gamepad(pad) => {
                 let prev = self.latch_pad(pad);
 
                 // Allow exiting gameplay directly via Start+Select or Home even while menu is open.
-                if matches!(self.mode, ConsoleMode::Playing(_))
-                    && ((pad.button(9) && pad.button(10)) || pad.button(13))
-                {
+                if matches!(self.mode, ConsoleMode::Playing(_)) && is_exit_chord(pad) {
                     self.return_to_launcher();
                     return true;
                 }
@@ -1044,8 +1060,13 @@ impl ConsoleSession {
                     }
                 }
 
-                // Only B3 (bottom face button, PS4 Cross) confirms the focused modal button.
-                if pad.button(CONFIRM_GAMEPAD_BUTTON) && !prev.button(CONFIRM_GAMEPAD_BUTTON) {
+                // B2 (right face button, PS4 Circle) always exits/closes the modal.
+                if button_pressed(pad, prev, BACK_GAMEPAD_BUTTON) {
+                    return self.close_modal();
+                }
+
+                // B3 (bottom face button, PS4 Cross) confirms the focused modal button.
+                if button_pressed(pad, prev, CONFIRM_GAMEPAD_BUTTON) {
                     return self.activate_menu_action(selected);
                 }
                 false
@@ -1075,24 +1096,20 @@ impl ConsoleSession {
         input: ConsoleInput,
     ) -> bool {
         match input {
-            ConsoleInput::MenuBack
-            | ConsoleInput::Confirm
-            | ConsoleInput::App(AppInput::Escape | AppInput::Enter | AppInput::Char(' ')) => {
+            ConsoleInput::MenuBack | ConsoleInput::App(AppInput::Escape) => {
                 self.close_sub_modal(return_action)
             }
             ConsoleInput::Gamepad(pad) => {
                 let prev = self.latch_pad(pad);
 
                 // Allow exiting gameplay directly via Start+Select or Home even while a sub-modal is open.
-                if matches!(self.mode, ConsoleMode::Playing(_))
-                    && ((pad.button(9) && pad.button(10)) || pad.button(13))
-                {
+                if matches!(self.mode, ConsoleMode::Playing(_)) && is_exit_chord(pad) {
                     self.return_to_launcher();
                     return true;
                 }
 
-                // Only B3 (bottom face button, PS4 Cross) closes/returns from sub-modals.
-                if pad.button(CONFIRM_GAMEPAD_BUTTON) && !prev.button(CONFIRM_GAMEPAD_BUTTON) {
+                // Only B2 (right face button, PS4 Circle) exits/returns from sub-modals.
+                if button_pressed(pad, prev, BACK_GAMEPAD_BUTTON) {
                     return self.close_sub_modal(return_action);
                 }
                 false
@@ -1181,7 +1198,7 @@ impl ConsoleSession {
         }
         let prev = self.latch_pad(pad);
 
-        if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
+        if button_pressed(pad, prev, MENU_GAMEPAD_BUTTON) {
             return self.open_menu();
         }
 
@@ -1189,7 +1206,7 @@ impl ConsoleSession {
         let right_edge = pad.right() && !prev.right();
         let up_edge = pad.up() && !prev.up();
         let down_edge = pad.down() && !prev.down();
-        let start_edge = pad.button(START_GAMEPAD_BUTTON) && !prev.button(START_GAMEPAD_BUTTON);
+        let confirm_edge = button_pressed(pad, prev, CONFIRM_GAMEPAD_BUTTON);
         let rstick_left_edge = pad.right_stick_left() && !prev.right_stick_left();
         let rstick_right_edge = pad.right_stick_right() && !prev.right_stick_right();
 
@@ -1201,7 +1218,7 @@ impl ConsoleSession {
             self.handle_launcher_input(ConsoleInput::Up)
         } else if down_edge {
             self.handle_launcher_input(ConsoleInput::Down)
-        } else if start_edge {
+        } else if confirm_edge {
             self.launch_selected();
             true
         } else if rstick_left_edge {
@@ -1223,12 +1240,12 @@ impl ConsoleSession {
             ConsoleInput::Gamepad(pad) => {
                 let prev = self.latch_pad(pad);
                 // Classic console exit chord: Select (B9) + Start (B10), or Home/Guide (B13).
-                if (pad.button(MENU_GAMEPAD_BUTTON) && pad.button(10)) || pad.button(13) {
+                if is_exit_chord(pad) {
                     self.return_to_launcher();
                     return true;
                 }
                 // Select (B9) opens the centered Game Menu modal and freezes gameplay.
-                if pad.button(MENU_GAMEPAD_BUTTON) && !prev.button(MENU_GAMEPAD_BUTTON) {
+                if button_pressed(pad, prev, MENU_GAMEPAD_BUTTON) {
                     return self.open_menu();
                 }
                 // Right analog stick is strictly a launcher screenshot-switcher and does nothing in-game.

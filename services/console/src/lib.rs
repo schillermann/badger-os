@@ -37,9 +37,9 @@ pub use layout::{
 pub use render::ConsoleCompositor;
 pub use session::{
     ConsoleInput, ConsoleModal, ConsoleMode, ConsoleSession, ConsoleStatusBar, MenuAction,
-    RenderDirty, UsbLinkSpeed, UsbPollDiag, CONFIRM_GAMEPAD_BUTTON, DEFAULT_BUILD_VERSION,
-    GAME_MENU_ACTIONS, LAUNCHER_MENU_ACTIONS, MENU_GAMEPAD_BUTTON, SLIDESHOW_FRAME_COUNT,
-    SLIDESHOW_INTERVAL_MS, START_GAMEPAD_BUTTON,
+    RenderDirty, UsbLinkSpeed, UsbPollDiag, BACK_GAMEPAD_BUTTON, CONFIRM_GAMEPAD_BUTTON,
+    DEFAULT_BUILD_VERSION, GAME_MENU_ACTIONS, LAUNCHER_MENU_ACTIONS, MENU_GAMEPAD_BUTTON,
+    SLIDESHOW_FRAME_COUNT, SLIDESHOW_INTERVAL_MS, START_GAMEPAD_BUTTON,
 };
 pub use storage::{
     ConsoleGameStore, ConsoleSettings, BADGER_MAZE_DATA_ROOT, BOMBER_BADGER_DATA_ROOT,
@@ -127,10 +127,11 @@ mod tests {
         assert!(!session.handle_input(ConsoleInput::Gamepad(right)));
         assert_eq!(session.selected_game(), GameId::BomberBadger);
 
-        // Release and verify face/shoulder buttons (B1..B8, B11..B16) do NOT launch a game.
+        // Release and verify every button except Select (B9) and Confirm (B3) — including Start
+        // (B10) — does NOT launch a game from the launcher.
         assert!(!session.handle_input(ConsoleInput::Gamepad(GamepadState::new(0, 0, 0))));
         for button in 1u8..=16 {
-            if button == MENU_GAMEPAD_BUTTON || button == START_GAMEPAD_BUTTON {
+            if button == MENU_GAMEPAD_BUTTON || button == CONFIRM_GAMEPAD_BUTTON {
                 continue;
             }
             let pressed = GamepadState::new(0, 0, 1u16 << (button - 1));
@@ -142,9 +143,9 @@ mod tests {
             assert!(!session.handle_input(ConsoleInput::Gamepad(GamepadState::new(0, 0, 0))));
         }
 
-        // Only Start (B10) launches Bomber Badger from the launcher.
-        let start = GamepadState::new(0, 0, 1u16 << (START_GAMEPAD_BUTTON - 1));
-        assert!(session.handle_input(ConsoleInput::Gamepad(start)));
+        // Only B3 (Confirm) launches Bomber Badger from the launcher.
+        let confirm = GamepadState::new(0, 0, 1u16 << (CONFIRM_GAMEPAD_BUTTON - 1));
+        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BomberBadger));
         assert!(session.active_game_surface().is_some());
 
@@ -284,7 +285,7 @@ mod tests {
         let start = GamepadState::new(0, 0, 1 << (START_GAMEPAD_BUTTON - 1));
         let down = GamepadState::new(0, GamepadState::DIR_DOWN, 0);
         let b1 = GamepadState::new(0, 0, 1 << 0);
-        let b2 = GamepadState::new(0, 0, 1 << 1);
+        let back = GamepadState::new(0, 0, 1 << (BACK_GAMEPAD_BUTTON - 1));
         let confirm = GamepadState::new(0, 0, 1 << (CONFIRM_GAMEPAD_BUTTON - 1));
         let b4 = GamepadState::new(0, 0, 1 << 3);
         let idle = GamepadState::new(0, 0, 0);
@@ -316,16 +317,24 @@ mod tests {
         assert_eq!(bg_menu, Color::rgb(0, 0, 0));
         assert_ne!(launcher_plain, launcher_menu_0);
 
-        // Only B3 confirms inside the modal: Select, B1, B2, B4, and Start must be ignored.
-        for ignored in [select, b1, b2, b4, start] {
+        // Select, B1, B4, and Start must be ignored inside the Menu modal.
+        for ignored in [select, b1, b4, start] {
             let _ = session.handle_input(ConsoleInput::Gamepad(idle));
             assert!(!session.handle_input(ConsoleInput::Gamepad(ignored)));
             assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
         }
 
+        // B2 always exits/closes the Menu modal; reopen with Select.
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(back)));
+        assert_eq!(session.modal(), ConsoleModal::None);
+        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
+        assert!(session.handle_input(ConsoleInput::Gamepad(select)));
+        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 0 });
+
         // Moving down to "SOUND" (1), then "CONTROLS" (2) and confirming with B3 opens the
-        // Controller Guide; Select, B1, B2, and B4 must not close it, while B3 returns to the
-        // menu on CONTROLS.
+        // Controller Guide; Select, B1, B3 (confirm), B4, and Start must not close it, while B2
+        // (back) returns to the menu on CONTROLS.
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(down)));
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 1 });
@@ -343,7 +352,7 @@ mod tests {
             }
         );
         assert!(session.is_help_open());
-        for ignored in [select, b1, b2, b4] {
+        for ignored in [select, b1, confirm, b4, start] {
             let _ = session.handle_input(ConsoleInput::Gamepad(idle));
             assert!(!session.handle_input(ConsoleInput::Gamepad(ignored)));
             assert_eq!(
@@ -354,15 +363,11 @@ mod tests {
             );
         }
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
-        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
+        assert!(session.handle_input(ConsoleInput::Gamepad(back)));
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
 
-        // B2 is not used in the Menu modal (CANCEL button closes the modal instead).
-        let _ = session.handle_input(ConsoleInput::Gamepad(idle));
-        assert!(!session.handle_input(ConsoleInput::Gamepad(b2)));
-        assert_eq!(session.modal(), ConsoleModal::Menu { selected: 2 });
-
-        // Move down to "ABOUT" (3) and confirm with B3 -> opens ABOUT modal; B3 returns to menu on ABOUT.
+        // Move down to "ABOUT" (3) and confirm with B3 -> opens ABOUT modal; only B2 returns to
+        // menu on ABOUT (B3 and other buttons do not close it).
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
         assert!(session.handle_input(ConsoleInput::Gamepad(down)));
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
@@ -370,13 +375,13 @@ mod tests {
         assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
         assert_eq!(session.modal(), ConsoleModal::About);
         assert!(session.is_about_open());
-        for ignored in [select, b1, b2, b4] {
+        for ignored in [select, b1, confirm, b4, start] {
             let _ = session.handle_input(ConsoleInput::Gamepad(idle));
             assert!(!session.handle_input(ConsoleInput::Gamepad(ignored)));
             assert_eq!(session.modal(), ConsoleModal::About);
         }
         let _ = session.handle_input(ConsoleInput::Gamepad(idle));
-        assert!(session.handle_input(ConsoleInput::Gamepad(confirm)));
+        assert!(session.handle_input(ConsoleInput::Gamepad(back)));
         assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
 
         // Move down to "POWER OFF" (4) and confirm with B3 -> sets power-off request.

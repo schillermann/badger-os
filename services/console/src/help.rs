@@ -85,15 +85,17 @@ impl MediaSurfaceSource for ControllerHelpArt {
 fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
     // Center Select (B9) and Start (B10) labels.
     let start_txt = match ctx {
-        ControllerHelpContext::Launcher => "START: PLAY",
-        ControllerHelpContext::BadgerMaze => "B10: START",
-        ControllerHelpContext::BomberBadger => "B10: PAUSE",
+        ControllerHelpContext::Launcher => None,
+        ControllerHelpContext::BadgerMaze => Some("B10: START"),
+        ControllerHelpContext::BomberBadger => Some("B10: PAUSE"),
     };
     if let Some(c) = draw_label(x, y, 112, 8, "B9: MENU", ACCENT_HELP) {
         return Some(c);
     }
-    if let Some(c) = draw_label(x, y, 178, 8, start_txt, LINE_PRIMARY) {
-        return Some(c);
+    if let Some(txt) = start_txt {
+        if let Some(c) = draw_label(x, y, 178, 8, txt, LINE_PRIMARY) {
+            return Some(c);
+        }
     }
 
     // Left D-Pad / Stick movement label.
@@ -111,6 +113,9 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
     // Right face & shoulder button labels per context.
     match ctx {
         ControllerHelpContext::Launcher => {
+            if let Some(c) = draw_label(x, y, 260, 77, "B3: PLAY", LINE_PRIMARY) {
+                return Some(c);
+            }
             if let Some(c) = draw_label(x, y, 178, 132, "R-STICK: SLIDES", LINE_PRIMARY) {
                 return Some(c);
             }
@@ -141,8 +146,8 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if x == 150 && (18..=58).contains(&y) {
         return Some(ACCENT_HELP);
     }
-    // Leader line: START / B10 -> B10 triangle.
-    if x == 188 && (18..=57).contains(&y) {
+    // Leader line: START / B10 -> B10 triangle (in-game only).
+    if ctx != ControllerHelpContext::Launcher && x == 188 && (18..=57).contains(&y) {
         return Some(LINE_SOFT);
     }
     // Leader line: MOVE / CHOOSE -> D-Pad.
@@ -150,6 +155,9 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
         return Some(LINE_SOFT);
     }
     // Leader line: Right face buttons.
+    if ctx == ControllerHelpContext::Launcher && y == 80 && (234..=258).contains(&x) {
+        return Some(LINE_SOFT);
+    }
     if ctx != ControllerHelpContext::Launcher && y == 67 && (247..=258).contains(&x) {
         return Some(LINE_SOFT);
     }
@@ -205,8 +213,13 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if on_rect_border(x, y, 145, 59, 156, 65) {
         return Some(ACCENT_HELP);
     }
+    let start_col = if ctx == ControllerHelpContext::Launcher {
+        LINE_SOFT
+    } else {
+        LINE_PRIMARY
+    };
     if in_right_triangle(x, y, 184, 58, 9, 9) {
-        return Some(LINE_PRIMARY);
+        return Some(start_col);
     }
 
     // Center Mode/Analog button + LED ring.
@@ -216,7 +229,7 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
 
     // Face Buttons: 1 (top), 2 (right), 3 (bottom), 4 (left).
     let (b1_col, b2_col, b3_col, b4_col) = match ctx {
-        ControllerHelpContext::Launcher => (LINE_SOFT, LINE_SOFT, LINE_SOFT, LINE_SOFT),
+        ControllerHelpContext::Launcher => (LINE_SOFT, LINE_SOFT, LINE_PRIMARY, LINE_SOFT),
         ControllerHelpContext::BadgerMaze => (LINE_SOFT, LINE_PRIMARY, LINE_SOFT, LINE_PRIMARY),
         ControllerHelpContext::BomberBadger => {
             (LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY)

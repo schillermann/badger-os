@@ -328,8 +328,8 @@ impl ConsoleCompositor {
             sub_font.paint_text(&mut fb_ref, tag_x, sub_y, meta.tagline(), TEXT_SECONDARY);
         }
 
-        // Right-aligned gamepad launch hint (`[START] PLAY`).
-        let cta_hint = ButtonHint::new("START", "PLAY", ACCENT_BLUE_GLOW, ACCENT_BLUE_GLOW, scale);
+        // Right-aligned gamepad launch hint (`[B3] PLAY`).
+        let cta_hint = ButtonHint::new("B3", "PLAY", ACCENT_BLUE_GLOW, ACCENT_BLUE_GLOW, scale);
         let (cta_w, _) = cta_hint.size();
         cta_hint.paint(
             &mut fb_ref,
@@ -607,9 +607,9 @@ impl ConsoleCompositor {
         );
 
         let close_label = if return_to_menu {
-            "B3: BACK"
+            "B2: BACK"
         } else {
-            "B3: CLOSE"
+            "B2: CLOSE"
         };
         let close_w = font.measure_width(close_label);
         let close_x = modal.right().saturating_sub(close_w + pad_x);
@@ -709,7 +709,7 @@ impl ConsoleCompositor {
         let title_y = modal.y() + pad_y;
         font.paint_text(&mut fb_ref, modal.x() + pad_x, title_y, title, TEXT_PRIMARY);
 
-        let close_label = "B3: BACK";
+        let close_label = "B2: BACK";
         let close_w = font.measure_width(close_label);
         let close_x = modal.right().saturating_sub(close_w + pad_x);
         if close_x > modal.x() + pad_x + font.measure_width(title) + 8 * scale {
@@ -753,7 +753,7 @@ impl ConsoleCompositor {
             ),
             HEADER_DIVIDER,
         );
-        let footer_text = "B3 / ESC: BACK";
+        let footer_text = "B2 / ESC: BACK";
         let footer_w = font.measure_width(footer_text);
         let footer_x = modal.x() + modal.width().saturating_sub(footer_w) / 2;
         let footer_y = footer_div_y
@@ -1148,8 +1148,8 @@ struct MenuModalLayout {
 }
 
 impl MenuModalLayout {
-    const FOOTER_DEFAULT: &'static str = "UP/DOWN: MOVE  B3: OK";
-    const FOOTER_SOUND: &'static str = "LEFT/RIGHT: VOL  B3: OK";
+    const FOOTER_DEFAULT: &'static str = "UP/DOWN: MOVE  B3: OK  B2: BACK";
+    const FOOTER_SOUND: &'static str = "LEFT/RIGHT: VOL  B3: OK  B2: BACK";
     const SOUND_LABEL_WIDEST: &'static str = "< SOUND: 100% >";
 
     const fn footer_for(action: MenuAction) -> &'static str {
