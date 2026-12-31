@@ -1,0 +1,10 @@
+[package]
+name = "tomb-badger"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-heap, pure no_std, forbid(unsafe_code) flat-shaded low-poly 3D temple adventure (Tomb Badger) for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }

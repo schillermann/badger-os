@@ -41,6 +41,10 @@ use badger_sunset::{
     BadgerSunsetSession, StageNode as SunsetStageNode, BADGER_SUNSET_SURFACE_ID,
     SURFACE_HEIGHT as BADGER_SUNSET_H, SURFACE_WIDTH as BADGER_SUNSET_W,
 };
+use badger_zero::{
+    BadgerZeroSession, TrackId as ZeroTrackId, BADGER_ZERO_SURFACE_ID,
+    SURFACE_HEIGHT as BADGER_ZERO_H, SURFACE_WIDTH as BADGER_ZERO_W,
+};
 use bomber_badger::{
     BomberBadgerSession, BOMBER_BADGER_SURFACE_ID, SURFACE_HEIGHT as BOMBER_BADGER_H,
     SURFACE_WIDTH as BOMBER_BADGER_W,
@@ -52,6 +56,10 @@ use burnt_badger::{
 use super_badger::{
     StageId as SuperBadgerStageId, SuperBadgerSession, SUPER_BADGER_SURFACE_ID,
     SURFACE_HEIGHT as SUPER_BADGER_H, SURFACE_WIDTH as SUPER_BADGER_W,
+};
+use tomb_badger::{
+    ChamberId as TombChamberId, TombBadgerSession, SURFACE_HEIGHT as TOMB_BADGER_H,
+    SURFACE_WIDTH as TOMB_BADGER_W, TOMB_BADGER_SURFACE_ID,
 };
 
 /// Procedural cover art width in pixels (16:10 box-art ratio).
@@ -85,6 +93,10 @@ pub const BADGER_ALPINE_COVER_ID: u32 = 0x4241_4356;
 pub const BURNT_BADGER_COVER_ID: u32 = 0x4255_4356;
 /// Stable cover art surface ID for Badger Sunset (`"BSUC"`).
 pub const BADGER_SUNSET_COVER_ID: u32 = 0x4253_5543;
+/// Stable cover art surface ID for Tomb Badger (`"TBGC"`).
+pub const TOMB_BADGER_COVER_ID: u32 = 0x5442_4743;
+/// Stable cover art surface ID for Badger Zero (`"BZRC"`).
+pub const BADGER_ZERO_COVER_ID: u32 = 0x425A_5243;
 
 /// Unique identifier for a game installed in the console launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,11 +126,15 @@ pub enum GameId {
     /// Super-Scaler 3D coastal sunset arcade racer with branching stages & 80s car radio
     /// (`badger-sunset`).
     BadgerSunset,
+    /// Flat-shaded low-poly 3D Tomb Raider 1 inspired temple adventure (`tomb-badger`).
+    TombBadger,
+    /// SNES Mode-7 4-player splitscreen anti-gravity high-speed racer (`badger-zero`).
+    BadgerZero,
 }
 
 impl GameId {
     /// Ordered list of all built-in games in the console launcher.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::BadgerMaze,
         Self::BomberBadger,
         Self::BadgerFall,
@@ -131,6 +147,8 @@ impl GameId {
         Self::BadgerAlpine,
         Self::BurntBadger,
         Self::BadgerSunset,
+        Self::TombBadger,
+        Self::BadgerZero,
     ];
 
     /// Immutable English display metadata for this game.
@@ -269,6 +287,28 @@ impl GameId {
                 BADGER_SUNSET_W,
                 BADGER_SUNSET_H,
             ),
+            Self::TombBadger => GameMetadata::new(
+                self,
+                "TOMB BADGER",
+                "3D ADVENTURE  ·  1 PLAYER",
+                "CLIMB LOW-POLY 3D TEMPLES, PULL LEVERS, CLAIM RELICS",
+                Color::rgb(0xE8, 0xB8, 0x48),
+                TOMB_BADGER_COVER_ID,
+                TOMB_BADGER_SURFACE_ID,
+                TOMB_BADGER_W,
+                TOMB_BADGER_H,
+            ),
+            Self::BadgerZero => GameMetadata::new(
+                self,
+                "BADGER ZERO",
+                "ANTI-GRAV  ·  1-4 PLAYERS",
+                "1200 KM/H MODE-7 SPLITSCREEN, BOOST & ENERGY RAILS",
+                Color::rgb(0x38, 0xE8, 0xFF),
+                BADGER_ZERO_COVER_ID,
+                BADGER_ZERO_SURFACE_ID,
+                BADGER_ZERO_W,
+                BADGER_ZERO_H,
+            ),
         }
     }
 
@@ -312,6 +352,12 @@ impl GameId {
             (Self::BadgerSunset, 0) => "SUNSET BEACH",
             (Self::BadgerSunset, 1) => "RED CANYON",
             (Self::BadgerSunset, _) => "NEON STRIP",
+            (Self::TombBadger, 0) => "SUNKEN ATRIUM",
+            (Self::TombBadger, 1) => "PILLAR HALL",
+            (Self::TombBadger, _) => "SANCTUARY VAULT",
+            (Self::BadgerZero, 0) => "NEON CITY",
+            (Self::BadgerZero, 1) => "COBALT OCEAN",
+            (Self::BadgerZero, _) => "4P SPLITSCREEN",
         }
     }
 }
@@ -453,6 +499,8 @@ impl MediaSurfaceSource for BuiltinCoverArt {
             BADGER_ALPINE_COVER_ID => sample_badger_alpine_cover(x, y),
             BURNT_BADGER_COVER_ID => sample_burnt_badger_cover(x, y),
             BADGER_SUNSET_COVER_ID => sample_badger_sunset_cover(x, y),
+            TOMB_BADGER_COVER_ID => sample_tomb_badger_cover(x, y),
+            BADGER_ZERO_COVER_ID => sample_badger_zero_cover(x, y),
             _ => Color::rgb(0, 0, 0),
         }
     }
@@ -486,6 +534,10 @@ pub enum GamePreviewReel {
     BurntBadger([BurntBadgerSession; SCREENSHOT_COUNT]),
     /// Three live-stepped Badger Sunset Super-Scaler highway snapshots.
     BadgerSunset([BadgerSunsetSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Tomb Badger flat-shaded 3D temple snapshots.
+    TombBadger([TombBadgerSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Badger Zero Mode-7 anti-gravity splitscreen snapshots.
+    BadgerZero([BadgerZeroSession; SCREENSHOT_COUNT]),
 }
 
 impl GamePreviewReel {
@@ -505,6 +557,8 @@ impl GamePreviewReel {
             GameId::BadgerAlpine => Self::BadgerAlpine(build_badger_alpine_screenshots()),
             GameId::BurntBadger => Self::BurntBadger(build_burnt_badger_screenshots()),
             GameId::BadgerSunset => Self::BadgerSunset(build_badger_sunset_screenshots()),
+            GameId::TombBadger => Self::TombBadger(build_tomb_badger_screenshots()),
+            GameId::BadgerZero => Self::BadgerZero(build_badger_zero_screenshots()),
         }
     }
 
@@ -524,6 +578,8 @@ impl GamePreviewReel {
             Self::BadgerAlpine(_) => GameId::BadgerAlpine,
             Self::BurntBadger(_) => GameId::BurntBadger,
             Self::BadgerSunset(_) => GameId::BadgerSunset,
+            Self::TombBadger(_) => GameId::TombBadger,
+            Self::BadgerZero(_) => GameId::BadgerZero,
         }
     }
 
@@ -547,6 +603,8 @@ impl GamePreviewReel {
             Self::BadgerAlpine(_) => (BADGER_ALPINE_SURFACE_ID, BADGER_ALPINE_W, BADGER_ALPINE_H),
             Self::BurntBadger(_) => (BURNT_BADGER_SURFACE_ID, BURNT_BADGER_W, BURNT_BADGER_H),
             Self::BadgerSunset(_) => (BADGER_SUNSET_SURFACE_ID, BADGER_SUNSET_W, BADGER_SUNSET_H),
+            Self::TombBadger(_) => (TOMB_BADGER_SURFACE_ID, TOMB_BADGER_W, TOMB_BADGER_H),
+            Self::BadgerZero(_) => (BADGER_ZERO_SURFACE_ID, BADGER_ZERO_W, BADGER_ZERO_H),
         }
     }
 
@@ -571,6 +629,8 @@ impl GamePreviewReel {
             Self::BadgerAlpine(shots) => &shots[clamped],
             Self::BurntBadger(shots) => &shots[clamped],
             Self::BadgerSunset(shots) => &shots[clamped],
+            Self::TombBadger(shots) => &shots[clamped],
+            Self::BadgerZero(shots) => &shots[clamped],
         }
     }
 }
@@ -2243,6 +2303,210 @@ fn sample_badger_sunset_cover(x: u32, y: u32) -> Color {
         2,
         Color::rgb(0xFF, 0xF0, 0x66),
         Color::rgb(0x4C, 0x10, 0x3C),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+fn build_tomb_badger_screenshots() -> [TombBadgerSession; SCREENSHOT_COUNT] {
+    // Shot 0: Chamber 1 — Sunken Atrium opening sandstone hall.
+    let mut shot0 =
+        TombBadgerSession::with_chamber(LanguageTag::EN, TombChamberId::SunkenAtrium, 0);
+    for _ in 0..8 {
+        shot0.step_tick();
+    }
+
+    // Shot 1: Chamber 2 — Pillar Hall mossy chasm platforms.
+    let mut shot1 =
+        TombBadgerSession::with_chamber(LanguageTag::EN, TombChamberId::PillarHall, 750);
+    for _ in 0..12 {
+        shot1.step_tick();
+    }
+
+    // Shot 2: Chamber 3 — Sanctuary Vault obsidian & gold stepped pyramid.
+    let mut shot2 =
+        TombBadgerSession::with_chamber(LanguageTag::EN, TombChamberId::SanctuaryVault, 2_250);
+    for _ in 0..16 {
+        shot2.step_tick();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_tomb_badger_cover(x: u32, y: u32) -> Color {
+    let xi = x as i32;
+    let yi = y as i32;
+
+    // Deep twilight temple sky above, warm torchlit stone terrace below (`y = 92`).
+    let mut color = if yi < 92 {
+        Color::rgb(0x0E, 0x12, 0x24).lerp(Color::rgb(0x3E, 0x24, 0x34), yi as u32, 92)
+    } else {
+        let tile = (((xi / 18) + (yi / 10)) & 1) == 0;
+        if tile {
+            Color::rgb(0x88, 0x68, 0x48)
+        } else {
+            Color::rgb(0x6E, 0x52, 0x38)
+        }
+    };
+
+    // Faceted low-poly golden-sandstone temple pyramid centered at x = 120.
+    if (24..94).contains(&yi) {
+        let half = ((yi - 24) * 78) / 70;
+        let dx = xi - 120;
+        if dx.abs() <= half {
+            // Left face catches warm torchlight, right face in cool shadow!
+            let tier = ((yi - 24) / 14) & 1;
+            color = if dx < 0 {
+                if tier == 0 {
+                    Color::rgb(0xD8, 0xA8, 0x5E)
+                } else {
+                    Color::rgb(0xC2, 0x92, 0x4C)
+                }
+            } else if tier == 0 {
+                Color::rgb(0x8C, 0x66, 0x3A)
+            } else {
+                Color::rgb(0x74, 0x52, 0x30)
+            };
+            // Glowing golden temple doorway at the pyramid base.
+            if yi >= 66 && dx.abs() <= 14 {
+                color = Color::rgb(0xFF, 0xD2, 0x44);
+            }
+        }
+    }
+
+    // Twin flickering temple braziers framing the foreground.
+    for &tx in &[42i32, 198i32] {
+        let fdx = (xi - tx).abs();
+        if (60..=82).contains(&yi) && fdx <= ((yi - 60) / 2).min(9) {
+            color = if yi < 70 {
+                Color::rgb(0xFF, 0xE2, 0x52)
+            } else {
+                Color::rgb(0xFF, 0x7A, 0x20)
+            };
+        } else if (83..=114).contains(&yi) && fdx <= 7 {
+            color = Color::rgb(0x5A, 0x4A, 0x3E);
+        }
+    }
+
+    // Heroic low-poly Badger explorer silhouette in the foreground.
+    let bx = xi - 120;
+    let by = yi - 92;
+    if (-18..=16).contains(&by) {
+        if (-18..=-8).contains(&by) && bx.abs() <= 7 {
+            color = if bx.abs() <= 2 {
+                Color::rgb(0xF4, 0xF6, 0xFA)
+            } else {
+                Color::rgb(0x22, 0x26, 0x32)
+            };
+        } else if (-7..=6).contains(&by) && bx.abs() <= 10 {
+            color = Color::rgb(0x2A, 0x8A, 0x86); // Explorer teal vest
+        } else if (7..=16).contains(&by) && (2..=8).contains(&bx.abs()) {
+            color = Color::rgb(0x38, 0x2E, 0x28); // Boots
+        }
+    }
+
+    // Bold title banner "TOMB BADGER" at the bottom.
+    if let Some(c) = sample_cover_title(
+        "TOMB BADGER",
+        x,
+        y,
+        122,
+        2,
+        Color::rgb(0xFF, 0xD6, 0x52),
+        Color::rgb(0x28, 0x16, 0x18),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+fn build_badger_zero_screenshots() -> [BadgerZeroSession; SCREENSHOT_COUNT] {
+    // Shot 0: Neon City high-speed Mode-7 run.
+    let shot0 = BadgerZeroSession::preview_racing(ZeroTrackId::NeonCity, 28);
+    // Shot 1: Cobalt Ocean coastal anti-grav highway.
+    let shot1 = BadgerZeroSession::preview_racing(ZeroTrackId::CobaltOcean, 36);
+    // Shot 2: 4-player 2x2 splitscreen showcase on Magma Core.
+    let mut shot2 = BadgerZeroSession::with_language_and_gamepads(LanguageTag::EN, 0b1111);
+    shot2.start_race();
+    for _ in 0..84 {
+        shot2.step_once();
+    }
+    [shot0, shot1, shot2]
+}
+
+fn sample_badger_zero_cover(x: u32, y: u32) -> Color {
+    let xi = x as i32;
+    let yi = y as i32;
+
+    // Deep synthwave night sky above, neon Mode-7 speedway receding to horizon (`y = 66`).
+    let mut color = if yi < 66 {
+        let bldg_h = 8 + (((xi / 14) * 19 + 5) & 15);
+        if yi >= 66 - bldg_h {
+            if (xi % 6 == 2) && (yi % 5 == 1) {
+                Color::rgb(0x38, 0xF0, 0xFF)
+            } else {
+                Color::rgb(0x16, 0x1A, 0x3E)
+            }
+        } else {
+            Color::rgb(0x0A, 0x0C, 0x26).lerp(Color::rgb(0x3E, 0x16, 0x68), yi as u32, 66)
+        }
+    } else {
+        let dy = (yi - 65).max(1);
+        let road_half = 18 + (dy * 115) / 85;
+        let dx = (xi - 120).abs();
+        if dx <= road_half {
+            if dx >= road_half - 5 {
+                // Glowing magenta/cyan energy guardrails!
+                if ((yi >> 2) & 1) == 0 {
+                    Color::rgb(0xFF, 0x42, 0xB8)
+                } else {
+                    Color::rgb(0x38, 0xF0, 0xFF)
+                }
+            } else if dx <= 2 && ((yi >> 3) & 1) == 0 {
+                Color::rgb(0xFF, 0xE6, 0x4A) // Center speed line
+            } else {
+                Color::rgb(0x2E, 0x36, 0x4E)
+            }
+        } else {
+            Color::rgb(0x0E, 0x12, 0x28)
+        }
+    };
+
+    // Sleek Blue Badger hover-craft surging forward at center (`(120, 94)`).
+    let cx = xi - 120;
+    let cy = yi - 94;
+    let ax = cx.abs();
+    if (-14..=14).contains(&cy) {
+        let half_w = if cy < -4 {
+            (cy + 16) * 2
+        } else {
+            24 + (cy + 4)
+        };
+        if ax <= half_w {
+            if cy >= 10 && (6..=15).contains(&ax) {
+                color = Color::rgb(0xFF, 0xB8, 0x38); // Twin afterburner glow
+            } else if (-6..=3).contains(&cy) && ax <= 6 {
+                color = Color::rgb(0x78, 0xF2, 0xFF); // Cockpit canopy
+            } else if ax >= half_w - 4 || ax <= 2 {
+                color = Color::rgb(0xFF, 0xDC, 0x42); // Gold racing trim
+            } else {
+                color = Color::rgb(0x2A, 0x82, 0xFF); // Blue Badger hull
+            }
+        }
+    }
+
+    // Bold title banner "BADGER ZERO" at the bottom.
+    if let Some(c) = sample_cover_title(
+        "BADGER ZERO",
+        x,
+        y,
+        122,
+        2,
+        Color::rgb(0x38, 0xF0, 0xFF),
+        Color::rgb(0x16, 0x10, 0x38),
     ) {
         color = c;
     }

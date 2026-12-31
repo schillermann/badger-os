@@ -17,7 +17,9 @@ badger-kart = { path = "../../apps/badger-kart" }
 badger-maze = { path = "../../apps/badger-maze" }
 badger-smash = { path = "../../apps/badger-smash" }
 badger-sunset = { path = "../../apps/badger-sunset" }
+badger-zero = { path = "../../apps/badger-zero" }
 badger-store = { path = "../../libs/store" }
 bomber-badger = { path = "../../apps/bomber-badger" }
 burnt-badger = { path = "../../apps/burnt-badger" }
 super-badger = { path = "../../apps/super-badger" }
+tomb-badger = { path = "../../apps/tomb-badger" }

@@ -528,9 +528,11 @@ const SAFE_NO_STD_CRATES: &[&str] = &[
     "apps/badger-maze",
     "apps/badger-smash",
     "apps/badger-sunset",
+    "apps/badger-zero",
     "apps/bomber-badger",
     "apps/burnt-badger",
     "apps/super-badger",
+    "apps/tomb-badger",
     "apps/calc",
     "apps/text",
 ];

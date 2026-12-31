@@ -10,9 +10,11 @@ members = [
     "apps/badger-maze",
     "apps/badger-smash",
     "apps/badger-sunset",
+    "apps/badger-zero",
     "apps/bomber-badger",
     "apps/burnt-badger",
     "apps/super-badger",
+    "apps/tomb-badger",
     "apps/calc",
     "fixtures/demo-calc",
     "fixtures/demo-echo",
@@ -69,9 +71,11 @@ default-members = [
     "apps/badger-maze",
     "apps/badger-smash",
     "apps/badger-sunset",
+    "apps/badger-zero",
     "apps/bomber-badger",
     "apps/burnt-badger",
     "apps/super-badger",
+    "apps/tomb-badger",
     "apps/calc",
     "profiles/desktop-shell",
     "profiles/headless",
@@ -148,6 +152,9 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.burnt-badger]
+opt-level = 2
+
+[profile.dev.package.tomb-badger]
 opt-level = 2
 
 [profile.dev.package.super-badger]

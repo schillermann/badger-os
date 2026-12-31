@@ -14,9 +14,11 @@ use badger_kart::{BadgerKartSession, GamePhase as KartPhase};
 use badger_maze::{BadgerMazeSession, HighScoreTable, PlayerName};
 use badger_smash::BadgerSmashSession;
 use badger_sunset::BadgerSunsetSession;
+use badger_zero::BadgerZeroSession;
 use bomber_badger::BomberBadgerSession;
 use burnt_badger::{BurntBadgerSession, CampaignProgress};
 use super_badger::SuperBadgerSession;
+use tomb_badger::TombBadgerSession;
 
 use crate::catalog::{GameId, GameMetadata, GamePreviewReel, SCREENSHOT_COUNT};
 use crate::layout::{GRID_COLUMNS, GRID_VISIBLE_ROWS};
@@ -171,6 +173,8 @@ enum ActiveGame {
     BadgerAlpine(BadgerAlpineSession),
     BurntBadger(BurntBadgerSession),
     BadgerSunset(BadgerSunsetSession),
+    TombBadger(TombBadgerSession),
+    BadgerZero(BadgerZeroSession),
 }
 
 impl ActiveGame {
@@ -189,6 +193,8 @@ impl ActiveGame {
             Self::BadgerAlpine(session) => Some(session),
             Self::BurntBadger(session) => Some(session),
             Self::BadgerSunset(session) => Some(session),
+            Self::TombBadger(session) => Some(session),
+            Self::BadgerZero(session) => Some(session),
         }
     }
 
@@ -212,6 +218,8 @@ impl ActiveGame {
             Self::BadgerAlpine(session) => Some((session, GameId::BadgerAlpine.metadata())),
             Self::BurntBadger(session) => Some((session, GameId::BurntBadger.metadata())),
             Self::BadgerSunset(session) => Some((session, GameId::BadgerSunset.metadata())),
+            Self::TombBadger(session) => Some((session, GameId::TombBadger.metadata())),
+            Self::BadgerZero(session) => Some((session, GameId::BadgerZero.metadata())),
         }
     }
 }
@@ -1027,6 +1035,15 @@ impl ConsoleSession {
             }
             GameId::BadgerSunset => {
                 ActiveGame::BadgerSunset(BadgerSunsetSession::with_language(LanguageTag::EN))
+            }
+            GameId::TombBadger => {
+                ActiveGame::TombBadger(TombBadgerSession::with_language(LanguageTag::EN))
+            }
+            GameId::BadgerZero => {
+                ActiveGame::BadgerZero(BadgerZeroSession::with_language_and_gamepads(
+                    LanguageTag::EN,
+                    self.connected_gamepads,
+                ))
             }
         };
         self.mode = ConsoleMode::Playing(game);

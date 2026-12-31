@@ -457,3 +457,86 @@ fn badger_sunset_launches_animates_3d_highway_and_emits_live_pcm() {
         "Badger Sunset must emit live stereo 80s FM radio & engine PCM audio"
     );
 }
+
+#[test]
+fn tomb_badger_launches_renders_3d_temple_and_emits_live_pcm() {
+    let idx = GameId::ALL
+        .iter()
+        .position(|&g| g == GameId::TombBadger)
+        .expect("TombBadger must be in GameId::ALL");
+    let mut session = ConsoleSession::with_screen_size(640, 360);
+    assert!(session.select_index(idx));
+    assert_eq!(session.selected_game(), GameId::TombBadger);
+    assert_eq!(session.preview_reel().game(), GameId::TombBadger);
+
+    session.launch_selected();
+    assert_eq!(session.mode(), ConsoleMode::Playing(GameId::TombBadger));
+
+    let (start_hash, _) = render_checksum(&session, 640, 360);
+    let _ = session.handle_input(ConsoleInput::Up);
+    for step in 1..=12u64 {
+        let _ = session.tick(step * 35);
+    }
+    let (move_hash, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        start_hash, move_hash,
+        "Tomb Badger must animate its flat-shaded 3D temple view when moving forward"
+    );
+
+    let mut pcm = [[0i16; 2]; 512];
+    session.mix_stereo_i16(&mut pcm);
+    assert!(
+        pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+        "Tomb Badger must emit live stereo temple ambience & SFX PCM audio"
+    );
+}
+
+#[test]
+fn badger_zero_launches_runs_4p_splitscreen_and_emits_live_pcm() {
+    let idx = GameId::ALL
+        .iter()
+        .position(|&g| g == GameId::BadgerZero)
+        .expect("BadgerZero must be in GameId::ALL");
+    let mut session = ConsoleSession::with_screen_size(640, 360);
+    session.set_connected_gamepads(0b1111);
+    assert!(session.select_index(idx));
+    assert_eq!(session.selected_game(), GameId::BadgerZero);
+    assert_eq!(session.preview_reel().game(), GameId::BadgerZero);
+
+    session.launch_selected();
+    assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerZero));
+
+    let (setup_hash, _) = render_checksum(&session, 640, 360);
+    // Setup -> MachineSelect
+    let _ = session.handle_input(ConsoleInput::Confirm);
+    let (select_hash, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        setup_hash, select_hash,
+        "Badger Zero must transition from Setup to 4P Machine Select"
+    );
+
+    // Tap Start (button 10) on pad 0 to launch directly into 4P splitscreen race, then release
+    // so ConsoleSession's 800 ms long-press Start exit hold does not trigger.
+    let btn_start: u16 = 1 << 9;
+    let _ = session.handle_input(ConsoleInput::Gamepad(badger_compositor::GamepadState::new(
+        0, 0, btn_start,
+    )));
+    let _ = session.handle_input(ConsoleInput::Gamepad(badger_compositor::GamepadState::new(
+        0, 0, 0,
+    )));
+    for step in 1..=85u64 {
+        let _ = session.tick(step * 33);
+    }
+    let (race_hash, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        select_hash, race_hash,
+        "Badger Zero must render live 4P Mode-7 splitscreen racing"
+    );
+
+    let mut pcm = [[0i16; 2]; 512];
+    session.mix_stereo_i16(&mut pcm);
+    assert!(
+        pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+        "Badger Zero must emit live stereo anti-grav turbine & synth PCM audio"
+    );
+}

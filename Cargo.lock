@@ -184,9 +184,11 @@ dependencies = [
  "badger-smash",
  "badger-store",
  "badger-sunset",
+ "badger-zero",
  "bomber-badger",
  "burnt-badger",
  "super-badger",
+ "tomb-badger",
 ]
 
 [[package]]
@@ -487,6 +489,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "badger-zero"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
+]
+
+[[package]]
 name = "bomber-badger"
 version = "0.1.0"
 dependencies = [
@@ -522,6 +532,14 @@ dependencies = [
 
 [[package]]
 name = "super-badger"
+version = "0.1.0"
+dependencies = [
+ "badger-abi",
+ "badger-compositor",
+]
+
+[[package]]
+name = "tomb-badger"
 version = "0.1.0"
 dependencies = [
  "badger-abi",

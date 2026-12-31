@@ -1,0 +1,10 @@
+[package]
+name = "badger-zero"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-heap, pure no_std SNES Mode-7 4-player splitscreen anti-gravity high-speed racer (Badger Zero) for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }
