@@ -16,10 +16,10 @@ Games separate **pure playfield pixels** (`MediaSurfaceSource::sample` / `sample
 Using **Badger Maze** (`apps/badger-maze`) as the reference implementation:
 - **Geometry:** Pure `304 × 336` px 19×21 playfield (`SURFACE_WIDTH × SURFACE_HEIGHT`) paired with a flush native top HUD strip (`24 px` at `1×`, `48 px` at `2×`, `72 px` at `3×`), giving an exact `304 × 360` 1:1 fit on `360p`, `608 × 720` 2:1 fit on `720p`, and `912 × 1080` 3:1 fit on `1080p` TVs as well as native HiDPI typography on Desktop.
 - **Top HUD (bilingual `EN`/`DE`):** `SCORE`/`PUNKTE`, `HIGH SCORE` (including the top holder's name), `LVL`, and `LIVES`/`LEBEN` (mini life icons).
-- **Game-Over Name Entry (`GamePhase::NameEntry`):** When a player achieves a qualifying Top-5 score (`> 0`), a centered arcade name picker opens (up to 6 uppercase ASCII characters: `A-Z`, `0-9`, `-`).
+- **Game-Over Name Entry (`GamePhase::NameEntry`):** When a player achieves a qualifying Top-10 score (`> 0`), a centered arcade name picker opens (up to 6 uppercase ASCII characters: `A-Z`, `0-9`, `-`).
   - **Gamepad:** `D-Pad Up/Down` cycles characters, `D-Pad Left/Right` moves the cursor, `B4` deletes, `Start`/`B1–B3` confirms.
   - **Keyboard:** Direct typing, `Backspace` deletes, `Arrow` keys navigate, `Enter` confirms.
-- **Hall of Fame (`GamePhase::GameOver`):** Displays the sorted Top-5 leaderboard (highlighting the newly committed entry in gold) and starts a new game on `Start` or `Enter`.
+- **Hall of Fame (`GamePhase::GameOver`):** Displays the sorted Top-10 leaderboard (highlighting the newly committed entry in gold) and starts a new game on `Start` or `Enter`.
 
 ---
 
@@ -39,7 +39,7 @@ Every game owns an isolated [`RootId`] in the `badger-store` catalog and can sto
 | :--- | :--- | :--- |
 | `0x0002_0001` – `0x0002_0003` | Desktop (notes, versions, user settings) | `services/desktop` |
 | `0x0003_0000` | **Badger Arcade Settings** (`CONSOLE_SETTINGS_ROOT`) | `ConsoleSettings` (`12` bytes, magic `BDGRCS01`, e.g. HDMI master volume) |
-| `0x0003_0001` | **Badger Maze** (`BADGER_MAZE_DATA_ROOT`) | `HighScoreTable` (`96` bytes, magic `BMHS0001`, fits in 1 Merkle leaf chunk) |
+| `0x0003_0001` | **Badger Maze** (`BADGER_MAZE_DATA_ROOT`) | `HighScoreTable` (`176` bytes, magic `BMHS0001`, fits in 1 Merkle leaf chunk) |
 | `0x0003_0002` | **Bomber Badger** (`BOMBER_BADGER_DATA_ROOT`) | Reserved for per-game saves / statistics |
 | `0x0003_0003+` | Future games | Assigned sequentially per `GameId` |
 

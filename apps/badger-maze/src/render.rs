@@ -126,10 +126,6 @@ fn build_phase_overlay(
     strings: BadgerMazeStrings,
 ) -> Option<HudOverlay> {
     match session.phase() {
-        GamePhase::Paused => Some(HudOverlay::Banner {
-            title: HudText::from_str_lossy(strings.overlay_label(GamePhase::Paused)?),
-            accent: ACCENT_GOLD,
-        }),
         GamePhase::NameEntry => {
             let digits = HudText::from_u32_6(session.score());
             let score_line =

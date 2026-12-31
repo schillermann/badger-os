@@ -121,9 +121,6 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
             }
         }
         ControllerHelpContext::BadgerMaze => {
-            if let Some(c) = draw_label(x, y, 260, 63, "B2: PAUSE", LINE_PRIMARY) {
-                return Some(c);
-            }
             if let Some(c) = draw_label(x, y, 198, 132, "B4: MUTE", LINE_PRIMARY) {
                 return Some(c);
             }
@@ -158,7 +155,7 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if ctx == ControllerHelpContext::Launcher && y == 80 && (234..=258).contains(&x) {
         return Some(LINE_SOFT);
     }
-    if ctx != ControllerHelpContext::Launcher && y == 67 && (247..=258).contains(&x) {
+    if ctx == ControllerHelpContext::BomberBadger && y == 67 && (247..=258).contains(&x) {
         return Some(LINE_SOFT);
     }
     if ctx == ControllerHelpContext::Launcher && x == 198 && (103..=129).contains(&y) {
@@ -230,7 +227,7 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     // Face Buttons: 1 (top), 2 (right), 3 (bottom), 4 (left).
     let (b1_col, b2_col, b3_col, b4_col) = match ctx {
         ControllerHelpContext::Launcher => (LINE_SOFT, LINE_SOFT, LINE_PRIMARY, LINE_SOFT),
-        ControllerHelpContext::BadgerMaze => (LINE_SOFT, LINE_PRIMARY, LINE_SOFT, LINE_PRIMARY),
+        ControllerHelpContext::BadgerMaze => (LINE_SOFT, LINE_SOFT, LINE_SOFT, LINE_PRIMARY),
         ControllerHelpContext::BomberBadger => {
             (LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY)
         }

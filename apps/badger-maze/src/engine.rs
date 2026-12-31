@@ -21,8 +21,6 @@ pub const INITIAL_LIVES: u8 = 3;
 pub const MAX_LIVES: u8 = 5;
 /// Score threshold awarding one extra life.
 pub const EXTRA_LIFE_SCORE: u32 = 10_000;
-/// Tactile action ID toggling pause/resume.
-pub const ACTION_TOGGLE_PAUSE: u16 = 1;
 /// Tactile action ID starting a fresh game.
 pub const ACTION_NEW_GAME: u16 = 2;
 /// Tactile action ID toggling local Badger Maze sound output.
@@ -44,8 +42,6 @@ pub enum GamePhase {
     Ready { ticks_left: u16 },
     /// Active arcade gameplay.
     Playing,
-    /// Paused by user input or button.
-    Paused,
     /// Short Badger Maze death animation before respawning or ending the game.
     Dying { ticks_left: u16 },
     /// Celebratory pause after clearing every pellet in the current level.
@@ -70,7 +66,6 @@ pub enum StatusKind {
     Ready,
     Playing,
     Power,
-    Paused,
     Dying,
     LevelClear,
     NameEntry,
@@ -574,13 +569,13 @@ impl BadgerMazeSession {
         self.score.high_score
     }
 
-    /// Top-5 Hall-of-Fame table.
+    /// Top-10 Hall-of-Fame table.
     #[must_use]
     pub const fn high_scores(&self) -> &HighScoreTable {
         &self.score.hall.table
     }
 
-    /// Live ranking combining the saved Top-5 Hall of Fame with the current player's live score
+    /// Live ranking combining the saved Top-10 Hall of Fame with the current player's live score
     /// so the player can see their rank and who they have overtaken during gameplay.
     #[must_use]
     pub fn live_leaderboard(&self) -> LiveLeaderboard {
@@ -710,7 +705,6 @@ impl BadgerMazeSession {
             GamePhase::Ready { .. } => StatusKind::Ready,
             GamePhase::Playing if self.world.director.power.is_some() => StatusKind::Power,
             GamePhase::Playing => StatusKind::Playing,
-            GamePhase::Paused => StatusKind::Paused,
             GamePhase::Dying { .. } => StatusKind::Dying,
             GamePhase::LevelClear { .. } => StatusKind::LevelClear,
             GamePhase::NameEntry => StatusKind::NameEntry,
@@ -759,9 +753,6 @@ impl BadgerMazeSession {
             AppInput::ArrowRight | AppInput::Char('d' | 'D') => {
                 self.queue_direction(Direction::Right)
             }
-            AppInput::Char(' ' | 'p' | 'P') | AppInput::Action(ACTION_TOGGLE_PAUSE) => {
-                self.toggle_pause()
-            }
             AppInput::Char('m' | 'M') | AppInput::Action(ACTION_TOGGLE_MUTE) => {
                 self.synth.flip_mute();
                 true
@@ -771,7 +762,7 @@ impl BadgerMazeSession {
                 true
             }
             AppInput::Enter => match self.world.phase {
-                GamePhase::Ready { .. } | GamePhase::Paused => {
+                GamePhase::Ready { .. } => {
                     self.world.phase = GamePhase::Playing;
                     self.clock.suspend();
                     self.sync_ambience();
@@ -814,11 +805,16 @@ impl BadgerMazeSession {
         use badger_compositor::GamepadState;
 
         let (newly_pressed, newly_dirs) = self.prefs.pads.rising_edges(state);
-        const BTN_CONFIRM: u16 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 9);
+        // 1-indexed HID buttons: B2 = Cancel, B3 = Confirm, B4 = Backspace.
+        const BTN_CANCEL: u16 = 1 << 1;
+        const BTN_CONFIRM: u16 = 1 << 2;
         const BTN_BACK: u16 = 1 << 3;
 
         if (newly_pressed & BTN_CONFIRM) != 0 {
             return self.commit_name_entry();
+        }
+        if (newly_pressed & BTN_CANCEL) != 0 {
+            return self.cancel_name_entry();
         }
         if (newly_pressed & BTN_BACK) != 0 {
             return self.score.hall.entry.backspace();
@@ -844,6 +840,12 @@ impl BadgerMazeSession {
         true
     }
 
+    fn cancel_name_entry(&mut self) -> bool {
+        self.score.hall.last_rank = None;
+        self.world.phase = GamePhase::GameOver;
+        true
+    }
+
     fn handle_gamepad(&mut self, state: badger_compositor::GamepadState) -> bool {
         let mut changed = false;
         if state.up() {
@@ -858,10 +860,9 @@ impl BadgerMazeSession {
 
         let (newly_pressed, _) = self.prefs.pads.rising_edges(state);
 
-        // 1-indexed HID buttons: B10 = Start (Enter), B9 = Reset, B2 = Pause, B4 = Mute.
+        // 1-indexed HID buttons: B10 = Start (Enter), B9 = Reset, B4 = Mute.
         const BTN_START: u16 = 1 << 9;
         const BTN_RESET: u16 = 1 << 8;
-        const BTN_PAUSE: u16 = 1 << 1;
         const BTN_MUTE: u16 = 1 << 3;
         const BTN_ACTION: u16 = (1 << 0) | (1 << 1) | (1 << 2);
 
@@ -873,9 +874,6 @@ impl BadgerMazeSession {
         }
         if (newly_pressed & BTN_START) != 0 {
             changed |= self.handle_input(AppInput::Enter);
-        }
-        if (newly_pressed & BTN_PAUSE) != 0 {
-            changed |= self.toggle_pause();
         }
         if (newly_pressed & BTN_RESET) != 0 {
             self.restart();
@@ -898,25 +896,6 @@ impl BadgerMazeSession {
                 true
             }
             GamePhase::Playing => self.world.player.queue(dir),
-            _ => false,
-        }
-    }
-
-    /// Toggles between [`GamePhase::Playing`] and [`GamePhase::Paused`].
-    pub fn toggle_pause(&mut self) -> bool {
-        match self.world.phase {
-            GamePhase::Playing | GamePhase::Ready { .. } => {
-                self.world.phase = GamePhase::Paused;
-                self.clock.suspend();
-                self.synth.set_ambience(AmbienceMode::Silent);
-                true
-            }
-            GamePhase::Paused => {
-                self.world.phase = GamePhase::Playing;
-                self.clock.suspend();
-                self.sync_ambience();
-                true
-            }
             _ => false,
         }
     }
@@ -947,10 +926,7 @@ impl BadgerMazeSession {
 
     /// Drives the game from monotonic OS time `now_ms`; returns `true` only when a step advanced.
     pub fn tick_at(&mut self, now_ms: u64) -> bool {
-        if matches!(
-            self.world.phase,
-            GamePhase::Paused | GamePhase::NameEntry | GamePhase::GameOver
-        ) {
+        if matches!(self.world.phase, GamePhase::NameEntry | GamePhase::GameOver) {
             self.clock.anchor(now_ms);
             return false;
         }
@@ -967,7 +943,7 @@ impl BadgerMazeSession {
     /// Advances the simulation by exactly one deterministic 25 ms game tick.
     pub fn step_tick(&mut self) -> bool {
         match self.world.phase {
-            GamePhase::Paused | GamePhase::NameEntry | GamePhase::GameOver => false,
+            GamePhase::NameEntry | GamePhase::GameOver => false,
             GamePhase::Ready { ticks_left } => {
                 self.clock.bump();
                 if ticks_left <= 1 {
@@ -1211,10 +1187,7 @@ impl Default for BadgerMazeSession {
 
 impl AudioSource for BadgerMazeSession {
     fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
-        if matches!(
-            self.world.phase,
-            GamePhase::Paused | GamePhase::NameEntry | GamePhase::GameOver
-        ) {
+        if matches!(self.world.phase, GamePhase::NameEntry | GamePhase::GameOver) {
             out.fill([0, 0]);
             return;
         }
@@ -1236,11 +1209,6 @@ impl ArcadeGame for BadgerMazeSession {
     }
 
     fn handle_confirm(&mut self) -> bool {
-        let input = if matches!(self.world.phase, GamePhase::NameEntry | GamePhase::GameOver) {
-            AppInput::Enter
-        } else {
-            AppInput::Char(' ')
-        };
-        Self::handle_input(self, input)
+        Self::handle_input(self, AppInput::Enter)
     }
 }

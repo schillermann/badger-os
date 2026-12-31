@@ -12,7 +12,6 @@ use badger_compositor::{KeyHint, ShortcutSheet, UiFault, UiNode, UiTree, UiTreeS
 
 use crate::engine::{
     BadgerMazeSession, GamePhase, PlayMode, StatusKind, ACTION_NEW_GAME, ACTION_TOGGLE_MUTE,
-    ACTION_TOGGLE_PAUSE,
 };
 use crate::gamepad_sketch::{GAMEPAD_SURFACE_HEIGHT, GAMEPAD_SURFACE_ID, GAMEPAD_SURFACE_WIDTH};
 use crate::maze::{SURFACE_HEIGHT, SURFACE_WIDTH};
@@ -20,7 +19,6 @@ use crate::render::BADGER_MAZE_SURFACE_ID;
 
 const EN_HINTS: &[KeyHint] = &[
     KeyHint::new("Arrows / WASD", "Move"),
-    KeyHint::new("Space / P", "Pause / Resume"),
     KeyHint::new("M", "Sound On/Off"),
     KeyHint::new("R", "New Game"),
     KeyHint::new("Enter", "Start / Restart"),
@@ -28,7 +26,6 @@ const EN_HINTS: &[KeyHint] = &[
 
 const DE_HINTS: &[KeyHint] = &[
     KeyHint::new("Pfeile / WASD", "Bewegen"),
-    KeyHint::new("Leertaste / P", "Pause / Weiter"),
     KeyHint::new("M", "Ton Ein/Aus"),
     KeyHint::new("R", "Neues Spiel"),
     KeyHint::new("Enter", "Start / Neustart"),
@@ -37,8 +34,6 @@ const DE_HINTS: &[KeyHint] = &[
 /// Immutable localized UI copy for Badger Maze (`EN` default + `DE` translation).
 #[derive(Clone, Copy, Debug)]
 pub struct BadgerMazeStrings {
-    pause_btn: &'static str,
-    resume_btn: &'static str,
     new_game_btn: &'static str,
     sound_on_btn: &'static str,
     sound_off_btn: &'static str,
@@ -50,7 +45,6 @@ pub struct BadgerMazeStrings {
     status_ready: &'static str,
     status_playing: &'static str,
     status_power: &'static str,
-    status_paused: &'static str,
     status_dying: &'static str,
     status_level_clear: &'static str,
     status_name_entry: &'static str,
@@ -71,8 +65,6 @@ pub struct BadgerMazeStrings {
 impl BadgerMazeStrings {
     /// English strings (default fallback).
     pub const EN: Self = Self {
-        pause_btn: "Pause",
-        resume_btn: "Resume",
         new_game_btn: "New Game",
         sound_on_btn: "Sound: On",
         sound_off_btn: "Sound: Off",
@@ -84,7 +76,6 @@ impl BadgerMazeStrings {
         status_ready: "READY",
         status_playing: "PLAYING",
         status_power: "POWER MODE - SQUASH THE BUGS!",
-        status_paused: "PAUSED",
         status_dying: "CAUGHT BY A BUG!",
         status_level_clear: "LEVEL CLEAR! NEXT MAZE...",
         status_name_entry: "NEW HIGH SCORE",
@@ -95,7 +86,7 @@ impl BadgerMazeStrings {
         hud_lives: "LIVES",
         entry_title: "NEW HIGH SCORE!",
         entry_prompt: "ENTER YOUR NAME",
-        entry_hint: "OK: START / ENTER",
+        entry_hint: "B3/ENTER: OK  B2: CANCEL",
         hall_title: "HIGH SCORES",
         player_you: "YOU",
         restart_hint: "START / ENTER",
@@ -104,8 +95,6 @@ impl BadgerMazeStrings {
 
     /// German strings (`de`).
     pub const DE: Self = Self {
-        pause_btn: "Pause",
-        resume_btn: "Weiter",
         new_game_btn: "Neues Spiel",
         sound_on_btn: "Ton: Ein",
         sound_off_btn: "Ton: Aus",
@@ -117,7 +106,6 @@ impl BadgerMazeStrings {
         status_ready: "BEREIT",
         status_playing: "SPIEL LAEUFT",
         status_power: "POWER-MODUS - SCHNAPP DIE BUGS!",
-        status_paused: "PAUSIERT",
         status_dying: "VON EINEM BUG ERWISCHT!",
         status_level_clear: "LEVEL GESCHAFFT! NAECHSTES...",
         status_name_entry: "NEUER REKORD",
@@ -128,7 +116,7 @@ impl BadgerMazeStrings {
         hud_lives: "LEBEN",
         entry_title: "NEUER REKORD!",
         entry_prompt: "NAME EINGEBEN",
-        entry_hint: "OK: START / ENTER",
+        entry_hint: "B3/ENTER: OK  B2: ABBRECHEN",
         hall_title: "HIGH SCORES",
         player_you: "DU",
         restart_hint: "START / ENTER",
@@ -149,11 +137,10 @@ impl BadgerMazeStrings {
     }
 
     /// Localized centered banner text rendered directly over the maze for overlay phases
-    /// (`Paused` / `GameOver`), or `None` during active play.
+    /// (`NameEntry` / `GameOver`), or `None` during active play.
     #[must_use]
     pub const fn overlay_label(self, phase: GamePhase) -> Option<&'static str> {
         match phase {
-            GamePhase::Paused => Some(self.status_paused),
             GamePhase::NameEntry => Some(self.status_name_entry),
             GamePhase::GameOver => Some(self.status_game_over),
             _ => None,
@@ -215,7 +202,7 @@ impl BadgerMazeStrings {
             StatusKind::Power => Some(self.status_power),
             StatusKind::Dying => Some(self.status_dying),
             StatusKind::LevelClear => Some(self.status_level_clear),
-            StatusKind::Paused | StatusKind::NameEntry | StatusKind::GameOver => None,
+            StatusKind::NameEntry | StatusKind::GameOver => None,
         }
     }
 }
@@ -254,8 +241,8 @@ impl<const N: usize> Write for LineBuf<N> {
 
 /// ADR-001 declarative [`UiTreeSource`] presenting [`BadgerMazeSession`] with its full-height
 /// capability-gated `304×336` [`UiNode::MediaSurface`] and tactile touch controls + live
-/// progress sidebar (without a bottom status strip beneath the maze; `PAUSED` / `GAME OVER`
-/// render centered directly over the game surface).
+/// progress sidebar (without a bottom status strip beneath the maze; `GAME OVER`
+/// renders centered directly over the game surface).
 #[derive(Clone, Copy)]
 pub struct BadgerMazeUi<'a> {
     session: &'a BadgerMazeSession,
@@ -281,11 +268,6 @@ impl UiTreeSource for BadgerMazeUi<'_> {
             self.session.pellets().remaining()
         );
 
-        let pause_label = if self.session.phase() == GamePhase::Paused {
-            strings.resume_btn
-        } else {
-            strings.pause_btn
-        };
         let sound_label = if self.session.is_sound_muted() {
             strings.sound_off_btn
         } else {
@@ -305,7 +287,6 @@ impl UiTreeSource for BadgerMazeUi<'_> {
                 },
             )?
             .with(0, UiNode::list(strings.sidebar_title)?)?
-            .with(1, UiNode::action(pause_label, ACTION_TOGGLE_PAUSE)?)?
             .with(1, UiNode::action(strings.new_game_btn, ACTION_NEW_GAME)?)?
             .with(1, UiNode::action(sound_label, ACTION_TOGGLE_MUTE)?)?
             .with(

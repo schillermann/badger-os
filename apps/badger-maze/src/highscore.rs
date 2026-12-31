@@ -4,10 +4,10 @@
 /// Maximum number of characters in a player's arcade Hall-of-Fame name.
 pub const MAX_PLAYER_NAME_LEN: usize = 6;
 /// Number of ranked entries stored in [`HighScoreTable`].
-pub const HIGH_SCORE_SLOTS: usize = 5;
-/// Maximum number of rows shown in a live in-game ranking (`HIGH_SCORE_SLOTS` saved + live player).
-pub const LIVE_SCORE_SLOTS: usize = HIGH_SCORE_SLOTS + 1;
-/// Compact serialized byte length of a persisted high-score table (`96` bytes — fits in a single
+pub const HIGH_SCORE_SLOTS: usize = 10;
+/// Maximum number of rows shown in a live in-game ranking (capped at Top-10).
+pub const LIVE_SCORE_SLOTS: usize = HIGH_SCORE_SLOTS;
+/// Compact serialized byte length of a persisted high-score table (`176` bytes — fits in a single
 /// `badger-store` SHA-256 Merkle leaf chunk).
 pub const HIGH_SCORE_WIRE_BYTES: usize = 16 + HIGH_SCORE_SLOTS * ENTRY_WIRE_BYTES;
 
@@ -125,7 +125,7 @@ impl HighScoreEntry {
     }
 }
 
-/// Fixed-capacity, descending-sorted Top-5 arcade high-score table (`#![no_std]`, zero-heap).
+/// Fixed-capacity, descending-sorted Top-10 arcade high-score table (`#![no_std]`, zero-heap).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HighScoreTable {
     entries: [Option<HighScoreEntry>; HIGH_SCORE_SLOTS],
@@ -140,7 +140,7 @@ impl HighScoreTable {
         }
     }
 
-    /// All Top-5 slots in descending score order.
+    /// All Top-10 slots in descending score order.
     #[must_use]
     pub const fn entries(&self) -> &[Option<HighScoreEntry>; HIGH_SCORE_SLOTS] {
         &self.entries
@@ -175,7 +175,7 @@ impl HighScoreTable {
         }
     }
 
-    /// Returns `true` when `score` qualifies to enter the Top-5 Hall of Fame.
+    /// Returns `true` when `score` qualifies to enter the Top-10 Hall of Fame.
     #[must_use]
     pub const fn qualifies(&self, score: u32) -> bool {
         if score == 0 {
@@ -217,8 +217,9 @@ impl HighScoreTable {
         Some(pos)
     }
 
-    /// Builds a live in-game ranking merging the current player's score with the saved Top-5
-    /// Hall-of-Fame entries so the player can see their exact rank and who they have overtaken.
+    /// Builds a live in-game ranking merging the current player's score with the saved Top-10
+    /// Hall-of-Fame entries (capped at [`LIVE_SCORE_SLOTS`]) so the player can see their exact
+    /// rank and anyone pushed past rank 10 drops off the list.
     ///
     /// When `committed_rank` is `Some(rank)`, the player's finished run is already present in
     /// `self` at index `rank`, so no duplicate live row is inserted.
@@ -231,61 +232,42 @@ impl HighScoreTable {
         committed_rank: Option<usize>,
     ) -> LiveLeaderboard {
         let mut rows = [None; LIVE_SCORE_SLOTS];
+        let mut len = 0usize;
+        let mut push = |name: PlayerName, row_score: u32, row_level: u16, is_current: bool| {
+            if len < LIVE_SCORE_SLOTS {
+                rows[len] = Some(LiveScoreRow::new(
+                    (len + 1) as u8,
+                    name,
+                    row_score,
+                    row_level,
+                    is_current,
+                ));
+                len += 1;
+            }
+        };
 
         if let Some(rank) = committed_rank {
-            for (idx, slot) in self.entries.iter().enumerate() {
-                let Some(entry) = slot else {
-                    break;
-                };
-                rows[idx] = Some(LiveScoreRow::new(
-                    (idx + 1) as u8,
-                    entry.name,
-                    entry.score,
-                    entry.level,
-                    idx == rank,
-                ));
+            for (idx, entry) in self.entries.iter().flatten().enumerate() {
+                push(entry.name, entry.score, entry.level, idx == rank);
             }
             return LiveLeaderboard { rows };
         }
 
-        let mut out_idx = 0usize;
         let mut inserted_player = false;
         for entry in self.entries.iter().flatten() {
             if !inserted_player && score > entry.score {
-                rows[out_idx] = Some(LiveScoreRow::new(
-                    (out_idx + 1) as u8,
-                    current_label,
-                    score,
-                    level,
-                    true,
-                ));
-                out_idx += 1;
+                push(current_label, score, level, true);
                 inserted_player = true;
             }
-            if out_idx < LIVE_SCORE_SLOTS {
-                rows[out_idx] = Some(LiveScoreRow::new(
-                    (out_idx + 1) as u8,
-                    entry.name,
-                    entry.score,
-                    entry.level,
-                    false,
-                ));
-                out_idx += 1;
-            }
+            push(entry.name, entry.score, entry.level, false);
         }
-        if !inserted_player && out_idx < LIVE_SCORE_SLOTS {
-            rows[out_idx] = Some(LiveScoreRow::new(
-                (out_idx + 1) as u8,
-                current_label,
-                score,
-                level,
-                true,
-            ));
+        if !inserted_player {
+            push(current_label, score, level, true);
         }
         LiveLeaderboard { rows }
     }
 
-    /// Serializes this table into a compact `96`-byte `badger-store` object payload.
+    /// Serializes this table into a compact `176`-byte `badger-store` object payload.
     #[must_use]
     pub fn encode(&self) -> [u8; HIGH_SCORE_WIRE_BYTES] {
         let mut out = [0u8; HIGH_SCORE_WIRE_BYTES];
@@ -308,10 +290,11 @@ impl HighScoreTable {
     }
 
     /// Decodes a `badger-store` object payload into a validated [`HighScoreTable`], returning `None`
-    /// if length, magic, version, or entry count are invalid.
+    /// if length, magic, version, or entry count are invalid. Also accepts legacy 96-byte Top-5
+    /// `BMHS0001` payloads seamlessly.
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() < HIGH_SCORE_WIRE_BYTES {
+        if bytes.len() < ENTRIES_OFFSET {
             return None;
         }
         if bytes[0..8] != WIRE_MAGIC {
@@ -322,7 +305,7 @@ impl HighScoreTable {
             return None;
         }
         let count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
-        if count > HIGH_SCORE_SLOTS {
+        if count > HIGH_SCORE_SLOTS || bytes.len() < ENTRIES_OFFSET + count * ENTRY_WIRE_BYTES {
             return None;
         }
 

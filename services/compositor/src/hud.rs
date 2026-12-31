@@ -17,9 +17,9 @@ pub const MAX_HUD_METRICS: usize = 4;
 /// Maximum number of name-entry character slots in [`HudNameEntry`].
 pub const MAX_HUD_NAME_SLOTS: usize = 6;
 /// Maximum number of leaderboard rows in [`HudLeaderboard`].
-pub const MAX_HUD_LEADERBOARD_ROWS: usize = 5;
-/// Maximum number of live ranking rows in [`HudSidebarBoard`] (e.g. Top-5 saved + live player).
-pub const MAX_HUD_SIDEBAR_ROWS: usize = 6;
+pub const MAX_HUD_LEADERBOARD_ROWS: usize = 10;
+/// Maximum number of live ranking rows in [`HudSidebarBoard`] (Top-10).
+pub const MAX_HUD_SIDEBAR_ROWS: usize = 10;
 /// Maximum number of players shown in [`HudPlayerStandings`].
 pub const MAX_HUD_PLAYERS: usize = 4;
 
@@ -337,7 +337,7 @@ impl HudLeaderboardRow {
         }
     }
 
-    /// One-based rank position (`1..=6`).
+    /// One-based rank position (`1..=10`).
     #[must_use]
     pub const fn rank(&self) -> u8 {
         self.rank
@@ -715,6 +715,7 @@ impl HudPlayerStandings {
 }
 
 /// Mutually exclusive right-side HUD panel rendered alongside the playfield.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudSidebar {
     /// High-score ranking list (e.g. Badger Maze).
@@ -724,6 +725,7 @@ pub enum HudSidebar {
 }
 
 /// Immutable centered native overlay painted over the dimmed playfield.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudOverlay {
     /// Single-title centered banner (e.g. `PAUSED` or `GAME OVER` when leaderboard is empty).
@@ -1113,7 +1115,8 @@ impl GameHudPainter {
                 HUD_LABEL
             };
 
-            let label = HudText::from_args(format_args!("{}. {}", entry.rank, entry.name.as_str()));
+            let label =
+                HudText::from_args(format_args!("{:>2}. {}", entry.rank, entry.name.as_str()));
             let digits = HudText::from_u32_6(entry.score);
             let score_w = font.measure_width(digits.as_str());
 
@@ -1552,6 +1555,35 @@ impl GameHudPainter {
         let slot_font = SystemFont::scaled(s.saturating_mul(2));
         let active_idx = usize::from(entry.cursor);
 
+        let arrow_w = 4 * s;
+        let arrow_cy = slots_y0.saturating_add(slot_h / 2);
+        let left_color = if active_idx > 0 {
+            entry.accent
+        } else {
+            SLOT_BORDER_IDLE
+        };
+        let right_color = if active_idx + 1 < MAX_HUD_NAME_SLOTS {
+            entry.accent
+        } else {
+            SLOT_BORDER_IDLE
+        };
+        paint_horizontal_arrow_triangle(
+            fb,
+            slots_x0.saturating_sub(6 * s + arrow_w),
+            arrow_cy,
+            arrow_w,
+            true,
+            left_color,
+        );
+        paint_horizontal_arrow_triangle(
+            fb,
+            slots_x0.saturating_add(total_slots_w).saturating_add(6 * s),
+            arrow_cy,
+            arrow_w,
+            false,
+            right_color,
+        );
+
         for (i, &ch) in entry.chars.iter().enumerate() {
             let sx = slots_x0.saturating_add((i as u32) * (slot_w + slot_gap));
             let is_active = i == active_idx;
@@ -1623,10 +1655,18 @@ impl GameHudPainter {
     fn paint_leaderboard<F: Framebuffer>(&self, fb: &mut F, board: &HudLeaderboard) {
         let play = self.layout.play_rect();
         let s = self.layout.text_scale();
+        let row_count = (board.rows.iter().flatten().count() as u32).max(1);
+        let rows_start = 58 * s;
+        let row_step = 17 * s;
+        let hint_y = rows_start
+            .saturating_add(row_count.saturating_mul(row_step))
+            .saturating_add(8 * s);
         let card = OverlayCard::centered(
             play,
             (248 * s).min(play.width().saturating_sub(8 * s)),
-            (176 * s).min(play.height().saturating_sub(8 * s)),
+            hint_y
+                .saturating_add(20 * s)
+                .min(play.height().saturating_sub(8 * s)),
             s,
             board.accent,
         );
@@ -1654,11 +1694,16 @@ impl GameHudPainter {
             OVERLAY_DIVIDER,
         );
 
+        let hint_y = card.rect.height().saturating_sub(20 * s);
         for (idx, entry) in board.rows.iter().flatten().enumerate() {
+            let row_y = rows_start.saturating_add((idx as u32).saturating_mul(row_step));
+            if row_y.saturating_add(7 * s) >= hint_y {
+                break;
+            }
             let digits = HudText::from_u32_6(entry.score);
             let lvl = HudText::from_u16_2(entry.level);
             let row_text = HudText::from_args(format_args!(
-                "{}. {:<6}  {}  L{}",
+                "{:>2}. {:<6}  {}  L{}",
                 entry.rank,
                 entry.name.as_str(),
                 digits.as_str(),
@@ -1671,16 +1716,10 @@ impl GameHudPainter {
             } else {
                 HUD_LABEL
             };
-            card.paint_centered(
-                fb,
-                &body_font,
-                58 * s + (idx as u32) * (17 * s),
-                row_text.as_str(),
-                color,
-            );
+            card.paint_centered(fb, &body_font, row_y, row_text.as_str(), color);
         }
 
-        card.paint_centered(fb, &body_font, 154 * s, board.hint.as_str(), HUD_LABEL);
+        card.paint_centered(fb, &body_font, hint_y, board.hint.as_str(), HUD_LABEL);
     }
 }
 
@@ -1883,6 +1922,26 @@ fn paint_arrow_triangle<F: Framebuffer>(
         let x0 = cx.saturating_sub(half);
         let w = half.saturating_mul(2).saturating_add(1);
         fb.fill_rect(Rect::new(x0, y0.saturating_add(row), w, 1), color);
+    }
+}
+
+fn paint_horizontal_arrow_triangle<F: Framebuffer>(
+    fb: &mut F,
+    x0: u32,
+    cy: u32,
+    width: u32,
+    pointing_left: bool,
+    color: Color,
+) {
+    for col in 0..width {
+        let half = if pointing_left {
+            col
+        } else {
+            width.saturating_sub(1).saturating_sub(col)
+        };
+        let y0 = cy.saturating_sub(half);
+        let h = half.saturating_mul(2).saturating_add(1);
+        fb.fill_rect(Rect::new(x0.saturating_add(col), y0, 1, h), color);
     }
 }
 
@@ -2152,5 +2211,41 @@ mod tests {
                 assert_ne!(fb.get_pixel(x, y), OVERLAY_BG);
             }
         }
+    }
+
+    #[test]
+    fn name_entry_paints_left_and_right_arrows_reflecting_cursor_bounds() {
+        let layout = GameHudLayout::compute(Rect::new(0, 0, 304, 360), 304, 336);
+        let painter = GameHudPainter::new(layout);
+        let accent = Color::rgb(255, 218, 10);
+
+        // At scale 1 inside play (0, 24, 304, 336):
+        // card = (28, 114, 248, 156); slots_x0 = 28 + 31 = 59; total_slots_w = 186;
+        // slots_y0 = 114 + 72 = 186; arrow_cy = 186 + 15 = 201;
+        // left arrow tip at x = 59 - 10 = 49; right arrow tip at x = 59 + 186 + 6 + 3 = 254.
+        let left_tip = (49, 201);
+        let right_tip = (254, 201);
+
+        let paint_at = |cursor: u8| {
+            let mut fb = FakeFramebuffer::<{ 304 * 360 }>::new(304, 360).unwrap();
+            let hud = GameHud::empty().with_overlay(HudOverlay::NameEntry(HudNameEntry::new(
+                HudText::from_str_lossy("NEW HIGH SCORE!"),
+                HudText::from_str_lossy("SCORE 000100"),
+                HudText::from_str_lossy("ENTER YOUR NAME"),
+                HudText::from_str_lossy("B3/ENTER: OK  B2: CANCEL"),
+                *b"MAX   ",
+                cursor,
+                accent,
+            )));
+            painter.paint(&mut fb, &hud);
+            (
+                fb.get_pixel(left_tip.0, left_tip.1),
+                fb.get_pixel(right_tip.0, right_tip.1),
+            )
+        };
+
+        assert_eq!(paint_at(0), (SLOT_BORDER_IDLE, accent));
+        assert_eq!(paint_at(2), (accent, accent));
+        assert_eq!(paint_at(5), (accent, SLOT_BORDER_IDLE));
     }
 }

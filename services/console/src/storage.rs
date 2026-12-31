@@ -176,7 +176,7 @@ impl<'a> ConsoleGameStore<'a> {
         self.save_root_data(CONSOLE_SETTINGS_ROOT, &wire)
     }
 
-    /// Loads Badger Maze's Top-5 Hall of Fame from `badger-store` (returns empty table if absent).
+    /// Loads Badger Maze's Top-10 Hall of Fame from `badger-store` (returns empty table if absent).
     pub fn load_badger_maze_scores(&mut self) -> Result<HighScoreTable, StoreFault> {
         let mut buf = [0u8; HIGH_SCORE_WIRE_BYTES];
         Ok(self
@@ -185,7 +185,7 @@ impl<'a> ConsoleGameStore<'a> {
             .unwrap_or_default())
     }
 
-    /// Atomically commits Badger Maze's Top-5 Hall of Fame into `badger-store`.
+    /// Atomically commits Badger Maze's Top-10 Hall of Fame into `badger-store`.
     pub fn save_badger_maze_scores(
         &mut self,
         table: HighScoreTable,

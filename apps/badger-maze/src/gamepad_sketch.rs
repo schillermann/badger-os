@@ -52,9 +52,6 @@ impl GamepadSketch {
         if let Some(c) = draw_label(x, y, move_x, 44, move_txt, LINE_INK) {
             return c;
         }
-        if let Some(c) = draw_label(x, y, 226, 44, "PAUSE", LINE_INK) {
-            return c;
-        }
         let (mute_x, mute_txt) = if is_de { (165, "TON") } else { (162, "MUTE") };
         if let Some(c) = draw_label(x, y, mute_x, 108, mute_txt, LINE_INK) {
             return c;
@@ -80,10 +77,6 @@ fn sample_wireframe(x: i32, y: i32) -> Option<Color> {
     }
     // LENKEN / MOVE -> D-Pad (left)
     if y == 47 && (42..=61).contains(&x) {
-        return Some(SOFT_INK);
-    }
-    // PAUSE -> Button 2 (right)
-    if y == 47 && (207..=223).contains(&x) {
         return Some(SOFT_INK);
     }
     // TON / MUTE -> Button 4 (bottom)
@@ -126,15 +119,15 @@ fn sample_wireframe(x: i32, y: i32) -> Option<Color> {
         return Some(SOFT_INK);
     }
 
-    // Right Face Buttons: 1 (top, unmapped), 2 (right, Pause), 3 (bottom, unmapped), 4 (left, Mute)
-    if on_circle_ring(x, y, 186, 34, 6) || on_circle_ring(x, y, 186, 60, 6) {
+    // Right Face Buttons: 1 (top, unmapped), 2 (right, unmapped), 3 (bottom, unmapped), 4 (left, Mute)
+    if on_circle_ring(x, y, 186, 34, 6)
+        || on_circle_ring(x, y, 199, 47, 6)
+        || on_circle_ring(x, y, 186, 60, 6)
+    {
         return Some(SOFT_INK);
     }
-    if on_circle_ring(x, y, 199, 47, 6) || on_circle_ring(x, y, 173, 47, 6) {
+    if on_circle_ring(x, y, 173, 47, 6) {
         return Some(LINE_INK);
-    }
-    if let Some(c) = draw_label(x as u32, y as u32, 197, 44, "2", LINE_INK) {
-        return Some(c);
     }
     if let Some(c) = draw_label(x as u32, y as u32, 171, 44, "4", LINE_INK) {
         return Some(c);

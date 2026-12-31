@@ -24,8 +24,7 @@ mod ui;
 
 pub use engine::{
     BadgerMazeSession, BonusFruit, GamePhase, PlayMode, StatusKind, ACTION_NEW_GAME,
-    ACTION_TOGGLE_MUTE, ACTION_TOGGLE_PAUSE, EXTRA_LIFE_SCORE, INITIAL_LIVES, MAX_LIVES,
-    STEP_INTERVAL_MS,
+    ACTION_TOGGLE_MUTE, EXTRA_LIFE_SCORE, INITIAL_LIVES, MAX_LIVES, STEP_INTERVAL_MS,
 };
 pub use gamepad_sketch::{
     GamepadSketch, GAMEPAD_SURFACE_HEIGHT, GAMEPAD_SURFACE_ID, GAMEPAD_SURFACE_WIDTH,
@@ -137,20 +136,22 @@ mod tests {
     }
 
     #[test]
-    fn pause_and_resume_halt_simulation_and_preserve_state() {
+    fn pause_keys_and_gamepad_b2_do_not_pause_badger_maze() {
+        use badger_compositor::GamepadState;
+
         let mut game = BadgerMazeSession::new();
         game.handle_input(AppInput::ArrowLeft);
+        assert_eq!(game.phase(), GamePhase::Playing);
         assert!(game.tick_at(100));
         let pos_before = game.player_pos();
 
-        assert!(game.handle_input(AppInput::Char('p')));
-        assert_eq!(game.phase(), GamePhase::Paused);
-        assert!(!game.tick_at(500));
-        assert_eq!(game.player_pos(), pos_before);
-
-        assert!(game.handle_input(AppInput::Action(ACTION_TOGGLE_PAUSE)));
+        assert!(!game.handle_input(AppInput::Char('p')));
+        assert!(!game.handle_input(AppInput::Char('P')));
+        assert!(!game.handle_input(AppInput::Char(' ')));
+        assert!(!game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 1 << 1))));
         assert_eq!(game.phase(), GamePhase::Playing);
-        assert!(game.tick_at(525));
+
+        assert!(game.tick_at(125));
         assert_ne!(game.player_pos(), pos_before);
     }
 
@@ -367,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn synth_generates_intro_waka_pcm_and_respects_mute_and_pause() {
+    fn synth_generates_intro_waka_pcm_and_respects_mute() {
         let mut game = BadgerMazeSession::new();
         let mut buf = [[0i16; 2]; 128];
         game.mix_stereo_i16(&mut buf);
@@ -376,11 +377,6 @@ mod tests {
             "expected non-zero PCM samples during Badger Maze intro melody"
         );
 
-        game.handle_input(AppInput::Char('p'));
-        game.mix_stereo_i16(&mut buf);
-        assert!(buf.iter().all(|&f| f == [0, 0]));
-
-        game.handle_input(AppInput::Char('p'));
         game.handle_input(AppInput::ArrowLeft);
         for _ in 0..8 {
             game.step_tick();
@@ -523,43 +519,12 @@ mod tests {
     }
 
     #[test]
-    fn paused_and_game_over_publish_declarative_native_overlays_and_not_below_game() {
+    fn game_over_publishes_declarative_native_overlay_and_not_below_game() {
         use badger_compositor::HudOverlay;
 
-        // 1. Paused (EN & DE): declarative centered Banner overlay, absent from UiTree.
-        let mut game = BadgerMazeSession::new();
-        assert!(game.handle_input(AppInput::Char('p')));
-        assert_eq!(game.phase(), GamePhase::Paused);
-        let en_tree = game.ui_tree().expect("paused en tree");
-        for el in en_tree.elements() {
-            assert!(!matches!(el.node(), UiNode::StatusBar(_)));
-            assert!(!el.node().text_str().contains("PAUSED"));
-        }
-        let en_hud = game.game_hud(BADGER_MAZE_SURFACE_ID).expect("paused hud");
-        match en_hud.overlay() {
-            Some(HudOverlay::Banner { title, accent }) => {
-                assert_eq!(title.as_str(), "PAUSED");
-                assert_eq!(*accent, Color::rgb(255, 218, 10));
-            }
-            other => panic!("expected Paused Banner overlay, got {other:?}"),
-        }
-
-        // Switching to German localizes the declarative overlay title to "PAUSIERT".
-        game.set_language(LanguageTag::DE);
-        let de_tree = game.ui_tree().expect("paused de tree");
-        for el in de_tree.elements() {
-            assert!(!el.node().text_str().contains("PAUSIERT"));
-        }
-        let de_hud = game
-            .game_hud(BADGER_MAZE_SURFACE_ID)
-            .expect("paused de hud");
-        match de_hud.overlay() {
-            Some(HudOverlay::Banner { title, .. }) => assert_eq!(title.as_str(), "PAUSIERT"),
-            other => panic!("expected German Paused Banner overlay, got {other:?}"),
-        }
-
-        // 2. Game Over: unpause and drive simulation until ghosts exhaust all 3 lives.
-        assert!(game.handle_input(AppInput::Char('p')));
+        // Drive simulation until ghosts exhaust all 3 lives.
+        let mut game = BadgerMazeSession::with_language(LanguageTag::DE);
+        game.handle_input(AppInput::Enter);
         assert_eq!(game.phase(), GamePhase::Playing);
         for _ in 0..8_000 {
             if matches!(game.phase(), GamePhase::NameEntry | GamePhase::GameOver) {
@@ -712,7 +677,7 @@ mod tests {
             }
         }
 
-        // 2. Type player name via keyboard (letters like 'p'/'r'/'m' must NOT pause/reset/mute!).
+        // 2. Type player name via keyboard (letters like 'r'/'m' must NOT reset/mute!).
         assert!(game.handle_input(AppInput::Char('p')));
         assert!(game.handle_input(AppInput::Char('r')));
         assert!(game.handle_input(AppInput::Char('o')));
@@ -742,18 +707,37 @@ mod tests {
         assert_eq!(game.phase(), GamePhase::NameEntry);
         let second_score = game.score();
         assert!(second_score > 0);
+        assert_eq!(
+            BadgerMazeStrings::EN.entry_hint(),
+            "B3/ENTER: OK  B2: CANCEL"
+        );
+        assert_eq!(
+            BadgerMazeStrings::DE.entry_hint(),
+            "B3/ENTER: OK  B2: ABBRECHEN"
+        );
+
         let idle = GamepadState::new(0, 0, 0);
         let up = GamepadState::new(0, GamepadState::DIR_UP, 0);
         let right = GamepadState::new(0, GamepadState::DIR_RIGHT, 0);
-        let confirm = GamepadState::new(0, 0, 1 << 9);
+        let start = GamepadState::new(0, 0, 1 << 9);
+        let b1 = GamepadState::new(0, 0, 1 << 0);
+        let cancel_b2 = GamepadState::new(0, 0, 1 << 1);
+        let confirm_b3 = GamepadState::new(0, 0, 1 << 2);
         let _ = game.handle_input(AppInput::Gamepad(idle));
         assert!(game.handle_input(AppInput::Gamepad(up))); // 'A' -> 'B'
         let _ = game.handle_input(AppInput::Gamepad(idle));
         assert!(game.handle_input(AppInput::Gamepad(right))); // slot 1
         let _ = game.handle_input(AppInput::Gamepad(idle));
         assert!(game.handle_input(AppInput::Gamepad(up))); // ' ' -> 'A'
+
+        // Start (B10) and B1 must NOT confirm or cancel the name; only B3 confirms.
+        for ignored in [start, b1] {
+            let _ = game.handle_input(AppInput::Gamepad(idle));
+            assert!(!game.handle_input(AppInput::Gamepad(ignored)));
+            assert_eq!(game.phase(), GamePhase::NameEntry);
+        }
         let _ = game.handle_input(AppInput::Gamepad(idle));
-        assert!(game.handle_input(AppInput::Gamepad(confirm)));
+        assert!(game.handle_input(AppInput::Gamepad(confirm_b3)));
         assert_eq!(game.phase(), GamePhase::GameOver);
         assert_eq!(game.high_scores().count(), 2);
         assert!(game
@@ -762,10 +746,28 @@ mod tests {
             .iter()
             .flatten()
             .any(|e| e.name().as_str() == "BA" && e.score() == second_score));
+        let _ = game.take_dirty_high_scores();
+
+        // 4. Verify Button 2 (B2) cancels name entry cleanly without saving to Hall of Fame.
+        assert!(game.handle_input(AppInput::Enter));
+        game.handle_input(AppInput::ArrowLeft);
+        for _ in 0..12_000 {
+            if matches!(game.phase(), GamePhase::NameEntry | GamePhase::GameOver) {
+                break;
+            }
+            game.step_tick();
+        }
+        assert_eq!(game.phase(), GamePhase::NameEntry);
+        let _ = game.handle_input(AppInput::Gamepad(idle));
+        assert!(game.handle_input(AppInput::Gamepad(cancel_b2)));
+        assert_eq!(game.phase(), GamePhase::GameOver);
+        assert_eq!(game.last_high_score_rank(), None);
+        assert_eq!(game.high_scores().count(), 2);
+        assert!(game.take_dirty_high_scores().is_none());
     }
 
     #[test]
-    fn high_score_table_sorts_caps_top_five_and_roundtrips_wire_payload() {
+    fn high_score_table_sorts_caps_top_ten_evicts_bottom_and_roundtrips_wire_payload() {
         let mut table = HighScoreTable::empty();
         for (name, score, lvl) in [
             ("LEO", 150, 1),
@@ -774,6 +776,12 @@ mod tests {
             ("TIM", 1200, 4),
             ("EVA", 300, 1),
             ("ZOE", 600, 2),
+            ("PIA", 1100, 4),
+            ("JAN", 800, 3),
+            ("MIA", 700, 2),
+            ("BEN", 500, 2),
+            ("NOA", 200, 1),
+            ("KAI", 1000, 3),
         ] {
             let _ = table.insert(HighScoreEntry::new(
                 PlayerName::from_str_lossy(name),
@@ -781,31 +789,68 @@ mod tests {
                 lvl,
             ));
         }
+        assert_eq!(HIGH_SCORE_SLOTS, 10);
         assert_eq!(table.count(), HIGH_SCORE_SLOTS);
         assert_eq!(table.entries()[0].unwrap().name().as_str(), "TIM");
         assert_eq!(table.entries()[0].unwrap().score(), 1200);
-        assert_eq!(table.entries()[4].unwrap().name().as_str(), "EVA");
-        assert_eq!(table.entries()[4].unwrap().score(), 300);
-        assert!(!table.qualifies(150));
+        assert_eq!(table.entries()[9].unwrap().name().as_str(), "EVA");
+        assert_eq!(table.entries()[9].unwrap().score(), 300);
+        // Players pushed past rank 10 (NOA = 200, LEO = 150) are evicted from the table.
+        assert!(table
+            .entries()
+            .iter()
+            .flatten()
+            .all(|e| e.name().as_str() != "LEO" && e.name().as_str() != "NOA"));
+        assert!(!table.qualifies(300));
         assert!(table.qualifies(301));
+
+        // Inserting a new qualifying score pushes EVA (rank 10) off the bottom of the list.
+        let new_rank = table.insert(HighScoreEntry::new(
+            PlayerName::from_str_lossy("SAM"),
+            350,
+            2,
+        ));
+        assert_eq!(new_rank, Some(9));
+        assert_eq!(table.entries()[9].unwrap().name().as_str(), "SAM");
+        assert!(table
+            .entries()
+            .iter()
+            .flatten()
+            .all(|e| e.name().as_str() != "EVA"));
 
         let mut wire = table.encode();
         let decoded = HighScoreTable::decode(&wire).expect("valid wire payload");
         assert_eq!(decoded, table);
 
+        // Legacy 96-byte Top-5 wire payloads decode seamlessly.
+        let mut small = HighScoreTable::empty();
+        let _ = small.insert(HighScoreEntry::new(
+            PlayerName::from_str_lossy("MAX"),
+            900,
+            3,
+        ));
+        let legacy_96 = &small.encode()[..96];
+        assert_eq!(HighScoreTable::decode(legacy_96), Some(small));
+
         // Truncated or bad-magic payload is rejected cleanly.
         assert_eq!(HighScoreTable::decode(&wire[..10]), None);
+        assert_eq!(HighScoreTable::decode(&wire[..32]), None);
         wire[0] ^= 0xFF;
         assert_eq!(HighScoreTable::decode(&wire), None);
     }
 
     #[test]
-    fn live_leaderboard_tracks_player_position_and_climbs_past_overtaken_high_scores() {
+    fn live_leaderboard_tracks_player_position_and_caps_at_ten_rows() {
         let mut table = HighScoreTable::empty();
         for (name, score, lvl) in [
             ("TIM", 1200, 4),
+            ("PIA", 1100, 4),
+            ("KAI", 1000, 3),
             ("MAX", 900, 3),
+            ("JAN", 800, 3),
+            ("MIA", 700, 2),
             ("ZOE", 600, 2),
+            ("BEN", 500, 2),
             ("ADA", 450, 2),
             ("EVA", 300, 1),
         ] {
@@ -817,25 +862,38 @@ mod tests {
         }
 
         let you = PlayerName::from_str_lossy("YOU");
+        // With 10 saved players, a non-qualifying score does not exceed 10 listed players.
         let at_zero = table.live_ranking(you, 0, 1, None);
-        assert_eq!(at_zero.player_rank(), Some(6));
-        assert_eq!(at_zero.rows()[5].unwrap().name().as_str(), "YOU");
+        assert_eq!(at_zero.rows().iter().flatten().count(), 10);
+        assert_eq!(at_zero.player_rank(), None);
+        assert_eq!(at_zero.rows()[9].unwrap().name().as_str(), "EVA");
 
-        // Tying #5 stays at #6 until strictly overtaking.
-        assert_eq!(table.live_ranking(you, 300, 1, None).player_rank(), Some(6));
+        // Tying #10 does not overtake EVA yet.
+        assert_eq!(table.live_ranking(you, 300, 1, None).player_rank(), None);
 
-        // Overtaking EVA (300) moves YOU to #5 and pushes EVA to #6.
+        // Overtaking EVA (300) moves YOU to #10 and removes EVA from the list.
         let passed_eva = table.live_ranking(you, 310, 1, None);
-        assert_eq!(passed_eva.player_rank(), Some(5));
-        assert_eq!(passed_eva.rows()[4].unwrap().name().as_str(), "YOU");
-        assert_eq!(passed_eva.rows()[5].unwrap().name().as_str(), "EVA");
-        assert_eq!(passed_eva.rows()[5].unwrap().rank(), 6);
+        assert_eq!(passed_eva.rows().iter().flatten().count(), 10);
+        assert_eq!(passed_eva.player_rank(), Some(10));
+        assert_eq!(passed_eva.rows()[9].unwrap().name().as_str(), "YOU");
+        assert!(passed_eva
+            .rows()
+            .iter()
+            .flatten()
+            .all(|r| r.name().as_str() != "EVA"));
 
-        // Overtaking TIM (1200) places YOU at #1.
+        // Overtaking TIM (1200) places YOU at #1, shifts #1..#9 down, and drops EVA off the list.
         let leader = table.live_ranking(you, 1500, 5, None);
+        assert_eq!(leader.rows().iter().flatten().count(), 10);
         assert_eq!(leader.player_rank(), Some(1));
         assert_eq!(leader.rows()[0].unwrap().name().as_str(), "YOU");
         assert_eq!(leader.rows()[1].unwrap().name().as_str(), "TIM");
+        assert_eq!(leader.rows()[9].unwrap().name().as_str(), "ADA");
+        assert!(leader
+            .rows()
+            .iter()
+            .flatten()
+            .all(|r| r.name().as_str() != "EVA"));
 
         // Live session updates both declarative GameHud sidebar and Desktop UiTree on overtake.
         let mut small = HighScoreTable::empty();
