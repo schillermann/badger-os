@@ -6,8 +6,8 @@ use crate::arena::{SURFACE_HEIGHT, SURFACE_WIDTH};
 use crate::engine::{BomberBadgerSession, WINNER_SLIDE_MS};
 
 use super::arena::ArenaScene;
-use super::palette::PlayerOutfit;
-use super::sprites::BomberSprite;
+use super::palette::player_outfit;
+use super::sprites::{BomberSprite, Stride};
 
 /// Match-Over celebration scene: giant winning figure sliding into center over dimmed arena.
 #[derive(Clone, Copy)]
@@ -90,18 +90,18 @@ impl ChampionFigure {
         let cy = (SURFACE_HEIGHT as i32) / 2 + 12 + hop;
         let stride = if !arrived {
             if (self.ticks / 3) & 1 == 0 {
-                1
+                Stride::Right
             } else {
-                -1
+                Stride::Left
             }
         } else if hop < -4 {
-            1
+            Stride::Right
         } else {
-            0
+            Stride::Idle
         };
         let sx = (px - cx).div_euclid(Self::SCALE);
         let sy = (py - cy).div_euclid(Self::SCALE);
-        let outfit = PlayerOutfit::for_slot(usize::from(self.winner_id));
+        let outfit = player_outfit(usize::from(self.winner_id));
         BomberSprite::new(outfit, stride).color_at(sx, sy)
     }
 }

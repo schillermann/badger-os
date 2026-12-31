@@ -9,7 +9,7 @@ use crate::engine::{BomberBadgerSession, GamePhase};
 use crate::entity::ControllerKind;
 use crate::ui::BomberBadgerStrings;
 
-use super::palette::{PlayerOutfit, ACCENT_GOLD};
+use super::palette::{player_outfit, ACCENT_GOLD};
 
 /// Single source of truth for player standings, leader highlights, and active status
 /// shared by both [`BomberHud`] and [`super::roster::RosterCard`].
@@ -117,7 +117,7 @@ impl<'a> BomberHud<'a> {
             rows[idx] = Some(HudPlayerRow::new(
                 label,
                 standings.wins(idx),
-                PlayerOutfit::for_slot(idx).figure_colors(),
+                player_outfit(idx),
                 standings.is_active(idx),
                 standings.is_highlighted(idx),
             ));
@@ -158,7 +158,7 @@ impl<'a> BomberHud<'a> {
                     id + 1,
                     strings.status.wins_suffix
                 )),
-                accent: PlayerOutfit::for_slot(usize::from(id)).accent,
+                accent: player_outfit(usize::from(id)).accent(),
             }),
             GamePhase::MatchOver { winner, .. } => {
                 let wins = MatchStandings::new(self.session).wins(usize::from(winner));

@@ -1,4 +1,5 @@
-//! Deterministic, zero-heap 4-player SNES Bomber Badger simulation engine ([`BomberBadgerSession`]).
+//! Deterministic, zero-heap 4-player SNES Bomber Badger simulation engine ([`BomberBadgerSession`])
+//! supporting all 12 Battle Stages, moving bombs, Bomb Kick, Power Glove, and Skull ailments.
 
 use badger_abi::{AudioSource, LanguageTag};
 use badger_compositor::{
@@ -6,10 +7,16 @@ use badger_compositor::{
 };
 
 use crate::ai::CpuBrain;
-use crate::arena::{ArenaDesign, ArenaMap, Direction, GridPos, Tile};
+use crate::arena::{
+    ArenaDesign, ArenaMap, Direction, FloorFeature, GridPos, PowerUpKind, Tile, ARENA_CELLS,
+    ARENA_COLS, ARENA_ROWS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE, WARP_PAD_COUNT,
+    WARP_PAD_POSITIONS,
+};
 use crate::entity::{
-    Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Player, MAX_DETONATIONS,
-    MAX_PLAYERS,
+    Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Lawnmower, MovingBomb,
+    MovingBombKind, MovingBombPool, Player, SkullAilment, Spotlight, AILMENT_DURATION_MS,
+    BELT_SLIDE_SPEED, KICK_SLIDE_SPEED, MAX_DETONATIONS, MAX_MOVING_BOMBS, MAX_PLAYERS,
+    WARP_COOLDOWN_MS,
 };
 use crate::sound::{BomberBadgerSynth, SoundToggle};
 use crate::ui::BomberBadgerUi;
@@ -18,10 +25,20 @@ use crate::ui::BomberBadgerUi;
 pub const STEP_INTERVAL_MS: u64 = 25;
 /// Round countdown duration in milliseconds (2:00 = 120 seconds).
 pub const ROUND_DURATION_MS: u32 = 120_000;
+/// Deterministic initial arena seed for round 1 and setup previews.
+const INITIAL_ARENA_SEED: u32 = 0xB0BB_0001;
 /// Grace window after `<= 1` player remains alive so simultaneous KOs count as a Draw.
 const ROUND_FINISH_GRACE_MS: u16 = 600;
 /// Keyboard movement hold window (ms) so tap-and-hold auto-repeat glides cleanly without key-up.
 const KBD_HOLD_MS: u16 = 210;
+/// Flower Zone regrowth delay in 100 ms units (`85` = 8.5 seconds).
+const FLOWER_REGROW_TICKS: u8 = 85;
+/// Initial Bomb Zone sky-drop interval in milliseconds.
+const BOMB_DROP_INTERVAL_MS: u16 = 2600;
+/// Airborne Power Glove step duration in milliseconds per tile.
+const AIRBORNE_STEP_MS: u16 = 100;
+/// Default number of tiles a Power Glove punch flies before attempting to land.
+const POWER_GLOVE_FLY_TILES: u8 = 3;
 
 /// Minimum selectable wins needed to win a match.
 pub const MIN_TARGET_WINS: u8 = 1;
@@ -71,7 +88,7 @@ impl SetupField {
 /// High-level match & round lifecycle phase.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GamePhase {
-    /// Pre-match setup modal: select arena design and max wins before starting.
+    /// Pre-match setup modal: select stage and max wins before starting.
     Setup {
         focus: SetupField,
     },
@@ -87,12 +104,60 @@ pub enum GamePhase {
     },
 }
 
-/// Complete arena simulation state (3 cohesive fields, O(1) effect grid).
+/// Stage-specific dynamic runtime state (zero-heap, `Copy`, mutated in-place by reference).
+#[derive(Clone, Copy, Debug)]
+enum StageRuntime {
+    None,
+    /// Stage 3: periodic sky-dropped bombs.
+    BombZone {
+        drop_cooldown_ms: u16,
+    },
+    /// Stage 8: regrowing flower soft blocks (in 100 ms units) + 2 patrolling lawnmowers.
+    FlowerZone {
+        regrow_ticks: [u8; ARENA_CELLS],
+        accum_ms: u16,
+        mowers: [Lawnmower; 2],
+    },
+    /// Stage 9: 3 drifting circular spotlights illuminating a darkened cavern.
+    LightZone {
+        spots: [Spotlight; 3],
+    },
+}
+
+impl StageRuntime {
+    const fn for_design(design: ArenaDesign) -> Self {
+        match design {
+            ArenaDesign::BombZone => Self::BombZone {
+                drop_cooldown_ms: 1800,
+            },
+            ArenaDesign::FlowerZone => Self::FlowerZone {
+                regrow_ticks: [0; ARENA_CELLS],
+                accum_ms: 0,
+                mowers: [
+                    Lawnmower::new(1, 5, Direction::Right),
+                    Lawnmower::new((ARENA_COLS - 2) as u8, 7, Direction::Left),
+                ],
+            },
+            ArenaDesign::LightZone => Self::LightZone {
+                spots: [
+                    Spotlight::new(80, 70, 2, 1, 46),
+                    Spotlight::new(220, 190, -2, -1, 46),
+                    Spotlight::new(150, 130, 1, -2, 42),
+                ],
+            },
+            _ => Self::None,
+        }
+    }
+}
+
+/// Complete arena simulation state (5 cohesive fields, O(1) effect grid + moving bombs + runtime).
 #[derive(Clone, Copy, Debug)]
 struct ArenaWorld {
     map: ArenaMap,
     players: [Player; MAX_PLAYERS],
     effects: EffectGrid,
+    moving: MovingBombPool,
+    runtime: StageRuntime,
 }
 
 impl ArenaWorld {
@@ -102,17 +167,20 @@ impl ArenaWorld {
         connected_gamepads: u8,
         wins: [u8; MAX_PLAYERS],
     ) -> Self {
+        let rules = design.rules();
         let mut players = [
-            Player::spawned(0, ControllerKind::Cpu, wins[0]),
-            Player::spawned(1, ControllerKind::Cpu, wins[1]),
-            Player::spawned(2, ControllerKind::Cpu, wins[2]),
-            Player::spawned(3, ControllerKind::Cpu, wins[3]),
+            Player::spawned_for_stage(0, ControllerKind::Cpu, wins[0], rules),
+            Player::spawned_for_stage(1, ControllerKind::Cpu, wins[1], rules),
+            Player::spawned_for_stage(2, ControllerKind::Cpu, wins[2], rules),
+            Player::spawned_for_stage(3, ControllerKind::Cpu, wins[3], rules),
         ];
         Self::assign_controllers(&mut players, connected_gamepads);
         Self {
             map: ArenaMap::generate_with_design(design, seed),
             players,
             effects: EffectGrid::empty(),
+            moving: MovingBombPool::empty(),
+            runtime: StageRuntime::for_design(design),
         }
     }
 
@@ -134,23 +202,36 @@ impl ArenaWorld {
         !self.map.tile(pos).is_walkable() || self.effects.bomb_blocks_player(pos, player_id)
     }
 
+    fn is_occupied_by_alive_player(&self, pos: GridPos) -> bool {
+        self.players
+            .iter()
+            .any(|p| p.is_alive() && !p.is_airborne() && p.tile() == pos)
+    }
+
+    fn pass_mask_at(&self, tile: GridPos) -> u8 {
+        let mut mask = 0u8;
+        for (idx, p) in self.players.iter().enumerate() {
+            if p.is_alive() && !p.is_airborne() && p.tile() == tile {
+                mask |= 1u8 << idx;
+            }
+        }
+        mask
+    }
+
     fn place_bomb(&mut self, owner: u8) -> bool {
         let player = self.players[owner as usize];
-        if !player.is_alive() {
-            return false;
-        }
-        let pos = player.tile();
-        if self.effects.active_bombs_for(owner) >= player.stats().max_bombs()
-            || self.effects.has_bomb_at(pos)
+        if !player.is_alive()
+            || player.is_airborne()
+            || player.stats().ailment_kind() == Some(SkullAilment::NoBombs)
         {
             return false;
         }
-        let mut pass_mask = 0u8;
-        for (idx, p) in self.players.iter().enumerate() {
-            if p.is_alive() && p.tile() == pos {
-                pass_mask |= 1u8 << idx;
-            }
+        let pos = player.tile();
+        let active = self.effects.active_bombs_for(owner) + self.moving.active_for(owner);
+        if active >= player.stats().max_bombs() || self.effects.has_bomb_at(pos) {
+            return false;
         }
+        let pass_mask = self.pass_mask_at(pos);
         self.effects.place_bomb(Bomb::new(
             owner,
             pos,
@@ -159,9 +240,461 @@ impl ArenaWorld {
         ))
     }
 
-    /// Iteratively detonates all bombs in `queue[..initial_count]` and any bombs hit by their
-    /// blast rays (zero recursion on `#![no_std]` stack). Stops a blast ray upon hitting a chained
-    /// bomb so freshly revealed power-ups behind the chained bomb are never immediately burned.
+    /// Atomically lifts a stationary bomb at `pos` into `self.moving`, rolling back if the pool is full.
+    fn launch_bomb(&mut self, pos: GridPos, make: impl FnOnce(Bomb) -> MovingBomb) -> bool {
+        let Some(bomb) = self.effects.take_bomb(pos) else {
+            return false;
+        };
+        if self.moving.push(make(bomb)) {
+            true
+        } else {
+            let _ = self.effects.place_bomb(bomb);
+            false
+        }
+    }
+
+    /// Attempts to kick a blocking bomb at `target` in `dir` when `kicker` has `BombKick`.
+    fn try_kick_bomb(&mut self, kicker: u8, target: GridPos, dir: Direction) -> bool {
+        if !self.players[kicker as usize].stats().can_kick()
+            || !self.effects.bomb_blocks_player(target, kicker)
+        {
+            return false;
+        }
+        let Some(next) = target.step(dir) else {
+            return false;
+        };
+        if !self.map.tile(next).is_walkable()
+            || self.effects.has_bomb_at(next)
+            || self.is_occupied_by_alive_player(next)
+        {
+            return false;
+        }
+        self.launch_bomb(target, |b| {
+            MovingBomb::sliding(b, dir, KICK_SLIDE_SPEED, kicker)
+        })
+    }
+
+    /// Secondary action (`B2/B4` or `E`): stops any sliding bomb kicked/owned by `player_id`, or
+    /// punches a bomb under/ahead of `player_id` with [`PowerUpKind::PowerGlove`].
+    fn try_secondary_action(&mut self, player_id: u8) -> bool {
+        let player = self.players[player_id as usize];
+        if !player.is_alive() || player.is_airborne() {
+            return false;
+        }
+
+        // 1. Stop any sliding bomb kicked or owned by this player.
+        let mut stopped_any = false;
+        for idx in 0..MAX_MOVING_BOMBS {
+            let Some(mb) = self.moving.get(idx) else {
+                continue;
+            };
+            if mb.can_be_stopped_by(player_id) {
+                let tile = mb.pos().tile();
+                if self.map.tile(tile).is_walkable() && !self.effects.has_bomb_at(tile) {
+                    let pass_mask = self.pass_mask_at(tile);
+                    let _ = self
+                        .effects
+                        .place_bomb(mb.into_bomb(tile, pass_mask, mb.fuse_ms()));
+                    self.moving.set_at(idx, None);
+                    stopped_any = true;
+                }
+            }
+        }
+        if stopped_any {
+            return true;
+        }
+
+        // 2. Power Glove punch: launch a bomb on player's tile (or 1 tile ahead) airborne!
+        if !player.stats().can_punch() {
+            return false;
+        }
+        let dir = player.facing();
+        for cand in [Some(player.tile()), player.tile().step(dir)]
+            .into_iter()
+            .flatten()
+        {
+            if self.launch_bomb(cand, |b| {
+                MovingBomb::airborne(b, dir, POWER_GLOVE_FLY_TILES)
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Picks a deterministic pseudo-random safe walkable tile for Jump Zone / Bomb Zone.
+    fn pick_random_open_tile(&self, seed: u32, avoid_players: bool) -> Option<GridPos> {
+        let mut open_count = 0u16;
+        for row in 1..(ARENA_ROWS - 1) {
+            for col in 1..(ARENA_COLS - 1) {
+                if self.is_open_landing_tile(GridPos::new(col as u8, row as u8), avoid_players) {
+                    open_count += 1;
+                }
+            }
+        }
+        if open_count == 0 {
+            return None;
+        }
+        let target_idx = (seed % u32::from(open_count)) as u16;
+        let mut seen = 0u16;
+        for row in 1..(ARENA_ROWS - 1) {
+            for col in 1..(ARENA_COLS - 1) {
+                let pos = GridPos::new(col as u8, row as u8);
+                if self.is_open_landing_tile(pos, avoid_players) {
+                    if seen == target_idx {
+                        return Some(pos);
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        None
+    }
+
+    fn is_open_landing_tile(&self, pos: GridPos, avoid_players: bool) -> bool {
+        if !self.map.tile(pos).is_walkable()
+            || self.effects.has_bomb_at(pos)
+            || self.effects.has_flame_at(pos)
+            || matches!(self.map.feature(pos), FloorFeature::SpringPad)
+        {
+            return false;
+        }
+        !avoid_players || !self.is_occupied_by_alive_player(pos)
+    }
+
+    /// Picks the next available Warp Zone pad in cyclic order `(pad_id + 1) % 5`.
+    fn next_warp_destination(&self, pad_id: u8) -> GridPos {
+        for offset in 1..=WARP_PAD_COUNT {
+            let dest = WARP_PAD_POSITIONS[(usize::from(pad_id) + offset) % WARP_PAD_COUNT];
+            if !self.effects.has_flame_at(dest) && !self.effects.has_bomb_at(dest) {
+                return dest;
+            }
+        }
+        WARP_PAD_POSITIONS[(usize::from(pad_id) + 1) % WARP_PAD_COUNT]
+    }
+
+    /// Picks up stationary bombs sitting on Belt Zone conveyor tiles without scanning empty cells.
+    fn sweep_conveyor_bombs(&mut self) {
+        if self.map.design() != ArenaDesign::BeltZone {
+            return;
+        }
+        let mut to_launch = [(GridPos::default(), Direction::Up); MAX_MOVING_BOMBS];
+        let mut count = 0usize;
+        for &cell in self.effects.cells() {
+            let CellEffect::Bomb(bomb) = cell else {
+                continue;
+            };
+            let pos = bomb.pos();
+            if let FloorFeature::Conveyor(dir) = self.map.feature(pos) {
+                if let Some(next) = pos.step(dir) {
+                    if self.map.tile(next).is_walkable()
+                        && !self.effects.has_bomb_at(next)
+                        && !self.is_occupied_by_alive_player(next)
+                        && count < MAX_MOVING_BOMBS
+                    {
+                        to_launch[count] = (pos, dir);
+                        count += 1;
+                    }
+                }
+            }
+        }
+        for &(pos, dir) in &to_launch[..count] {
+            let _ = self.launch_bomb(pos, |b| {
+                MovingBomb::sliding(b, dir, BELT_SLIDE_SPEED, b.owner())
+            });
+        }
+    }
+
+    /// Advances all sliding, airborne, and sky-drop bombs in `self.moving`.
+    fn tick_moving_bombs(
+        &mut self,
+        dt_ms: u16,
+        detonations: &mut [GridPos; MAX_DETONATIONS],
+        mut det_count: usize,
+    ) -> usize {
+        self.sweep_conveyor_bombs();
+        for idx in 0..MAX_MOVING_BOMBS {
+            let Some(mb) = self.moving.get(idx) else {
+                continue;
+            };
+            let (next_slot, exploded_tile) = match mb.kind() {
+                MovingBombKind::SkyDrop {
+                    target,
+                    remaining_ms,
+                } => (self.step_sky_drop(mb, target, remaining_ms, dt_ms), None),
+                MovingBombKind::Sliding {
+                    dir,
+                    speed,
+                    kicker,
+                    warp_cooldown_ms,
+                } => self.step_sliding_bomb(mb, dir, speed, kicker, warp_cooldown_ms, dt_ms),
+                MovingBombKind::Airborne {
+                    dir,
+                    cur_tile,
+                    steps_left,
+                    step_ms,
+                } => (
+                    self.step_airborne_bomb(mb, dir, cur_tile, steps_left, step_ms, dt_ms),
+                    None,
+                ),
+            };
+            self.moving.set_at(idx, next_slot);
+            if let Some(pos) = exploded_tile {
+                if det_count < detonations.len() {
+                    detonations[det_count] = pos;
+                    det_count += 1;
+                }
+            }
+        }
+        det_count
+    }
+
+    fn step_sky_drop(
+        &mut self,
+        mb: MovingBomb,
+        target: GridPos,
+        remaining_ms: u16,
+        dt_ms: u16,
+    ) -> Option<MovingBomb> {
+        if remaining_ms <= dt_ms {
+            let pass_mask = self.pass_mask_at(target);
+            let _ = self
+                .effects
+                .place_bomb(mb.into_bomb(target, pass_mask, mb.fuse_ms()));
+            None
+        } else {
+            Some(mb.updated(
+                mb.fuse_ms(),
+                mb.pos(),
+                MovingBombKind::SkyDrop {
+                    target,
+                    remaining_ms: remaining_ms - dt_ms,
+                },
+            ))
+        }
+    }
+
+    fn step_sliding_bomb(
+        &mut self,
+        mb: MovingBomb,
+        mut dir: Direction,
+        speed: i32,
+        kicker: u8,
+        warp_cooldown_ms: u16,
+        dt_ms: u16,
+    ) -> (Option<MovingBomb>, Option<GridPos>) {
+        let fuse_ms = mb.fuse_ms().saturating_sub(dt_ms);
+        let pos = mb.pos();
+        let cur_tile = pos.tile();
+        let next_warp_cd = warp_cooldown_ms.saturating_sub(dt_ms);
+
+        // Detonate immediately if fuse expired or bomb slid into an active flame.
+        if fuse_ms == 0 || self.effects.has_flame_at(cur_tile) {
+            let pass_mask = self.pass_mask_at(cur_tile);
+            let _ = self
+                .effects
+                .place_bomb(mb.into_bomb(cur_tile, pass_mask, 0));
+            return (None, Some(cur_tile));
+        }
+
+        // Redirect around Belt Zone conveyor corners when crossing tile center.
+        let centered = pos.offset_x().abs() <= speed && pos.offset_y().abs() <= speed;
+        if centered {
+            if let FloorFeature::Conveyor(belt_dir) = self.map.feature(cur_tile) {
+                dir = belt_dir;
+            } else if next_warp_cd == 0 {
+                if let FloorFeature::WarpPad(pad_id) = self.map.feature(cur_tile) {
+                    let dest = self.next_warp_destination(pad_id);
+                    return (
+                        Some(mb.updated(
+                            fuse_ms,
+                            dest.center_sub(),
+                            MovingBombKind::Sliding {
+                                dir,
+                                speed,
+                                kicker,
+                                warp_cooldown_ms: WARP_COOLDOWN_MS,
+                            },
+                        )),
+                        None,
+                    );
+                }
+            }
+        }
+
+        let (dx, dy) = dir.delta();
+        let next_pos =
+            crate::arena::SubPos::new(pos.x + i32::from(dx) * speed, pos.y + i32::from(dy) * speed);
+        let center = cur_tile.center_sub();
+        let past_center = (dx > 0 && next_pos.x > center.x)
+            || (dx < 0 && next_pos.x < center.x)
+            || (dy > 0 && next_pos.y > center.y)
+            || (dy < 0 && next_pos.y < center.y);
+
+        let blocked_ahead = cur_tile.step(dir).is_none_or(|nt| {
+            !self.map.tile(nt).is_walkable()
+                || self.effects.has_bomb_at(nt)
+                || self.is_occupied_by_alive_player(nt)
+        });
+
+        if past_center && blocked_ahead {
+            let pass_mask = self.pass_mask_at(cur_tile);
+            let _ = self
+                .effects
+                .place_bomb(mb.into_bomb(cur_tile, pass_mask, fuse_ms));
+            (None, None)
+        } else {
+            (
+                Some(mb.updated(
+                    fuse_ms,
+                    next_pos,
+                    MovingBombKind::Sliding {
+                        dir,
+                        speed,
+                        kicker,
+                        warp_cooldown_ms: next_warp_cd,
+                    },
+                )),
+                None,
+            )
+        }
+    }
+
+    fn step_airborne_bomb(
+        &mut self,
+        mb: MovingBomb,
+        dir: Direction,
+        mut cur_tile: GridPos,
+        mut steps_left: u8,
+        mut step_ms: u16,
+        dt_ms: u16,
+    ) -> Option<MovingBomb> {
+        step_ms = step_ms.saturating_add(dt_ms);
+        if step_ms >= AIRBORNE_STEP_MS {
+            step_ms -= AIRBORNE_STEP_MS;
+            cur_tile = cur_tile.step_wrapped_interior(dir);
+            steps_left = steps_left.saturating_sub(1);
+            if steps_left == 0 {
+                let can_land = self.map.tile(cur_tile).is_walkable()
+                    && !self.effects.has_bomb_at(cur_tile)
+                    && !self.is_occupied_by_alive_player(cur_tile);
+                if can_land {
+                    let pass_mask = self.pass_mask_at(cur_tile);
+                    let _ =
+                        self.effects
+                            .place_bomb(mb.into_bomb(cur_tile, pass_mask, mb.fuse_ms()));
+                    return None;
+                }
+                steps_left = 1; // bounce 1 tile further (wrapping screen edges)
+            }
+        }
+        Some(mb.updated(
+            mb.fuse_ms(),
+            cur_tile.center_sub(),
+            MovingBombKind::Airborne {
+                dir,
+                cur_tile,
+                steps_left,
+                step_ms,
+            },
+        ))
+    }
+
+    /// Advances stage-specific runtime gimmicks in-place without copying large arrays on the stack.
+    fn tick_stage_runtime(&mut self, dt_ms: u16, ticks: u32, round_ms_left: u32) {
+        match &mut self.runtime {
+            StageRuntime::None => {}
+            StageRuntime::BombZone { drop_cooldown_ms } => {
+                if *drop_cooldown_ms > dt_ms {
+                    *drop_cooldown_ms -= dt_ms;
+                    return;
+                }
+                *drop_cooldown_ms = if round_ms_left < 45_000 {
+                    1600
+                } else {
+                    BOMB_DROP_INTERVAL_MS
+                };
+                let seed = ticks.wrapping_mul(0x9E37_79B9) ^ round_ms_left;
+                if let Some(target) = self.pick_random_open_tile(seed, false) {
+                    let range = 2 + ((seed >> 4) % 2) as u8;
+                    let _ = self.moving.push(MovingBomb::sky_drop(target, range));
+                }
+            }
+            StageRuntime::FlowerZone { .. } => self.tick_flower_zone(dt_ms),
+            StageRuntime::LightZone { spots } => {
+                let margin = TILE_SIZE as i32;
+                let max_x = (SURFACE_WIDTH as i32) - margin;
+                let max_y = (SURFACE_HEIGHT as i32) - margin;
+                for spot in spots.iter_mut() {
+                    spot.step(margin, max_x, margin, max_y);
+                }
+            }
+        }
+    }
+
+    fn tick_flower_zone(&mut self, dt_ms: u16) {
+        let mut mowed_tiles = [None; 2];
+        let mut mowed_bombs = [None; 2];
+
+        if let StageRuntime::FlowerZone {
+            regrow_ticks,
+            accum_ms,
+            mowers,
+        } = &mut self.runtime
+        {
+            // 1. Tick flower regrowth timers every 100 ms.
+            *accum_ms = accum_ms.saturating_add(dt_ms);
+            if *accum_ms >= 100 {
+                *accum_ms -= 100;
+                for (idx, timer) in regrow_ticks.iter_mut().enumerate() {
+                    if *timer > 1 {
+                        *timer -= 1;
+                    } else if *timer == 1 {
+                        let pos = GridPos::new((idx % ARENA_COLS) as u8, (idx / ARENA_COLS) as u8);
+                        let busy = self.effects.has_bomb_at(pos)
+                            || self.effects.has_flame_at(pos)
+                            || self.map.item(pos).is_some()
+                            || self
+                                .players
+                                .iter()
+                                .any(|p| p.is_alive() && !p.is_airborne() && p.tile() == pos)
+                            || mowers.iter().any(|m| m.tile() == pos);
+                        if !busy {
+                            self.map.restore_soft_block(pos);
+                            *timer = 0;
+                        } else {
+                            *timer = 5;
+                        }
+                    }
+                }
+            }
+
+            // 2. Step patrolling lawnmowers and record trimmed flowers / bumped bombs.
+            for (slot, mower) in mowers.iter_mut().enumerate() {
+                mower.step();
+                let tile = mower.tile();
+                if self.map.tile(tile) == Tile::SoftBlock {
+                    mowed_tiles[slot] = Some(tile);
+                    regrow_ticks[tile.index()] = FLOWER_REGROW_TICKS;
+                }
+                if self.effects.has_bomb_at(tile) {
+                    mowed_bombs[slot] = Some((tile, mower.dir()));
+                }
+            }
+        }
+
+        for tile in mowed_tiles.into_iter().flatten() {
+            let _ = self.map.destroy_soft_block(tile);
+            self.effects.set_crumble(tile);
+        }
+        for (tile, dir) in mowed_bombs.into_iter().flatten() {
+            let _ = self.launch_bomb(tile, |b| {
+                MovingBomb::sliding(b, dir, KICK_SLIDE_SPEED, b.owner())
+            });
+        }
+    }
+
+    /// Iteratively detonates all bombs in `queue[..initial_count]` and any chained bombs.
     fn detonate_queue(
         &mut self,
         queue: &mut [GridPos; MAX_DETONATIONS],
@@ -179,7 +712,7 @@ impl ArenaWorld {
             };
             any_exploded = true;
             self.effects.set_flame(bomb.pos(), FlameKind::Center);
-            self.map.burn_item(bomb.pos());
+            let _ = self.map.burn_item(bomb.pos());
 
             for dir in Direction::ALL {
                 let mut cur = bomb.pos();
@@ -192,6 +725,13 @@ impl ArenaWorld {
                         Tile::SoftBlock => {
                             if self.map.destroy_soft_block(next) {
                                 self.effects.set_crumble(next);
+                                if let StageRuntime::FlowerZone {
+                                    ref mut regrow_ticks,
+                                    ..
+                                } = self.runtime
+                                {
+                                    regrow_ticks[next.index()] = FLOWER_REGROW_TICKS;
+                                }
                             }
                             break;
                         }
@@ -215,7 +755,7 @@ impl ArenaWorld {
                                 }
                             };
                             self.effects.set_flame(next, kind);
-                            self.map.burn_item(next);
+                            let _ = self.map.burn_item(next);
                             cur = next;
                         }
                     }
@@ -225,12 +765,46 @@ impl ArenaWorld {
         any_exploded
     }
 
-    /// Eliminates every alive player standing on an active flame tile; returns `true` if any KO occurred.
+    /// Spreads active Skull ailments to any other alive grounded player sharing the same tile.
+    fn spread_skull_ailments(&mut self) {
+        let mut transfers: [Option<(SkullAilment, u16)>; MAX_PLAYERS] = [None; MAX_PLAYERS];
+
+        for (i, &src) in self.players.iter().enumerate() {
+            let Some((ailment, rem_ms)) = src.stats().ailment() else {
+                continue;
+            };
+            if !src.is_alive() || src.is_airborne() {
+                continue;
+            }
+            for (j, &dst) in self.players.iter().enumerate() {
+                if i != j
+                    && dst.is_alive()
+                    && !dst.is_airborne()
+                    && dst.tile() == src.tile()
+                    && dst.stats().ailment().is_none()
+                {
+                    transfers[j] = Some((ailment, rem_ms.max(AILMENT_DURATION_MS / 2)));
+                }
+            }
+        }
+
+        for (idx, transfer) in transfers.into_iter().enumerate() {
+            if let Some((ailment, dur)) = transfer {
+                self.players[idx].inflict_ailment(ailment, dur);
+            }
+        }
+    }
+
+    /// Eliminates every alive grounded player standing on an active flame tile.
     fn eliminate_burned_players(&mut self) -> bool {
         let mut any_ko = false;
         for player in &mut self.players {
             let tile = player.tile();
-            if player.is_alive() && self.effects.has_flame_at(tile) && player.eliminate() {
+            if player.is_alive()
+                && !player.is_airborne()
+                && self.effects.has_flame_at(tile)
+                && player.eliminate()
+            {
                 any_ko = true;
             }
         }
@@ -277,7 +851,6 @@ impl InputDeck {
         }
     }
 
-    /// Preserves physical gamepad states across a match reset so holding `B9` never double-resets.
     const fn preserved_for_reset(self) -> Self {
         Self {
             connected_gamepads: self.connected_gamepads,
@@ -324,9 +897,6 @@ impl InputDeck {
         }
     }
 
-    /// Resolves held D-Pad / stick directions (including diagonals!) into the best cardinal
-    /// direction for `player`: prefers an unobstructed axis over a wall-blocked axis, and when
-    /// both diagonal axes are open, prefers the newly pressed direction for instant turns.
     fn direction_for_pad<F>(&self, pad_id: u8, player: &Player, is_blocked: F) -> Option<Direction>
     where
         F: Fn(GridPos) -> bool,
@@ -422,8 +992,6 @@ impl MatchClock {
         steps
     }
 
-    /// Advances the simultaneous-KO grace timer when `<= 1` player remains alive; returns
-    /// `Some(winner)` on the exact step the round transitions to [`GamePhase::RoundOver`].
     fn tick_finish_grace(
         &mut self,
         dt_ms: u16,
@@ -459,8 +1027,8 @@ pub struct MatchConfig {
 }
 
 impl MatchConfig {
-    /// Default match configuration (Classic design, first to 3 wins).
-    pub const DEFAULT: Self = Self::new(ArenaDesign::Classic, DEFAULT_TARGET_WINS);
+    /// Default match configuration (Stage 1 Normal Zone, first to 3 wins).
+    pub const DEFAULT: Self = Self::new(ArenaDesign::NormalZone, DEFAULT_TARGET_WINS);
 
     /// Code-free primary constructor.
     #[must_use]
@@ -503,11 +1071,6 @@ impl MatchConfig {
     }
 }
 
-/// Snapshot of sidebar UI fields so [`BomberBadgerSession::tick_effect`] can choose fast
-/// [`TickEffect::MediaOnly`] partial blits whenever HUD text did not change.
-///
-/// The round countdown is rendered directly inside the `MediaSurface` top border bar, so active
-/// play triggers zero 1-Hz full-viewport HiDPI repaints.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct UiSnapshot {
     phase: GamePhase,
@@ -517,7 +1080,6 @@ struct UiSnapshot {
     config: MatchConfig,
 }
 
-/// Localization, deterministic soft-block seed counter, and match setup (3 fields).
 #[derive(Clone, Copy, Debug)]
 struct SessionMeta {
     language: LanguageTag,
@@ -542,7 +1104,7 @@ impl BomberBadgerSession {
         let mask = connected_gamepads & 0x0F;
         let config = MatchConfig::DEFAULT;
         Self {
-            world: ArenaWorld::new(config.design(), 0xB0BB_0001, mask, [0; MAX_PLAYERS]),
+            world: ArenaWorld::new(config.design(), INITIAL_ARENA_SEED, mask, [0; MAX_PLAYERS]),
             inputs: InputDeck::new(mask),
             clock: MatchClock::setup(),
             synth: BomberBadgerSynth::new(SoundToggle::Enabled),
@@ -571,8 +1133,7 @@ impl BomberBadgerSession {
         self.meta.language = language;
     }
 
-    /// Synchronizes the bitmask of connected USB controllers (`bit i = 1` → Player `i + 1` uses
-    /// `Gamepad(i)`, remaining players are CPU; if `0`, Player 1 uses `Keyboard`).
+    /// Synchronizes the bitmask of connected USB controllers.
     pub fn set_connected_gamepads(&mut self, mask: u8) {
         let clamped = mask & 0x0F;
         if self.inputs.connected_gamepads != clamped {
@@ -587,7 +1148,7 @@ impl BomberBadgerSession {
         self.inputs.connected_gamepads
     }
 
-    /// Selected [`ArenaDesign`] for the match (no progressive level-up).
+    /// Selected [`ArenaDesign`] for the match.
     #[must_use]
     pub const fn arena_design(&self) -> ArenaDesign {
         self.meta.config.design()
@@ -599,7 +1160,7 @@ impl BomberBadgerSession {
         self.meta.config.target_wins()
     }
 
-    /// Active focused row in the pre-match setup modal (`0` = level design, `1` = max wins).
+    /// Active focused row in the pre-match setup modal (`0` = stage, `1` = max wins).
     #[must_use]
     pub const fn setup_focus(&self) -> u8 {
         match self.clock.phase {
@@ -644,6 +1205,42 @@ impl BomberBadgerSession {
         &self.world.players
     }
 
+    /// Read-only view of active sliding, airborne, and sky-drop moving bombs.
+    #[must_use]
+    pub const fn moving_bombs(&self) -> &[Option<MovingBomb>; MAX_MOVING_BOMBS] {
+        self.world.moving.slots()
+    }
+
+    /// Read-only view of patrolling lawnmowers when playing [`ArenaDesign::FlowerZone`].
+    #[must_use]
+    pub const fn lawnmowers(&self) -> Option<&[Lawnmower; 2]> {
+        match &self.world.runtime {
+            StageRuntime::FlowerZone { mowers, .. } => Some(mowers),
+            _ => None,
+        }
+    }
+
+    /// Read-only view of moving spotlights when playing [`ArenaDesign::LightZone`].
+    #[must_use]
+    pub const fn spotlights(&self) -> Option<&[Spotlight; 3]> {
+        match &self.world.runtime {
+            StageRuntime::LightZone { spots } => Some(spots),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when a destroyed flower at `pos` is about to sprout back in `FlowerZone`.
+    #[must_use]
+    pub const fn flower_sprout_at(&self, pos: GridPos) -> bool {
+        match &self.world.runtime {
+            StageRuntime::FlowerZone { regrow_ticks, .. } => {
+                let t = regrow_ticks[pos.index()];
+                t > 0 && t <= 15
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the O(1) per-tile [`CellEffect`] at `pos`.
     #[must_use]
     pub const fn effect_at(&self, pos: GridPos) -> CellEffect {
@@ -675,13 +1272,13 @@ impl BomberBadgerSession {
         self.meta.config = self.meta.config.with_design(design);
         self.world = ArenaWorld::new(
             design,
-            0xB0BB_0001,
+            INITIAL_ARENA_SEED,
             self.inputs.connected_gamepads,
             [0; MAX_PLAYERS],
         );
     }
 
-    /// Sets the number of round wins needed to win the match (clamped to `1..=9`) during [`GamePhase::Setup`].
+    /// Sets the number of round wins needed to win the match (clamped to `1..=9`).
     pub fn set_target_wins(&mut self, target_wins: u8) {
         if !matches!(self.clock.phase, GamePhase::Setup { .. }) {
             return;
@@ -689,21 +1286,20 @@ impl BomberBadgerSession {
         self.meta.config = self.meta.config.with_target_wins(target_wins);
     }
 
-    /// Starts the match from [`GamePhase::Setup`] using the selected arena design and target wins.
+    /// Starts the match from [`GamePhase::Setup`] using the selected stage and target wins.
     pub fn start_match(&mut self) {
         self.meta.seed_counter = 1;
         self.world = ArenaWorld::new(
             self.meta.config.design(),
-            0xB0BB_0001,
+            INITIAL_ARENA_SEED,
             self.inputs.connected_gamepads,
             [0; MAX_PLAYERS],
         );
         self.clock = MatchClock::playing();
+        self.synth.silence();
     }
 
-    /// Starts the next round on the **same** selected arena design (no progressive level-up),
-    /// preserving cumulative match wins and connected gamepads. If the match is already over,
-    /// returns to the pre-match setup modal.
+    /// Starts the next round on the **same** selected stage, preserving cumulative match wins.
     pub fn start_next_round(&mut self) {
         if matches!(self.clock.phase, GamePhase::MatchOver { .. }) {
             self.reset_match();
@@ -724,18 +1320,17 @@ impl BomberBadgerSession {
             wins,
         );
         self.clock = MatchClock::playing();
+        self.synth.silence();
     }
 
-    /// Resets the entire match (all wins cleared) and returns to the pre-match setup modal,
-    /// preserving language, mute, selected match config defaults, and live controller button states
-    /// so holding `B9` never triggers a double reset.
+    /// Resets the entire match (all wins cleared) and returns to the pre-match setup modal.
     pub fn reset_match(&mut self) {
         let preserved_inputs = self.inputs.preserved_for_reset();
         let config = self.meta.config;
         *self = Self {
             world: ArenaWorld::new(
                 config.design(),
-                0xB0BB_0001,
+                INITIAL_ARENA_SEED,
                 preserved_inputs.connected_gamepads,
                 [0; MAX_PLAYERS],
             ),
@@ -771,6 +1366,7 @@ impl BomberBadgerSession {
                 self.handle_kbd_move(Direction::Right)
             }
             AppInput::Char(' ') => self.try_bomb_action(0, true),
+            AppInput::Char('e' | 'E') => self.try_secondary_action(0, true),
             AppInput::Enter | AppInput::Action(ACTION_START_PAUSE) => self.toggle_start_pause(),
             AppInput::Char('p' | 'P') => self.toggle_pause(),
             AppInput::Action(ACTION_NEXT_ROUND) => {
@@ -849,8 +1445,6 @@ impl BomberBadgerSession {
         false
     }
 
-    /// Shared bomb-button phase handler for both keyboard and gamepads. Returns `true` only when
-    /// a phase transition or setup selection changed the HUD (never during active play).
     fn try_bomb_action(&mut self, player_id: u8, require_keyboard: bool) -> bool {
         match self.clock.phase {
             GamePhase::Setup { .. } => {
@@ -880,6 +1474,18 @@ impl BomberBadgerSession {
             }
             GamePhase::Paused => false,
         }
+    }
+
+    fn try_secondary_action(&mut self, player_id: u8, require_keyboard: bool) -> bool {
+        if self.clock.phase != GamePhase::Playing {
+            return false;
+        }
+        let allowed = !require_keyboard
+            || self.world.players[player_id as usize].controller() == ControllerKind::Keyboard;
+        if allowed && self.world.try_secondary_action(player_id) {
+            self.synth.play_kick();
+        }
+        false
     }
 
     fn toggle_start_pause(&mut self) -> bool {
@@ -949,9 +1555,9 @@ impl BomberBadgerSession {
         let newly_pressed = state.buttons() & !prev.buttons();
         let newly_dirs = state.dirs() & !prev.dirs();
 
-        // Face buttons 1..=4 (bits 0..=3) drop a bomb / confirm setup; B9 (bit 8) = Reset Match;
-        // L1/R1 (bits 4/5) = Mute toggle. Start (B10) and the right analog stick are inert.
-        const MASK_BOMB: u16 = 0b0000_0000_0000_1111;
+        const MASK_BOMB: u16 = (1 << 0) | (1 << 2);
+        const MASK_SECONDARY: u16 = (1 << 1) | (1 << 3);
+        const MASK_ANY_FACE: u16 = MASK_BOMB | MASK_SECONDARY;
         const BTN_RESET: u16 = 1 << 8;
         const MASK_MUTE: u16 = (1 << 4) | (1 << 5);
 
@@ -967,7 +1573,7 @@ impl BomberBadgerSession {
             if let Some(dir) = InputDeck::first_dir_in_mask(newly_dirs) {
                 ui_changed |= self.handle_setup_dir(dir);
             }
-            if (newly_pressed & MASK_BOMB) != 0 {
+            if (newly_pressed & MASK_ANY_FACE) != 0 {
                 self.start_match();
                 ui_changed = true;
             }
@@ -975,6 +1581,15 @@ impl BomberBadgerSession {
         }
         if (newly_pressed & MASK_BOMB) != 0 {
             ui_changed |= self.try_bomb_action(pad_id, false);
+        } else if (newly_pressed & MASK_SECONDARY) != 0 {
+            if matches!(
+                self.clock.phase,
+                GamePhase::RoundOver { .. } | GamePhase::MatchOver { .. }
+            ) {
+                ui_changed |= self.try_bomb_action(pad_id, false);
+            } else {
+                ui_changed |= self.try_secondary_action(pad_id, false);
+            }
         }
         ui_changed
     }
@@ -1035,14 +1650,21 @@ impl BomberBadgerSession {
             return;
         }
 
-        self.step_players(dt);
+        for idx in 0..MAX_PLAYERS {
+            self.step_one_player(idx, dt);
+        }
+        self.world.spread_skull_ailments();
         self.inputs.decay_keyboard(dt);
 
         let mut detonations = [GridPos::default(); MAX_DETONATIONS];
-        let expired = self
+        let mut expired = self
             .world
             .effects
             .tick(dt, &self.world.players, &mut detonations);
+        expired = self.world.tick_moving_bombs(dt, &mut detonations, expired);
+        self.world
+            .tick_stage_runtime(dt, self.clock.ticks, self.clock.round_ms_left);
+
         if expired > 0 && self.world.detonate_queue(&mut detonations, expired) {
             self.synth.play_explosion();
         }
@@ -1065,49 +1687,125 @@ impl BomberBadgerSession {
         }
     }
 
-    fn step_players(&mut self, dt_ms: u16) {
-        for idx in 0..MAX_PLAYERS {
-            if !self.world.players[idx].is_alive() {
-                self.world.players[idx].tick_death(dt_ms);
-                continue;
-            }
+    fn step_one_player(&mut self, idx: usize, dt_ms: u16) {
+        if !self.world.players[idx].is_alive() {
+            self.world.players[idx].tick_death(dt_ms);
+            return;
+        }
+        self.world.players[idx].tick_status(dt_ms);
+        if self.world.players[idx].is_airborne() {
+            return;
+        }
 
-            let (desired_dir, drop_bomb) = match self.world.players[idx].controller() {
-                ControllerKind::Gamepad(pad_id) => {
-                    let player = &self.world.players[idx];
-                    let dir = self.inputs.direction_for_pad(pad_id, player, |pos| {
-                        self.world.is_blocked_for(idx as u8, pos)
-                    });
-                    (dir, false)
+        if self.world.players[idx].stats().ailment_kind() == Some(SkullAilment::AutoDrop)
+            && self.world.place_bomb(idx as u8)
+        {
+            self.synth.play_bomb_place();
+        }
+
+        let (mut desired_dir, drop_bomb) = self.resolve_player_intent(idx);
+        if desired_dir.is_none()
+            && self.world.players[idx].stats().ailment_kind()
+                == Some(SkullAilment::TurboUncontrolled)
+        {
+            desired_dir = Some(self.world.players[idx].facing());
+        }
+
+        if drop_bomb && self.world.place_bomb(idx as u8) {
+            self.synth.play_bomb_place();
+        }
+
+        if let Some(dir) = desired_dir {
+            if let Some(ahead) = self.world.players[idx].tile().step(dir) {
+                if self.world.try_kick_bomb(idx as u8, ahead, dir) {
+                    self.synth.play_kick();
                 }
-                ControllerKind::Keyboard => (self.inputs.kbd_dir, false),
-                ControllerKind::Cpu => {
-                    let decision = CpuBrain::new(
-                        idx,
-                        &self.world.map,
-                        &self.world.players,
-                        &self.world.effects,
-                    )
-                    .decide();
-                    (decision.move_dir, decision.drop_bomb)
-                }
-            };
-
-            if drop_bomb && self.world.place_bomb(idx as u8) {
-                self.synth.play_bomb_place();
             }
+            let mut player = self.world.players[idx];
+            player.move_in_direction(dir, |pos| self.world.is_blocked_for(idx as u8, pos));
+            self.world.players[idx] = player;
+        } else {
+            self.world.players[idx].stop();
+        }
 
-            if let Some(dir) = desired_dir {
-                let mut player = self.world.players[idx];
-                player.move_in_direction(dir, |pos| self.world.is_blocked_for(idx as u8, pos));
-                self.world.players[idx] = player;
+        if !self.apply_floor_features(idx) {
+            self.collect_floor_item(idx);
+        }
+    }
+
+    fn resolve_player_intent(&self, idx: usize) -> (Option<Direction>, bool) {
+        match self.world.players[idx].controller() {
+            ControllerKind::Gamepad(pad_id) => {
+                let player = &self.world.players[idx];
+                let dir = self.inputs.direction_for_pad(pad_id, player, |pos| {
+                    self.world.is_blocked_for(idx as u8, pos)
+                });
+                (dir, false)
+            }
+            ControllerKind::Keyboard => (self.inputs.kbd_dir, false),
+            ControllerKind::Cpu => {
+                let d = CpuBrain::new(
+                    idx,
+                    &self.world.map,
+                    &self.world.players,
+                    &self.world.effects,
+                    &self.world.moving,
+                )
+                .decide();
+                (d.move_dir, d.drop_bomb)
+            }
+        }
+    }
+
+    /// Applies conveyor drift, Jump Zone springs, and Warp Zone pads; returns `true` if launched airborne.
+    fn apply_floor_features(&mut self, idx: usize) -> bool {
+        let tile = self.world.players[idx].tile();
+        if let FloorFeature::Conveyor(belt_dir) = self.world.map.feature(tile) {
+            let mut player = self.world.players[idx];
+            player
+                .apply_conveyor_drift(belt_dir, 2, |pos| self.world.is_blocked_for(idx as u8, pos));
+            self.world.players[idx] = player;
+        }
+
+        let pos = self.world.players[idx].pos();
+        if pos.offset_x().abs() > 14 || pos.offset_y().abs() > 14 {
+            return false;
+        }
+        match self.world.map.feature(pos.tile()) {
+            FloorFeature::SpringPad => {
+                let seed = self
+                    .clock
+                    .ticks
+                    .wrapping_mul(0x9E37_79B9)
+                    .wrapping_add(idx as u32 * 31);
+                if let Some(dest) = self.world.pick_random_open_tile(seed, true) {
+                    self.world.players[idx].start_jump(dest);
+                    self.synth.play_spring();
+                    return true;
+                }
+            }
+            FloorFeature::WarpPad(pad_id) if self.world.players[idx].warp_cooldown_ms() == 0 => {
+                let dest = self.world.next_warp_destination(pad_id);
+                self.world.players[idx].warp_to(dest);
+                self.synth.play_warp();
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn collect_floor_item(&mut self, idx: usize) {
+        let tile = self.world.players[idx].tile();
+        if let Some(item) = self.world.map.take_item(tile) {
+            let curse_roll = self
+                .clock
+                .ticks
+                .wrapping_add(idx as u32)
+                .wrapping_add(u32::from(tile.col));
+            self.world.players[idx].collect_powerup_with_roll(item, curse_roll);
+            if item == PowerUpKind::Skull {
+                self.synth.play_skull();
             } else {
-                self.world.players[idx].stop();
-            }
-
-            let tile = self.world.players[idx].tile();
-            if let Some(item) = self.world.map.take_item(tile) {
-                self.world.players[idx].collect_powerup(item);
                 self.synth.play_powerup();
             }
         }

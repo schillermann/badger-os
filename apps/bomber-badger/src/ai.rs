@@ -7,12 +7,20 @@
 //! 3. Collect nearby safe power-ups.
 //! 4. Hunt opponents and blast through soft blocks to open lanes.
 
-use crate::arena::{ArenaMap, Direction, GridPos, Tile, ARENA_CELLS};
-use crate::entity::{CellEffect, EffectGrid, Player, MAX_PLAYERS};
+use crate::arena::{
+    ArenaDesign, ArenaMap, Direction, FloorFeature, GridPos, PowerUpKind, Tile, ARENA_CELLS,
+    WARP_PAD_COUNT, WARP_PAD_POSITIONS,
+};
+use crate::entity::{
+    CellEffect, EffectGrid, MovingBombKind, MovingBombPool, Player, SkullAilment, MAX_PLAYERS,
+};
 
 /// Maximum BFS depth (in tiles) for a safe escape path before dropping a bomb (~2.0 s at base
 /// speed `2.0 tiles/s` fits cleanly within the `2.4 s` bomb fuse).
 const MAX_ESCAPE_DEPTH: u8 = 4;
+/// Extended escape depth for [`ArenaDesign::PowerZone`] where full-corridor blasts require ducking
+/// around pillars.
+const POWER_ESCAPE_DEPTH: u8 = 6;
 
 /// Action decided by the CPU AI for one simulation step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,7 +36,12 @@ struct DangerMap {
 }
 
 impl DangerMap {
-    fn build(map: &ArenaMap, effects: &EffectGrid, extra_bomb: Option<(GridPos, u8)>) -> Self {
+    fn build(
+        map: &ArenaMap,
+        effects: &EffectGrid,
+        moving: &MovingBombPool,
+        extra_bomb: Option<(GridPos, u8)>,
+    ) -> Self {
         let mut danger = [false; ARENA_CELLS];
 
         for &cell in effects.cells() {
@@ -40,6 +53,20 @@ impl DangerMap {
                     Self::mark_blast(&mut danger, map, bomb.pos(), bomb.range());
                 }
                 CellEffect::Empty | CellEffect::Crumble(_) => {}
+            }
+        }
+
+        for mb in moving.slots().iter().flatten() {
+            match mb.kind() {
+                MovingBombKind::SkyDrop { target, .. } => {
+                    Self::mark_blast(&mut danger, map, target, mb.range());
+                }
+                MovingBombKind::Sliding { .. } => {
+                    Self::mark_blast(&mut danger, map, mb.pos().tile(), mb.range());
+                }
+                MovingBombKind::Airborne { cur_tile, .. } => {
+                    danger[cur_tile.index()] = true;
+                }
             }
         }
 
@@ -78,12 +105,56 @@ impl DangerMap {
     }
 }
 
-/// Cohesive 4-field CPU decision maker for one computer-controlled player.
+/// Fixed-capacity zero-heap BFS queue for [`CpuBrain`].
+struct BfsQueue {
+    visited: [bool; ARENA_CELLS],
+    entries: [(GridPos, Direction, u8); 64],
+    head: usize,
+    tail: usize,
+}
+
+impl BfsQueue {
+    fn new(start: GridPos) -> Self {
+        let mut visited = [false; ARENA_CELLS];
+        visited[start.index()] = true;
+        Self {
+            visited,
+            entries: [(start, Direction::Up, 0); 64],
+            head: 0,
+            tail: 0,
+        }
+    }
+
+    const fn is_visited(&self, pos: GridPos) -> bool {
+        self.visited[pos.index()]
+    }
+
+    fn push(&mut self, pos: GridPos, first_dir: Direction, depth: u8) {
+        if self.tail < self.entries.len() {
+            self.visited[pos.index()] = true;
+            self.entries[self.tail] = (pos, first_dir, depth);
+            self.tail += 1;
+        }
+    }
+
+    fn pop(&mut self) -> Option<(GridPos, Direction, u8)> {
+        if self.head < self.tail {
+            let item = self.entries[self.head];
+            self.head += 1;
+            Some(item)
+        } else {
+            None
+        }
+    }
+}
+
+/// Cohesive 5-field CPU decision maker for one computer-controlled player.
 pub struct CpuBrain<'a> {
     player_idx: usize,
     map: &'a ArenaMap,
     players: &'a [Player; MAX_PLAYERS],
     effects: &'a EffectGrid,
+    moving: &'a MovingBombPool,
 }
 
 impl<'a> CpuBrain<'a> {
@@ -94,12 +165,14 @@ impl<'a> CpuBrain<'a> {
         map: &'a ArenaMap,
         players: &'a [Player; MAX_PLAYERS],
         effects: &'a EffectGrid,
+        moving: &'a MovingBombPool,
     ) -> Self {
         Self {
             player_idx,
             map,
             players,
             effects,
+            moving,
         }
     }
 
@@ -107,11 +180,11 @@ impl<'a> CpuBrain<'a> {
     #[must_use]
     pub fn decide(&self) -> CpuDecision {
         let me = self.players[self.player_idx];
-        if !me.is_alive() {
+        if !me.is_alive() || me.is_airborne() {
             return CpuDecision::default();
         }
         let start = me.tile();
-        let danger = DangerMap::build(self.map, self.effects, None);
+        let danger = DangerMap::build(self.map, self.effects, self.moving, None);
 
         // 1. Highest priority: flee immediately if standing in danger!
         if danger.is_danger(start) {
@@ -122,9 +195,16 @@ impl<'a> CpuBrain<'a> {
             };
         }
 
-        // 2. Drop a bomb on a good target ONLY when a safe tile is reachable within `MAX_ESCAPE_DEPTH`.
-        let active_bombs = self.effects.active_bombs_for(me.id());
-        let can_drop = active_bombs < me.stats().max_bombs()
+        // 2. Drop a bomb on a good target ONLY when a safe tile is reachable within escape depth.
+        let escape_depth = if self.map.design() == ArenaDesign::PowerZone {
+            POWER_ESCAPE_DEPTH
+        } else {
+            MAX_ESCAPE_DEPTH
+        };
+        let active_bombs = self.effects.active_bombs_for(me.id()) + self.moving.active_for(me.id());
+        let no_bombs_cursed = me.stats().ailment_kind() == Some(SkullAilment::NoBombs);
+        let can_drop = !no_bombs_cursed
+            && active_bombs < me.stats().max_bombs()
             && !self.effects.has_bomb_at(start)
             && self.has_good_bomb_target(start, me.stats().flame_range());
 
@@ -132,10 +212,11 @@ impl<'a> CpuBrain<'a> {
             let hypothetical = DangerMap::build(
                 self.map,
                 self.effects,
+                self.moving,
                 Some((start, me.stats().flame_range())),
             );
             if let Some(escape_dir) =
-                self.bfs_first_step(start, Some(start), None, Some(MAX_ESCAPE_DEPTH), |pos| {
+                self.bfs_first_step(start, Some(start), None, Some(escape_depth), |pos| {
                     !hypothetical.is_danger(pos)
                 })
             {
@@ -146,21 +227,10 @@ impl<'a> CpuBrain<'a> {
             }
         }
 
-        // 3. Collect any safe reachable power-up nearby.
+        // 3. Collect any safe reachable beneficial power-up nearby (avoiding cursed Skulls!).
         if let Some(dir) = self.bfs_first_step(start, None, Some(&danger), None, |pos| {
-            self.map.item(pos).is_some() && !danger.is_danger(pos)
-        }) {
-            return CpuDecision {
-                move_dir: Some(dir),
-                drop_bomb: false,
-            };
-        }
-
-        // 4. Move safely toward a tile with a good bomb target.
-        if let Some(dir) = self.bfs_first_step(start, None, Some(&danger), None, |pos| {
-            pos != start
+            matches!(self.map.item(pos), Some(item) if item != PowerUpKind::Skull)
                 && !danger.is_danger(pos)
-                && self.has_good_bomb_target(pos, me.stats().flame_range())
         }) {
             return CpuDecision {
                 move_dir: Some(dir),
@@ -168,7 +238,21 @@ impl<'a> CpuBrain<'a> {
             };
         }
 
-        // 5. Fallback: step safely toward the closest alive opponent.
+        // 4. Move safely toward a tile with a good bomb target (only when we can actually place a bomb).
+        if !no_bombs_cursed && active_bombs < me.stats().max_bombs() {
+            if let Some(dir) = self.bfs_first_step(start, None, Some(&danger), None, |pos| {
+                pos != start
+                    && !danger.is_danger(pos)
+                    && self.has_good_bomb_target(pos, me.stats().flame_range())
+            }) {
+                return CpuDecision {
+                    move_dir: Some(dir),
+                    drop_bomb: false,
+                };
+            }
+        }
+
+        // 5. Fallback: navigate safely via BFS toward the closest alive opponent.
         CpuDecision {
             move_dir: self.step_toward_enemy(start, &danger),
             drop_bomb: false,
@@ -194,59 +278,93 @@ impl<'a> CpuBrain<'a> {
     where
         F: Fn(GridPos) -> bool,
     {
-        const QUEUE_CAP: usize = 64;
-        let mut visited = [false; ARENA_CELLS];
-        let mut queue = [(start, Direction::Up, 0u8); QUEUE_CAP];
-        let mut head = 0usize;
-        let mut tail = 0usize;
-        visited[start.index()] = true;
+        let mut bfs = BfsQueue::new(start);
 
         for dir in Direction::ALL {
             let Some(next) = start.step(dir) else {
                 continue;
             };
-            if self.is_blocked(next, extra_solid_bomb)
-                || avoid_danger.is_some_and(|d| d.is_danger(next))
-            {
-                continue;
-            }
-            if goal(next) {
+            if self.visit_bfs(
+                &mut bfs,
+                next,
+                dir,
+                1,
+                extra_solid_bomb,
+                avoid_danger,
+                max_depth,
+                &goal,
+            ) {
                 return Some(dir);
             }
-            if max_depth.is_none_or(|cap| 1 < cap) && tail < QUEUE_CAP {
-                visited[next.index()] = true;
-                queue[tail] = (next, dir, 1);
-                tail += 1;
+            if let FloorFeature::WarpPad(pad_id) = self.map.feature(next) {
+                let dest = WARP_PAD_POSITIONS[(usize::from(pad_id) + 1) % WARP_PAD_COUNT];
+                if self.visit_bfs(
+                    &mut bfs,
+                    dest,
+                    dir,
+                    1,
+                    extra_solid_bomb,
+                    avoid_danger,
+                    max_depth,
+                    &goal,
+                ) {
+                    return Some(dir);
+                }
             }
         }
 
-        while head < tail {
-            let (cur, first_dir, depth) = queue[head];
-            head += 1;
+        while let Some((cur, first_dir, depth)) = bfs.pop() {
             let next_depth = depth.saturating_add(1);
-
             for dir in Direction::ALL {
                 let Some(next) = cur.step(dir) else {
                     continue;
                 };
-                if visited[next.index()]
-                    || self.is_blocked(next, extra_solid_bomb)
-                    || avoid_danger.is_some_and(|d| d.is_danger(next))
-                {
-                    continue;
-                }
-                if goal(next) {
+                if self.visit_bfs(
+                    &mut bfs,
+                    next,
+                    first_dir,
+                    next_depth,
+                    extra_solid_bomb,
+                    avoid_danger,
+                    max_depth,
+                    &goal,
+                ) {
                     return Some(first_dir);
-                }
-                if max_depth.is_none_or(|cap| next_depth < cap) && tail < QUEUE_CAP {
-                    visited[next.index()] = true;
-                    queue[tail] = (next, first_dir, next_depth);
-                    tail += 1;
                 }
             }
         }
 
         None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit_bfs<F>(
+        &self,
+        bfs: &mut BfsQueue,
+        pos: GridPos,
+        first_dir: Direction,
+        depth: u8,
+        extra_solid_bomb: Option<GridPos>,
+        avoid_danger: Option<&DangerMap>,
+        max_depth: Option<u8>,
+        goal: &F,
+    ) -> bool
+    where
+        F: Fn(GridPos) -> bool,
+    {
+        if bfs.is_visited(pos)
+            || self.is_blocked(pos, extra_solid_bomb)
+            || avoid_danger.is_some_and(|d| d.is_danger(pos))
+        {
+            return false;
+        }
+        if goal(pos) {
+            return true;
+        }
+        if max_depth.is_none_or(|cap| depth < cap) {
+            bfs.push(pos, first_dir, depth);
+        }
+        false
     }
 
     fn has_good_bomb_target(&self, origin: GridPos, range: u8) -> bool {
@@ -291,6 +409,12 @@ impl<'a> CpuBrain<'a> {
             }
         }
         let target = nearest?;
+        // Prefer full BFS pathing around pillars/walls to a safe tile adjacent to the enemy.
+        if let Some(dir) = self.bfs_first_step(start, None, Some(danger), None, |pos| {
+            pos != start && !danger.is_danger(pos) && pos.manhattan(target) <= 1
+        }) {
+            return Some(dir);
+        }
         let mut best_dir = None;
         let mut best_step_dist = start.manhattan(target);
         for dir in Direction::ALL {

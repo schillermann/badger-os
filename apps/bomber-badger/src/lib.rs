@@ -18,8 +18,9 @@ pub mod sound;
 pub mod ui;
 
 pub use arena::{
-    ArenaDesign, ArenaMap, Direction, GridPos, PowerUpKind, SubPos, Tile, ARENA_COLS, ARENA_ROWS,
-    SPAWN_POSITIONS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE,
+    ArenaDesign, ArenaMap, Direction, FloorFeature, GridPos, PowerUpKind, StageRules, SubPos, Tile,
+    ARENA_COLS, ARENA_ROWS, SPAWN_POSITIONS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE,
+    WARP_PAD_COUNT, WARP_PAD_POSITIONS,
 };
 pub use engine::{
     BomberBadgerSession, GamePhase, MatchConfig, SetupField, ACTION_DESIGN_NEXT, ACTION_NEXT_ROUND,
@@ -28,8 +29,8 @@ pub use engine::{
     WINNER_SLIDE_MS,
 };
 pub use entity::{
-    Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Player, PlayerLife,
-    PlayerStats, MAX_PLAYERS,
+    Bomb, CellEffect, ControllerKind, EffectGrid, Flame, FlameKind, Lawnmower, MovingBomb,
+    MovingBombKind, Player, PlayerLife, PlayerStats, SkullAilment, Spotlight, MAX_PLAYERS,
 };
 pub use scene::{
     BOMBER_BADGER_SURFACE_ID, BOMBER_ROSTER_SURFACE_ID, ROSTER_SURFACE_HEIGHT, ROSTER_SURFACE_WIDTH,
@@ -231,7 +232,7 @@ mod tests {
             GamepadState::DIR_RIGHT,
             1 << 8
         ))));
-        assert_eq!(game.arena_design(), ArenaDesign::OpenArena);
+        assert_eq!(game.arena_design(), ArenaDesign::WesternZone);
         assert_eq!(
             game.phase(),
             GamePhase::Setup {
@@ -313,7 +314,7 @@ mod tests {
             )))
         );
         assert!(matches!(game.phase(), GamePhase::Setup { .. }));
-        assert_eq!(game.arena_design(), ArenaDesign::Classic);
+        assert_eq!(game.arena_design(), ArenaDesign::NormalZone);
 
         // Start button (B10, bit 9) must not start from Setup.
         assert!(!game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 1 << 9))));
@@ -350,7 +351,7 @@ mod tests {
                 focus: SetupField::Design
             }
         );
-        assert_eq!(game.arena_design(), ArenaDesign::Classic);
+        assert_eq!(game.arena_design(), ArenaDesign::NormalZone);
         assert_eq!(game.target_wins(), DEFAULT_TARGET_WINS);
         assert_eq!(game.setup_focus(), 0);
 
@@ -363,11 +364,11 @@ mod tests {
         assert_eq!(standings.target_wins(), DEFAULT_TARGET_WINS);
         assert_eq!(standings.rows().iter().flatten().count(), MAX_PLAYERS);
 
-        // Row 0: select Fortress design (Classic -> OpenArena -> Fortress).
+        // Row 0: select BombZone (NormalZone -> WesternZone -> BombZone).
         assert!(game.handle_input(AppInput::ArrowRight));
-        assert_eq!(game.arena_design(), ArenaDesign::OpenArena);
+        assert_eq!(game.arena_design(), ArenaDesign::WesternZone);
         assert!(game.handle_input(AppInput::ArrowRight));
-        assert_eq!(game.arena_design(), ArenaDesign::Fortress);
+        assert_eq!(game.arena_design(), ArenaDesign::BombZone);
         assert!(matches!(game.phase(), GamePhase::Setup { .. }));
 
         // Move to Row 1 (Max Wins) and adjust from 3 -> 5.
@@ -381,38 +382,241 @@ mod tests {
         // Single Enter press starts the match immediately with the chosen config.
         assert!(game.handle_input(AppInput::Enter));
         assert_eq!(game.phase(), GamePhase::Playing);
-        assert_eq!(game.arena_design(), ArenaDesign::Fortress);
+        assert_eq!(game.arena_design(), ArenaDesign::BombZone);
         assert_eq!(game.target_wins(), 5);
 
         // Next round stays on the SAME ArenaDesign (no progressive level-up!).
         game.start_next_round();
-        assert_eq!(game.arena_design(), ArenaDesign::Fortress);
+        assert_eq!(game.arena_design(), ArenaDesign::BombZone);
         assert_eq!(game.target_wins(), 5);
     }
 
     #[test]
-    fn all_arena_designs_are_distinct_with_safe_spawns_and_roster_surface_renders_figures() {
+    fn all_twelve_battle_stages_have_valid_spawns_gimmicks_and_distinct_visuals() {
+        assert_eq!(ArenaDesign::ALL.len(), 12);
         for design in ArenaDesign::ALL {
             let map = ArenaMap::generate_with_design(design, 0x1234_5678);
-            for spawn in SPAWN_POSITIONS {
-                assert_eq!(map.tile(spawn), Tile::Floor);
+            let rules = design.rules();
+            for spawn in rules.spawns() {
+                assert_eq!(
+                    map.tile(spawn),
+                    Tile::Floor,
+                    "spawn {:?} on {:?} must be walkable",
+                    spawn,
+                    design
+                );
             }
-            assert!(map.soft_block_count() > 35);
+            if design == ArenaDesign::PowerZone {
+                assert_eq!(map.soft_block_count(), 0);
+            } else {
+                assert!(map.soft_block_count() > 25);
+            }
         }
-        // OpenArena has no pillar at (2, 2), unlike Classic.
-        let classic = ArenaMap::generate_with_design(ArenaDesign::Classic, 42);
-        let open = ArenaMap::generate_with_design(ArenaDesign::OpenArena, 42);
-        assert_eq!(classic.tile(GridPos::new(2, 2)), Tile::HardPillar);
-        assert_ne!(open.tile(GridPos::new(2, 2)), Tile::HardPillar);
 
-        // Right-sidebar roster surface renders distinct player figures (helmet at dy = -5 -> y = 8).
+        // Stage 2 (WesternZone): players spawn inside central corral (cols 5..=9, rows 4..=8).
+        let mut western = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+        western.select_arena_design(ArenaDesign::WesternZone);
+        for p in western.players() {
+            assert!((5..=9).contains(&p.tile().col));
+            assert!((4..=8).contains(&p.tile().row));
+        }
+
+        // Stage 3 (BombZone): periodically spawns SkyDrop moving bombs.
+        let mut bomb_zone = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+        bomb_zone.select_arena_design(ArenaDesign::BombZone);
+        bomb_zone.start_match();
+        let mut saw_sky_drop = false;
+        for _ in 0..100 {
+            bomb_zone.step_once();
+            if bomb_zone
+                .moving_bombs()
+                .iter()
+                .flatten()
+                .any(|mb| matches!(mb.kind(), MovingBombKind::SkyDrop { .. }))
+            {
+                saw_sky_drop = true;
+                break;
+            }
+        }
+        assert!(saw_sky_drop, "BombZone must drop sky bombs onto the arena");
+
+        // Stage 5 (BeltZone): has a conveyor loop in the center.
+        let belt = ArenaMap::generate_with_design(ArenaDesign::BeltZone, 42);
+        assert_eq!(
+            belt.feature(GridPos::new(5, 3)),
+            FloorFeature::Conveyor(Direction::Right)
+        );
+        assert_eq!(
+            belt.feature(GridPos::new(11, 5)),
+            FloorFeature::Conveyor(Direction::Down)
+        );
+
+        // Stage 6 (TunnelZone): overhead tunnels hide floor underneath.
+        let tunnel = ArenaMap::generate_with_design(ArenaDesign::TunnelZone, 42);
+        assert_eq!(tunnel.feature(GridPos::new(7, 3)), FloorFeature::TunnelArch);
+
+        // Stage 7 (DuelZone): perimeter has exposed power-ups right at round start.
+        let duel = ArenaMap::generate_with_design(ArenaDesign::DuelZone, 42);
+        let mut exposed = 0usize;
+        for col in 1..ARENA_COLS - 1 {
+            if duel.item(GridPos::new(col as u8, 1)).is_some() {
+                exposed += 1;
+            }
+        }
+        assert!(exposed >= 4, "DuelZone must expose perimeter power-ups");
+
+        // Stage 8 (FlowerZone): has 2 patrolling lawnmowers.
+        let mut flower = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+        flower.select_arena_design(ArenaDesign::FlowerZone);
+        flower.start_match();
+        let m0_before = flower.lawnmowers().expect("mowers")[0].pos();
+        flower.step_once();
+        assert_ne!(flower.lawnmowers().expect("mowers")[0].pos(), m0_before);
+
+        // Stage 9 (LightZone): has 3 drifting spotlights that move over time.
+        let mut light = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+        light.select_arena_design(ArenaDesign::LightZone);
+        light.start_match();
+        let s0_before = light.spotlights().expect("spotlights")[0];
+        light.step_once();
+        assert_ne!(light.spotlights().expect("spotlights")[0], s0_before);
+
+        // Stage 10 (PowerZone): starts every player with 10 bombs and 10 blast radius.
+        let mut power = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+        power.select_arena_design(ArenaDesign::PowerZone);
+        for p in power.players() {
+            assert_eq!(p.stats().max_bombs(), entity::MAX_PLAYER_BOMBS);
+            assert_eq!(p.stats().flame_range(), entity::MAX_FLAME_RANGE);
+        }
+
+        // Stage 11 (WarpZone): places 5 teleporter pads.
+        let warp = ArenaMap::generate_with_design(ArenaDesign::WarpZone, 42);
+        for (idx, pos) in WARP_PAD_POSITIONS.iter().enumerate() {
+            assert_eq!(warp.feature(*pos), FloorFeature::WarpPad(idx as u8));
+        }
+
+        // Stage 12 (SpeedZone): starts every player at maximum speed.
+        let mut speed = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+        speed.select_arena_design(ArenaDesign::SpeedZone);
+        for p in speed.players() {
+            assert_eq!(p.stats().speed_level(), entity::MAX_SPEED_LEVEL);
+        }
+
+        // Right-sidebar roster surface renders distinct player figures (tunic at dy = +2 -> y = 15).
         let game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0b0011);
         let bg = game.sample(BOMBER_ROSTER_SURFACE_ID, 150, 12);
-        let p1_helmet = game.sample(BOMBER_ROSTER_SURFACE_ID, 18, 8);
-        let p3_helmet = game.sample(BOMBER_ROSTER_SURFACE_ID, 18, 8 + 2 * 26);
-        assert_ne!(p1_helmet, bg);
-        assert_ne!(p3_helmet, bg);
-        assert_ne!(p1_helmet, p3_helmet);
+        let p1_tunic = game.sample(BOMBER_ROSTER_SURFACE_ID, 18, 15);
+        let p3_tunic = game.sample(BOMBER_ROSTER_SURFACE_ID, 18, 15 + 2 * 26);
+        assert_ne!(p1_tunic, bg);
+        assert_ne!(p3_tunic, bg);
+        assert_ne!(p1_tunic, p3_tunic);
+    }
+
+    #[test]
+    fn powerups_cap_at_ten_and_skull_ailments_affect_stats() {
+        let mut stats = PlayerStats::fresh_round(0);
+        for _ in 0..15 {
+            stats.apply_powerup(PowerUpKind::BombUp);
+            stats.apply_powerup(PowerUpKind::FireUp);
+        }
+        assert_eq!(stats.max_bombs(), 10);
+        assert_eq!(stats.flame_range(), 10);
+
+        let mut fresh = PlayerStats::fresh_round(0);
+        fresh.apply_powerup(PowerUpKind::FullFire);
+        assert_eq!(fresh.flame_range(), 10);
+
+        fresh.apply_powerup(PowerUpKind::BombKick);
+        fresh.apply_powerup(PowerUpKind::PowerGlove);
+        assert!(fresh.can_kick());
+        assert!(fresh.can_punch());
+
+        // Skull Snail halves base speed; Skull TurboUncontrolled exceeds normal max speed.
+        fresh.apply_powerup_with_roll(PowerUpKind::Skull, 0);
+        assert_eq!(fresh.ailment_kind(), Some(SkullAilment::Snail));
+        assert_eq!(fresh.step_sub_units(), 2);
+
+        fresh.apply_powerup_with_roll(PowerUpKind::Skull, 1);
+        assert_eq!(fresh.ailment_kind(), Some(SkullAilment::TurboUncontrolled));
+        assert_eq!(fresh.step_sub_units(), 10);
+    }
+
+    #[test]
+    fn cpu_players_move_autonomously_in_all_twelve_stages() {
+        for design in ArenaDesign::ALL {
+            let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+            game.select_arena_design(design);
+            game.start_match();
+
+            let start_tiles: [GridPos; MAX_PLAYERS] =
+                core::array::from_fn(|i| game.players()[i].tile());
+            let mut moved_tile = [false; MAX_PLAYERS];
+            for _ in 0..160 {
+                game.step_once();
+                for idx in 1..MAX_PLAYERS {
+                    if game.players()[idx].tile() != start_tiles[idx] {
+                        moved_tile[idx] = true;
+                    }
+                }
+            }
+            for idx in 1..MAX_PLAYERS {
+                assert!(
+                    moved_tile[idx],
+                    "CPU player {} never left start tile {:?} in stage {:?}",
+                    idx + 1,
+                    start_tiles[idx],
+                    design,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn western_zone_cpus_stay_active_and_break_out_of_corral() {
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
+        game.select_arena_design(ArenaDesign::WesternZone);
+        game.start_match();
+
+        for round in 0..8 {
+            let initial_soft = game.map().soft_block_count();
+            let mut idle_streak = [0u16; MAX_PLAYERS];
+            let mut max_idle = [0u16; MAX_PLAYERS];
+            let mut prev_pos: [SubPos; MAX_PLAYERS] =
+                core::array::from_fn(|i| game.players()[i].pos());
+            for _ in 0..2000 {
+                if game.phase() != GamePhase::Playing {
+                    break;
+                }
+                game.step_once();
+                for idx in 1..MAX_PLAYERS {
+                    if game.players()[idx].is_alive() {
+                        if game.players()[idx].pos() == prev_pos[idx] {
+                            idle_streak[idx] += 1;
+                            max_idle[idx] = max_idle[idx].max(idle_streak[idx]);
+                        } else {
+                            idle_streak[idx] = 0;
+                        }
+                    }
+                    prev_pos[idx] = game.players()[idx].pos();
+                }
+            }
+            assert!(
+                game.map().soft_block_count() < initial_soft || game.phase() != GamePhase::Playing,
+                "WesternZone round {round}: CPUs did not blast any soft blocks!"
+            );
+            for (idx, &idle) in max_idle.iter().enumerate().skip(1) {
+                if game.players()[idx].is_alive() {
+                    assert!(
+                        idle < 120,
+                        "WesternZone round {round}: CPU {} froze for {} consecutive ticks at {:?}",
+                        idx + 1,
+                        idle,
+                        game.players()[idx].tile()
+                    );
+                }
+            }
+            game.start_next_round();
+        }
     }
 
     #[test]

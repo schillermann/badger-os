@@ -1,90 +1,55 @@
-//! Procedural SNES-style sprites for players, bombs, flames, power-ups, and crumbling bricks.
+//! Procedural SNES-style sprites for players, stationary & moving bombs, lawnmowers, flames,
+//! all 7 Battle Mode power-ups, and crumbling bricks.
 
-use badger_compositor::Color;
+use badger_compositor::{Color, HudFigureColors};
 
-use crate::arena::{PowerUpKind, SUB_SCALE, TILE_SIZE};
-use crate::entity::{Bomb, Flame, FlameKind, Player, PlayerLife};
+use crate::arena::{Direction, PowerUpKind, SUB_SCALE, TILE_SIZE};
+use crate::entity::{
+    Bomb, Flame, FlameKind, Lawnmower, MovingBomb, MovingBombKind, Player, PlayerLife, SkullAilment,
+};
 
 use super::palette::{
-    PlayerOutfit, BOMB_BODY, BOMB_OUTLINE, BOMB_SHINE, BRICK_DARK, BRICK_LIGHT, FLAME_CORE,
-    FLAME_MID, FLAME_OUTER, FUSE_CORD, ITEM_BG_BOMB, ITEM_BG_FIRE, ITEM_BG_SPEED, ITEM_FRAME,
-    ITEM_FRAME_BRIGHT, SPARK_BRIGHT, SPARK_HOT, SPRITE_OUTLINE,
+    player_outfit, BOMB_BODY, BOMB_OUTLINE, BOMB_SHINE, BRICK_DARK, BRICK_LIGHT, CURSE_AURA,
+    FLAME_CORE, FLAME_MID, FLAME_OUTER, FUSE_CORD, ITEM_BG_BOMB, ITEM_BG_FIRE, ITEM_BG_FULL_FIRE,
+    ITEM_BG_GLOVE, ITEM_BG_KICK, ITEM_BG_SKULL, ITEM_BG_SPEED, ITEM_FRAME, ITEM_FRAME_BRIGHT,
+    SHADOW_DARK, SKULL_BONE, SPARK_BRIGHT, SPARK_HOT, SPRITE_OUTLINE,
 };
 
 const TILE_CENTER: i32 = (TILE_SIZE / 2) as i32;
 
-/// Classic SNES Bomber Badger figure sprite centered at `(0, 0)`.
+/// Walk-cycle foot lift state for [`BomberSprite`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stride {
+    Idle,
+    Left,
+    Right,
+}
+
+/// SNES 16-bit Pixel Badger figure sprite centered at `(0, 0)`.
 #[derive(Clone, Copy)]
 pub(crate) struct BomberSprite {
-    outfit: PlayerOutfit,
-    stride: i32,
+    outfit: HudFigureColors,
+    stride: Stride,
 }
 
 impl BomberSprite {
     #[must_use]
-    pub(crate) const fn new(outfit: PlayerOutfit, stride: i32) -> Self {
+    pub(crate) const fn new(outfit: HudFigureColors, stride: Stride) -> Self {
         Self { outfit, stride }
     }
 
     #[inline]
     #[must_use]
-    pub(crate) fn color_at(self, dx: i32, dy: i32) -> Option<Color> {
-        if dx.abs() > 8 || dy.abs() > 9 {
-            return None;
-        }
-
-        // Antenna bobble on top of classic Bomber Badger helmet
-        if (dx - self.stride).abs() <= 1 && (-9..=-7).contains(&dy) {
-            return Some(self.outfit.accent);
-        }
-
-        // Round helmet (`dy` in `-6..=0`)
-        let head_dy = dy + 3;
-        let head_r2 = dx * dx + head_dy * head_dy;
-        if dy <= 0 && head_r2 <= 25 {
-            // Visor / face window with classic two vertical black eyes
-            if (-4..=-1).contains(&dy) && dx.abs() <= 3 {
-                if (dx == -2 || dx == 2) && (dy == -3 || dy == -2) {
-                    return Some(SPRITE_OUTLINE);
-                }
-                return Some(self.outfit.skin);
-            }
-            if head_r2 >= 18 {
-                return Some(SPRITE_OUTLINE);
-            }
-            return Some(self.outfit.helmet);
-        }
-
-        // Torso / tunic (`dy` in `1..=5`)
-        if (1..=5).contains(&dy) && dx.abs() <= 4 {
-            if dx.abs() == 4 {
-                return Some(SPRITE_OUTLINE);
-            }
-            // Belt buckle accent
-            if dy == 4 {
-                return Some(if dx.abs() <= 1 {
-                    self.outfit.accent
-                } else {
-                    SPRITE_OUTLINE
-                });
-            }
-            return Some(self.outfit.body);
-        }
-
-        // Animated boots (`dy` in `6..=8`)
-        if (6..=8).contains(&dy) {
-            let left_foot = (-4..=-1).contains(&dx) && dy <= 7 + self.stride.max(0);
-            let right_foot = (1..=4).contains(&dx) && dy <= 7 + (-self.stride).max(0);
-            if left_foot || right_foot {
-                return Some(self.outfit.accent);
-            }
-        }
-
-        None
+    pub(crate) const fn color_at(self, dx: i32, dy: i32) -> Option<Color> {
+        let lifted = dy >= 6
+            && ((dx < 0 && matches!(self.stride, Stride::Left))
+                || (dx > 0 && matches!(self.stride, Stride::Right)));
+        self.outfit.pixel_at(dx, if lifted { dy + 1 } else { dy })
     }
 }
 
-/// Arena-space player figure positioned at the player's sub-tile center.
+/// Arena-space player figure positioned at the player's sub-tile center (supporting Jump Zone
+/// parabolic arcs, Skull invisibility, and curse aura flicker).
 #[derive(Clone, Copy)]
 pub(crate) struct PlayerFigure<'a> {
     player: &'a Player,
@@ -108,17 +73,49 @@ impl<'a> PlayerFigure<'a> {
 
         let center_x = (self.player.pos().x * (TILE_SIZE as i32)) / SUB_SCALE;
         let center_y = (self.player.pos().y * (TILE_SIZE as i32)) / SUB_SCALE;
+        let lift = self.player.jump_lift_px();
+
+        // Skull Invisible ailment: hide figure except a subtle ground shadow pulse every 16 ticks.
+        if self.player.stats().ailment_kind() == Some(SkullAilment::Invisible) {
+            let dx = px - center_x;
+            let dy = py - (center_y + 7);
+            if (self.ticks % 16) < 3 && dx * dx + dy * dy * 4 <= 20 {
+                return Some(SHADOW_DARK);
+            }
+            return None;
+        }
+
         let stride = if self.player.is_moving() {
             if (self.player.walk_phase() / 3) & 1 == 0 {
-                1
+                Stride::Right
             } else {
-                -1
+                Stride::Left
             }
         } else {
-            0
+            Stride::Idle
         };
-        let outfit = PlayerOutfit::for_slot(usize::from(self.player.id()));
-        BomberSprite::new(outfit, stride).color_at(px - center_x, py - center_y)
+        let base_outfit = player_outfit(usize::from(self.player.id()));
+        let outfit = if self.player.stats().ailment().is_some() && (self.ticks / 3) & 1 == 0 {
+            base_outfit.with_accent(CURSE_AURA)
+        } else {
+            base_outfit
+        };
+
+        if let Some(color) =
+            BomberSprite::new(outfit, stride).color_at(px - center_x, py - (center_y - lift))
+        {
+            return Some(color);
+        }
+
+        // Ground shadow ellipse beneath airborne jumping players.
+        if lift > 0 {
+            let sdx = px - center_x;
+            let sdy = py - (center_y + 7);
+            if sdx * sdx + sdy * sdy * 4 <= 25 {
+                return Some(SHADOW_DARK);
+            }
+        }
+        None
     }
 }
 
@@ -138,36 +135,159 @@ impl<'a> BombSprite<'a> {
     #[inline]
     #[must_use]
     pub(crate) fn color_at(self, lx: u32, ly: u32) -> Option<Color> {
-        // Pulse faster as fuse nears detonation
-        let pulse_period = if self.bomb.fuse_ms() < 700 { 2 } else { 5 };
-        let pulse = ((self.ticks / pulse_period) & 1) as i32;
-        let dx = (lx as i32) - TILE_CENTER;
-        let dy = (ly as i32) - (TILE_CENTER + 1);
-        let r = 6 + pulse;
-        let dist_sq = dx * dx + dy * dy;
+        bomb_disc_color(
+            (lx as i32) - TILE_CENTER,
+            (ly as i32) - (TILE_CENTER + 1),
+            self.bomb.fuse_ms(),
+            self.ticks,
+        )
+    }
+}
 
-        // Sparking fuse on top
-        if (1..=3).contains(&dx) && (-9..=-6).contains(&dy) {
-            return Some(if (self.ticks & 1) == 0 && dx >= 2 && dy <= -7 {
-                SPARK_BRIGHT
-            } else if dx >= 2 && dy <= -7 {
-                SPARK_HOT
-            } else {
-                FUSE_CORD
-            });
+#[inline]
+fn bomb_disc_color(dx: i32, dy: i32, fuse_ms: u16, ticks: u32) -> Option<Color> {
+    let pulse_period = if fuse_ms < 700 { 2 } else { 5 };
+    let pulse = ((ticks / pulse_period) & 1) as i32;
+    let r = 6 + pulse;
+    let dist_sq = dx * dx + dy * dy;
+
+    // Sparking fuse on top
+    if (1..=3).contains(&dx) && (-9..=-6).contains(&dy) {
+        return Some(if (ticks & 1) == 0 && dx >= 2 && dy <= -7 {
+            SPARK_BRIGHT
+        } else if dx >= 2 && dy <= -7 {
+            SPARK_HOT
+        } else {
+            FUSE_CORD
+        });
+    }
+
+    if dist_sq <= r * r {
+        if dist_sq >= (r - 1) * (r - 1) {
+            return Some(BOMB_OUTLINE);
         }
+        if dx <= -2 && dy <= -2 && dist_sq <= (r - 2) * (r - 2) {
+            return Some(BOMB_SHINE);
+        }
+        if fuse_ms < 600 && (ticks & 1) == 0 {
+            return Some(FLAME_OUTER);
+        }
+        return Some(BOMB_BODY);
+    }
+    None
+}
 
-        if dist_sq <= r * r {
-            if dist_sq >= (r - 1) * (r - 1) {
-                return Some(BOMB_OUTLINE);
+/// Arena-space sprite for a sliding, airborne (Power Glove), or sky-dropping (Bomb Zone) bomb.
+#[derive(Clone, Copy)]
+pub(crate) struct MovingBombSprite<'a> {
+    bomb: &'a MovingBomb,
+    ticks: u32,
+}
+
+impl<'a> MovingBombSprite<'a> {
+    #[must_use]
+    pub(crate) const fn new(bomb: &'a MovingBomb, ticks: u32) -> Self {
+        Self { bomb, ticks }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn color_at(self, px: i32, py: i32) -> Option<Color> {
+        let cx = (self.bomb.pos().x * (TILE_SIZE as i32)) / SUB_SCALE;
+        let cy = (self.bomb.pos().y * (TILE_SIZE as i32)) / SUB_SCALE;
+
+        match self.bomb.kind() {
+            MovingBombKind::Sliding { .. } => {
+                bomb_disc_color(px - cx, py - (cy + 1), self.bomb.fuse_ms(), self.ticks)
             }
-            if dx <= -2 && dy <= -2 && dist_sq <= (r - 2) * (r - 2) {
-                return Some(BOMB_SHINE);
+            MovingBombKind::Airborne { .. } => {
+                let lift = 10;
+                if let Some(c) = bomb_disc_color(
+                    px - cx,
+                    py - (cy - lift + 1),
+                    self.bomb.fuse_ms(),
+                    self.ticks,
+                ) {
+                    return Some(c);
+                }
+                let sdx = px - cx;
+                let sdy = py - (cy + 6);
+                if sdx * sdx + sdy * sdy * 3 <= 24 {
+                    return Some(SHADOW_DARK);
+                }
+                None
             }
-            if self.bomb.fuse_ms() < 600 && (self.ticks & 1) == 0 {
-                return Some(FLAME_OUTER);
+            MovingBombKind::SkyDrop { remaining_ms, .. } => {
+                // Falling bomb descending from above + pulsing warning target reticle on the floor.
+                let drop_lift = (i32::from(remaining_ms) / 18).min(48);
+                if let Some(c) = bomb_disc_color(
+                    px - cx,
+                    py - (cy - drop_lift),
+                    self.bomb.fuse_ms(),
+                    self.ticks,
+                ) {
+                    return Some(c);
+                }
+                let dx = px - cx;
+                let dy = py - cy;
+                let r2 = dx * dx + dy * dy;
+                if (30..=49).contains(&r2) && (self.ticks / 2) & 1 == 0 {
+                    return Some(FLAME_OUTER);
+                }
+                if r2 <= 20 {
+                    return Some(SHADOW_DARK);
+                }
+                None
             }
-            return Some(BOMB_BODY);
+        }
+    }
+}
+
+/// Patrolling red/silver mini-lawnmower sprite for [`crate::ArenaDesign::FlowerZone`].
+#[derive(Clone, Copy)]
+pub(crate) struct LawnmowerSprite<'a> {
+    mower: &'a Lawnmower,
+    ticks: u32,
+}
+
+impl<'a> LawnmowerSprite<'a> {
+    #[must_use]
+    pub(crate) const fn new(mower: &'a Lawnmower, ticks: u32) -> Self {
+        Self { mower, ticks }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn color_at(self, px: i32, py: i32) -> Option<Color> {
+        let cx = (self.mower.pos().x * (TILE_SIZE as i32)) / SUB_SCALE;
+        let cy = (self.mower.pos().y * (TILE_SIZE as i32)) / SUB_SCALE;
+        let dx = px - cx;
+        let dy = py - cy;
+        if dx.abs() > 8 || dy.abs() > 7 {
+            return None;
+        }
+        let front_sign = if self.mower.dir() == Direction::Right {
+            1
+        } else {
+            -1
+        };
+        // Spinning front silver mower blade
+        if dx == front_sign * 7 && dy.abs() <= 4 && ((self.ticks as i32 + dy) & 1 == 0) {
+            return Some(Color::rgb(0xE2, 0xEC, 0xF4));
+        }
+        // Four dark wheels at top/bottom corners
+        if (dy.abs() == 5 || dy.abs() == 6) && (dx.abs() >= 3 && dx.abs() <= 6) {
+            return Some(SPRITE_OUTLINE);
+        }
+        // Red chassis body
+        if dx.abs() <= 6 && dy.abs() <= 4 {
+            if dx.abs() == 6 || dy.abs() == 4 {
+                return Some(SPRITE_OUTLINE);
+            }
+            if dx.abs() <= 2 && dy.abs() <= 2 {
+                return Some(Color::rgb(0x36, 0x3C, 0x48)); // engine block
+            }
+            return Some(Color::rgb(0xDC, 0x2C, 0x2C));
         }
         None
     }
@@ -263,7 +383,7 @@ impl CrumbleSprite {
     }
 }
 
-/// Pulsing SNES floor power-up icon inside a tile.
+/// Pulsing SNES floor power-up icon inside a tile (supports all 7 Battle Mode items).
 #[derive(Clone, Copy)]
 pub(crate) struct PowerUpSprite {
     kind: PowerUpKind,
@@ -282,9 +402,15 @@ impl PowerUpSprite {
         if !(2..TILE_SIZE - 2).contains(&lx) || !(2..TILE_SIZE - 2).contains(&ly) {
             return None;
         }
-        // Animated pulsing golden frame
+        // Animated pulsing frame (purple warning border for Skull, golden for beneficial items)
         if lx == 2 || lx == TILE_SIZE - 3 || ly == 2 || ly == TILE_SIZE - 3 {
-            return Some(if (self.ticks / 4) & 1 == 0 {
+            return Some(if self.kind == PowerUpKind::Skull {
+                if (self.ticks / 4) & 1 == 0 {
+                    CURSE_AURA
+                } else {
+                    SKULL_BONE
+                }
+            } else if (self.ticks / 4) & 1 == 0 {
                 ITEM_FRAME
             } else {
                 ITEM_FRAME_BRIGHT
@@ -317,8 +443,22 @@ impl PowerUpSprite {
                     ITEM_BG_FIRE
                 }
             }
+            PowerUpKind::FullFire => {
+                // Radiant golden-red starburst flame
+                if dx.abs() + dy.abs() <= 5
+                    || (dx.abs() <= 4 && dy.abs() <= 4 && (dx == 0 || dy == 0))
+                {
+                    if dx.abs() <= 2 && dy.abs() <= 2 {
+                        FLAME_CORE
+                    } else {
+                        SPARK_BRIGHT
+                    }
+                } else {
+                    ITEM_BG_FULL_FIRE
+                }
+            }
             PowerUpKind::SpeedUp => {
-                // Classic lightning bolt / winged boot silhouette
+                // Classic lightning bolt / winged skate silhouette
                 let bolt = (dy <= 0 && (-1..=2).contains(&dx))
                     || (dy > 0 && dy <= 4 && (-2..=1).contains(&dx))
                     || (dy == 0 && dx.abs() <= 3);
@@ -328,6 +468,91 @@ impl PowerUpSprite {
                     ITEM_BG_SPEED
                 }
             }
+            PowerUpKind::BombKick => {
+                // Boot silhouette kicking right
+                let boot = ((-4..=0).contains(&dx) && (-4..=3).contains(&dy))
+                    || ((0..=4).contains(&dx) && (1..=4).contains(&dy));
+                if boot {
+                    FLAME_MID
+                } else {
+                    ITEM_BG_KICK
+                }
+            }
+            PowerUpKind::PowerGlove => {
+                // Boxing glove silhouette
+                let glove =
+                    (dx * dx + dy * dy <= 16) || ((-3..=2).contains(&dx) && (3..=5).contains(&dy));
+                if glove {
+                    if dx <= -1 && dy <= -1 {
+                        SPARK_BRIGHT
+                    } else {
+                        FLAME_OUTER
+                    }
+                } else {
+                    ITEM_BG_GLOVE
+                }
+            }
+            PowerUpKind::Skull => {
+                // Cranium + hollow dark eyes + jaw teeth
+                let cranium = dx * dx + (dy + 1) * (dy + 1) <= 18;
+                let jaw = (-2..=2).contains(&dx) && (3..=5).contains(&dy);
+                if (dx == -2 || dx == 2) && (-1..=0).contains(&dy) {
+                    SPRITE_OUTLINE
+                } else if cranium || jaw {
+                    SKULL_BONE
+                } else {
+                    ITEM_BG_SKULL
+                }
+            }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::palette::ACCENT_GOLD;
+
+    #[test]
+    fn pixel_badger_sprite_renders_ears_stripes_face_tunic_and_boots() {
+        for slot in 0..4 {
+            let outfit = player_outfit(slot);
+            let sprite = BomberSprite::new(outfit, Stride::Idle);
+
+            // Ears, center blaze, stripes, eyes, nose, tunic, buckle, boots
+            assert_eq!(sprite.color_at(-5, -8), outfit.pixel_at(0, -6));
+            assert_eq!(sprite.color_at(5, -8), outfit.pixel_at(0, -6));
+            assert_eq!(sprite.color_at(0, -9), None);
+            assert_ne!(sprite.color_at(0, -6), sprite.color_at(-3, -6));
+            assert_eq!(sprite.color_at(-2, -4), Some(SPRITE_OUTLINE));
+            assert_eq!(sprite.color_at(2, -4), Some(SPRITE_OUTLINE));
+            assert_eq!(sprite.color_at(0, -2), Some(SPRITE_OUTLINE));
+            assert_eq!(sprite.color_at(0, 4), Some(ACCENT_GOLD));
+            assert_eq!(sprite.color_at(-3, 6), Some(outfit.accent()));
+            assert_eq!(sprite.color_at(3, 6), Some(outfit.accent()));
+
+            // Strict sprite bounding box
+            assert_eq!(sprite.color_at(-8, 0), None);
+            assert_eq!(sprite.color_at(8, 0), None);
+            assert_eq!(sprite.color_at(0, -10), None);
+            assert_eq!(sprite.color_at(0, 9), None);
+        }
+    }
+
+    #[test]
+    fn pixel_badger_walk_stride_lifts_alternating_boots() {
+        let outfit = player_outfit(0);
+        let idle = BomberSprite::new(outfit, Stride::Idle);
+        let left_lifted = BomberSprite::new(outfit, Stride::Left);
+        let right_lifted = BomberSprite::new(outfit, Stride::Right);
+
+        assert_eq!(idle.color_at(-3, 8), Some(SPRITE_OUTLINE));
+        assert_eq!(idle.color_at(3, 8), Some(SPRITE_OUTLINE));
+
+        assert_eq!(left_lifted.color_at(-3, 8), None);
+        assert_eq!(left_lifted.color_at(3, 8), Some(SPRITE_OUTLINE));
+
+        assert_eq!(right_lifted.color_at(-3, 8), Some(SPRITE_OUTLINE));
+        assert_eq!(right_lifted.color_at(3, 8), None);
     }
 }

@@ -601,22 +601,114 @@ impl HudChampionBanner {
     }
 }
 
-/// Three-tone color palette for a player figure icon in [`HudPlayerRow`].
+const BADGER_SPRITE_OUTLINE: Color = Color::rgb(0x14, 0x16, 0x1E);
+const BADGER_BUCKLE_GOLD: Color = Color::rgb(0xFF, 0xD8, 0x4A);
+
+/// 15×18 SNES 16-bit Pixel Badger bitmap (`dx ∈ -7..=7`, `dy ∈ -9..=8`):
+/// `O` outline/eyes/nose, `W` fur, `S` facial stripe/paws, `B` tunic, `A` accent cuffs/boots,
+/// `G` gold belt buckle.
+const BADGER_SPRITE: [&[u8; 15]; 18] = [
+    b"..OO.......OO..",
+    b".OWWO.OOO.OWWO.",
+    b".OSSSSWWWSSSSO.",
+    b"..OSSSWWWSSSO..",
+    b".OWSSSWWWSSSWO.",
+    b".OWWSOWWWOSWWO.",
+    b".OWWWOWWWOWWWO.",
+    b".OWWWWWOWWWWWO.",
+    b"..OOWWWWWWWOO..",
+    b"...OOOOOOOOO...",
+    b"...OBBBBBBBO...",
+    b"..OABBBBBBBAO..",
+    b".OSOBBBBBBBOSO.",
+    b"...OOOGGGOOO...",
+    b"...OBBBBBBBO...",
+    b"..OAAAO.OAAAO..",
+    b"..OAAAO.OAAAO..",
+    b"...OOO...OOO...",
+];
+
+const fn dim_half(c: Color) -> Color {
+    Color::rgb(c.red() >> 1, c.green() >> 1, c.blue() >> 1)
+}
+
+/// Immutable four-tone badger palette (`fur`, `stripe`, `body`, `accent`) and 15×18 pixel-art
+/// sprite sampler shared by the compositor HUD and arcade apps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudFigureColors {
-    pub helmet: Color,
-    pub body: Color,
-    pub accent: Color,
+    fur: Color,
+    stripe: Color,
+    body: Color,
+    accent: Color,
 }
 
 impl HudFigureColors {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(helmet: Color, body: Color, accent: Color) -> Self {
+    pub const fn new(fur: Color, stripe: Color, body: Color, accent: Color) -> Self {
         Self {
-            helmet,
+            fur,
+            stripe,
             body,
             accent,
+        }
+    }
+
+    /// Accent color used for boots, cuffs, and player roster highlights.
+    #[must_use]
+    pub const fn accent(self) -> Color {
+        self.accent
+    }
+
+    /// Returns a copy with `accent` replaced (e.g., for curse-aura flicker).
+    #[must_use]
+    pub const fn with_accent(self, accent: Color) -> Self {
+        Self { accent, ..self }
+    }
+
+    /// Returns a half-brightness copy for eliminated or inactive players.
+    #[must_use]
+    pub const fn dimmed(self) -> Self {
+        Self {
+            fur: dim_half(self.fur),
+            stripe: dim_half(self.stripe),
+            body: dim_half(self.body),
+            accent: dim_half(self.accent),
+        }
+    }
+
+    /// Samples the 15×18 SNES 16-bit Pixel Badger sprite at `(dx, dy)` relative to `(0, 0)`.
+    #[inline]
+    #[must_use]
+    pub const fn pixel_at(self, dx: i32, dy: i32) -> Option<Color> {
+        if dx < -7 || dx > 7 || dy < -9 || dy > 8 {
+            return None;
+        }
+        let token = BADGER_SPRITE[(dy + 9) as usize][(dx + 7) as usize];
+        match token {
+            b'O' => Some(BADGER_SPRITE_OUTLINE),
+            b'W' => Some(self.fur),
+            b'S' => Some(self.stripe),
+            b'B' => Some(self.body),
+            b'A' => Some(self.accent),
+            b'G' => Some(BADGER_BUCKLE_GOLD),
+            _ => None,
+        }
+    }
+
+    fn paint<F: Framebuffer>(self, fb: &mut F, cx: i32, cy: i32, scale: i32, alive: bool) {
+        let s = scale.max(1);
+        let palette = if alive { self } else { self.dimmed() };
+        for dy in -9i32..=8 {
+            for dx in -7i32..=7 {
+                if let Some(c) = palette.pixel_at(dx, dy) {
+                    let px = cx + dx * s;
+                    let py = cy + dy * s;
+                    if px >= 0 && py >= 0 {
+                        fb.fill_rect(Rect::new(px as u32, py as u32, s as u32, s as u32), c);
+                    }
+                }
+            }
         }
     }
 }
@@ -1420,7 +1512,9 @@ impl GameHudPainter {
 
             let fig_cx = panel.x().saturating_add(pad_x).saturating_add(9 * s) as i32;
             let fig_cy = y.saturating_add(row_h.saturating_sub(2 * s) / 2) as i32;
-            paint_bomber_figure(fb, fig_cx, fig_cy, s as i32, entry.colors, entry.alive);
+            entry
+                .colors
+                .paint(fb, fig_cx, fig_cy, s as i32, entry.alive);
 
             let color = if entry.highlighted {
                 standings.accent
@@ -1850,74 +1944,6 @@ impl Drawable for WinStar {
     }
 }
 
-fn paint_bomber_figure<F: Framebuffer>(
-    fb: &mut F,
-    cx: i32,
-    cy: i32,
-    scale: i32,
-    colors: HudFigureColors,
-    alive: bool,
-) {
-    let s = scale.max(1);
-    let dim = |c: Color| -> Color {
-        if alive {
-            c
-        } else {
-            Color::rgb(c.red() / 2, c.green() / 2, c.blue() / 2)
-        }
-    };
-    let helmet = dim(colors.helmet);
-    let body = dim(colors.body);
-    let accent = dim(colors.accent);
-    let outline = Color::rgb(0x14, 0x16, 0x1E);
-    let skin = dim(Color::rgb(0xFD, 0xD2, 0xA8));
-
-    for dy in -9i32..=8 {
-        for dx in -6i32..=6 {
-            let color = if dx.abs() <= 1 && (-9..=-7).contains(&dy) {
-                Some(accent)
-            } else {
-                let head_dy = dy + 3;
-                let head_r2 = dx * dx + head_dy * head_dy;
-                if dy <= 0 && head_r2 <= 25 {
-                    if (-4..=-1).contains(&dy) && dx.abs() <= 3 {
-                        if (dx == -2 || dx == 2) && (dy == -3 || dy == -2) {
-                            Some(outline)
-                        } else {
-                            Some(skin)
-                        }
-                    } else if head_r2 >= 18 {
-                        Some(outline)
-                    } else {
-                        Some(helmet)
-                    }
-                } else if (1..=5).contains(&dy) && dx.abs() <= 4 {
-                    if dx.abs() == 4 {
-                        Some(outline)
-                    } else if dy == 4 {
-                        Some(if dx.abs() <= 1 { accent } else { outline })
-                    } else {
-                        Some(body)
-                    }
-                } else if (6..=8).contains(&dy)
-                    && (((-4..=-1).contains(&dx) && dy <= 7) || ((1..=4).contains(&dx) && dy <= 7))
-                {
-                    Some(accent)
-                } else {
-                    None
-                }
-            };
-            if let Some(c) = color {
-                let px = cx + dx * s;
-                let py = cy + dy * s;
-                if px >= 0 && py >= 0 {
-                    fb.fill_rect(Rect::new(px as u32, py as u32, s as u32, s as u32), c);
-                }
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum ArrowDir {
     Up,
@@ -2206,6 +2232,7 @@ mod tests {
                 2,
                 HudFigureColors::new(
                     Color::rgb(0xF6, 0xF8, 0xFC),
+                    Color::rgb(0x36, 0x3C, 0x4A),
                     Color::rgb(0x32, 0x6C, 0xD8),
                     Color::rgb(0xF0, 0x58, 0x94),
                 ),
@@ -2216,7 +2243,8 @@ mod tests {
                 HudText::from_str_lossy("P2 CPU"),
                 1,
                 HudFigureColors::new(
-                    Color::rgb(0x2A, 0x2E, 0x38),
+                    Color::rgb(0xDC, 0xE0, 0xE8),
+                    Color::rgb(0x32, 0x36, 0x42),
                     Color::rgb(0x46, 0x4C, 0x5E),
                     Color::rgb(0xF4, 0xC4, 0x28),
                 ),
@@ -2287,6 +2315,7 @@ mod tests {
                 1,
                 HudFigureColors::new(
                     Color::rgb(0xF0, 0xF2, 0xFA),
+                    Color::rgb(0x36, 0x3C, 0x4A),
                     Color::rgb(0x46, 0x4C, 0x5E),
                     accent,
                 ),
@@ -2313,5 +2342,27 @@ mod tests {
         assert_eq!(fb.get_pixel(31, 56), accent);
         assert_eq!(fb.get_pixel(40, 53), SLOT_BORDER_IDLE);
         assert_eq!(fb.get_pixel(40, 56), bg);
+    }
+
+    #[test]
+    fn figure_colors_render_distinct_fur_and_stripe_and_dim_when_eliminated() {
+        let fur = Color::rgb(0xDC, 0xE0, 0xE8);
+        let stripe = Color::rgb(0x32, 0x36, 0x42);
+        let body = Color::rgb(0x46, 0x4C, 0x5E);
+        let accent = Color::rgb(0xF4, 0xC4, 0x28);
+        let p2 = HudFigureColors::new(fur, stripe, body, accent);
+
+        assert_eq!(p2.pixel_at(0, -6), Some(fur));
+        assert_eq!(p2.pixel_at(-3, -6), Some(stripe));
+        assert_eq!(p2.pixel_at(0, 2), Some(body));
+        assert_eq!(p2.pixel_at(-3, 6), Some(accent));
+        assert_eq!(p2.pixel_at(-8, 0), None);
+        assert_eq!(p2.pixel_at(0, -10), None);
+        assert_eq!(p2.pixel_at(0, 9), None);
+
+        let mut fb = FakeFramebuffer::<{ 32 * 32 }>::new(32, 32).unwrap();
+        p2.paint(&mut fb, 16, 16, 1, false);
+        assert_eq!(fb.get_pixel(16, 10), dim_half(fur));
+        assert_eq!(fb.get_pixel(13, 10), dim_half(stripe));
     }
 }

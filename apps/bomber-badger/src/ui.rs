@@ -18,7 +18,8 @@ use crate::scene::{
 
 const EN_HINTS: &[KeyHint] = &[
     KeyHint::new("D-Pad / Arrows", "Move / Select"),
-    KeyHint::new("B1-B4 / Space", "Bomb / Start"),
+    KeyHint::new("B1/B3 / Space", "Bomb / Start"),
+    KeyHint::new("B2/B4 / E", "Stop Kick / Punch"),
     KeyHint::new("Enter / P", "Start / Pause"),
     KeyHint::new("B9 / R", "Match Setup"),
     KeyHint::new("L1/R1 / M", "Sound On/Off"),
@@ -26,7 +27,8 @@ const EN_HINTS: &[KeyHint] = &[
 
 const DE_HINTS: &[KeyHint] = &[
     KeyHint::new("Steuerkreuz / Pfeile", "Bewegen / Wahl"),
-    KeyHint::new("B1-B4 / Leertaste", "Bombe / Start"),
+    KeyHint::new("B1/B3 / Leertaste", "Bombe / Start"),
+    KeyHint::new("B2/B4 / E", "Stopp / Faust"),
     KeyHint::new("Enter / P", "Start / Pause"),
     KeyHint::new("B9 / R", "Spiel-Setup"),
     KeyHint::new("L1/R1 / M", "Ton Ein/Aus"),
@@ -69,7 +71,7 @@ pub(crate) struct RosterCopy {
     pub(crate) ko_tag: &'static str,
     pub(crate) key_tag: &'static str,
     pub(crate) cpu_tag: &'static str,
-    pub(crate) design_names: [&'static str; 4],
+    pub(crate) design_names: [&'static str; 12],
 }
 
 /// Localized sound toggle button labels (2 cohesive fields).
@@ -118,7 +120,20 @@ impl BomberBadgerStrings {
             ko_tag: "KO",
             key_tag: "KEY",
             cpu_tag: "CPU",
-            design_names: ["CLASSIC", "OPEN ARENA", "FORTRESS", "CROSSROADS"],
+            design_names: [
+                "1: NORMAL ZONE",
+                "2: WESTERN ZONE",
+                "3: BOMB ZONE",
+                "4: JUMP ZONE",
+                "5: BELT ZONE",
+                "6: TUNNEL ZONE",
+                "7: DUEL ZONE",
+                "8: FLOWER ZONE",
+                "9: LIGHT ZONE",
+                "10: POWER ZONE",
+                "11: WARP ZONE",
+                "12: SPEED ZONE",
+            ],
         },
         sound: SoundCopy {
             on: "Sound: On",
@@ -154,7 +169,20 @@ impl BomberBadgerStrings {
             ko_tag: "KO",
             key_tag: "TAST",
             cpu_tag: "CPU",
-            design_names: ["KLASSISCH", "OFFENES FELD", "FESTUNG", "KREUZUNG"],
+            design_names: [
+                "1: NORMAL-ZONE",
+                "2: WESTERN-ZONE",
+                "3: BOMBEN-ZONE",
+                "4: SPRUNG-ZONE",
+                "5: BAND-ZONE",
+                "6: TUNNEL-ZONE",
+                "7: DUELL-ZONE",
+                "8: BLUMEN-ZONE",
+                "9: LICHT-ZONE",
+                "10: POWER-ZONE",
+                "11: WARP-ZONE",
+                "12: TEMPO-ZONE",
+            ],
         },
         sound: SoundCopy {
             on: "Ton: Ein",

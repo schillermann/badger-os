@@ -6,9 +6,9 @@ use crate::engine::BomberBadgerSession;
 
 use super::hud::MatchStandings;
 use super::palette::{
-    PlayerOutfit, ACCENT_GOLD, PIP_EMPTY, PIP_GOLD_BORDER, ROSTER_BG, ROSTER_BORDER, ROSTER_ROW_HI,
+    player_outfit, ACCENT_GOLD, PIP_EMPTY, PIP_GOLD_BORDER, ROSTER_BG, ROSTER_BORDER, ROSTER_ROW_HI,
 };
-use super::sprites::BomberSprite;
+use super::sprites::{BomberSprite, Stride};
 use super::{ROSTER_SURFACE_HEIGHT, ROSTER_SURFACE_WIDTH};
 
 /// Right-sidebar card showing all 4 players with their Bomber Badger figure, accent stripe, and win pips.
@@ -42,10 +42,10 @@ impl<'a> RosterCard<'a> {
             return ROSTER_BORDER;
         }
 
-        let outfit = PlayerOutfit::for_slot(idx);
+        let outfit = player_outfit(idx);
         // Left accent stripe in player's accent color.
         if (2..=4).contains(&x) && (3..Self::ROW_HEIGHT - 3).contains(&ly) {
-            return outfit.accent;
+            return outfit.accent();
         }
 
         let standings = MatchStandings::new(self.session);
@@ -54,7 +54,7 @@ impl<'a> RosterCard<'a> {
         } else {
             outfit.dimmed()
         };
-        if let Some(color) = BomberSprite::new(figure_outfit, 0).color_at(
+        if let Some(color) = BomberSprite::new(figure_outfit, Stride::Idle).color_at(
             (x as i32) - Self::FIGURE_CENTER_X,
             (ly as i32) - Self::FIGURE_CENTER_Y,
         ) {
