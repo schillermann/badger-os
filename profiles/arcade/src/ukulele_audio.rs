@@ -2,28 +2,29 @@
 //! synthesizer (`48 kHz` stereo PCM) for the Badger Arcade Ukulele screensaver:
 //! - 4-string re-entrant (`G4-C4-E4-A4`) nylon-string ukulele strummer with staggered down/up
 //!   island strum timing (`D - D U - U D U`)
-//! - 3 rotating sunny Hawaiian chord progressions with gentle fingerpicked melody & warm U-bass
-//! - Soft tropical ocean surf ambience and occasional seagull / wave swell accents.
+//! - Classic public-domain Hawaiian song *"Aloha ʻOe"* (Queen Liliʻuokalani, 1878) in C major
+//!   with authentic Chorus & Verse fingerpicked melody and warm U-bass accompaniment
+//! - Soft tropical ocean surf ambience and subtle seagull, dolphin splash, wave, and tiki accents.
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
 use crate::screensaver::Rng32;
 use crate::screensaver_audio::{freq_to_inc, StereoPan, WAVE_TRI};
 
-/// Number of rotating Hawaiian island ukulele songs.
-pub(crate) const UKULELE_SONG_COUNT: usize = 3;
+/// Number of rotating sections of *"Aloha ʻOe"* (0 = Chorus, 1 = Verse).
+pub(crate) const UKULELE_SONG_COUNT: usize = 2;
 
-/// Number of chords (bars) per island song progression.
+/// Number of bars per section of *"Aloha ʻOe"*.
 const BARS_PER_SONG: usize = 8;
 
 /// Number of eighth-note strum steps per bar (`D - D U - U D U`).
 const STEPS_PER_BAR: usize = 8;
 
-/// Number of full progression cycles before rotating smoothly to the next island song.
-const CYCLES_PER_SONG: u8 = 2;
+/// Number of passes per section before rotating smoothly between Chorus and Verse.
+const CYCLES_PER_SONG: u8 = 1;
 
-/// Eighth-note duration (~312 ms -> ~96 BPM relaxed Hawaiian island sway).
-const STEP_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 312) / 1_000;
+/// Eighth-note duration (~330 ms -> ~91 BPM warm, unhurried Hawaiian sway).
+const STEP_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 330) / 1_000;
 
 /// Stagger delay between adjacent ukulele strings during a strum (~11 ms).
 const STRUM_STAGGER_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 11) / 1_000;
@@ -31,13 +32,13 @@ const STRUM_STAGGER_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 11) / 1_000;
 /// Ring-out duration of a plucked nylon ukulele string (~520 ms).
 const STRING_DECAY_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 520) / 1_000;
 
-/// Ring-out duration of the gentle fingerpicked melody voice (~420 ms).
-const MELODY_DECAY_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 420) / 1_000;
+/// Ring-out duration of the singing fingerpicked melody voice (~620 ms).
+const MELODY_DECAY_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 620) / 1_000;
 
 /// Ring-out duration of the warm acoustic U-bass voice (~640 ms).
 const BASS_DECAY_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 640) / 1_000;
 
-/// Duration of one distant tropical seagull / ocean swell accent (~480 ms).
+/// Duration of one distant tropical seagull / ocean swell / dolphin splash accent (~480 ms).
 const ISLAND_FX_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 480) / 1_000;
 
 /// Soft sine-like 32-entry wavetable (`-120..=120`) for warm nylon ukulele fundamental tone.
@@ -67,55 +68,83 @@ const ISLAND_STRUM_PATTERN: [StrumKind; STEPS_PER_BAR] = [
 ];
 
 /// One Hawaiian ukulele chord voicing with authentic 4-string re-entrant (`G4-C4-E4-A4`)
-/// frequencies, warm U-bass root, and two fingerpicked melody notes for the bar.
+/// frequencies and warm U-bass root.
 #[derive(Clone, Copy)]
 struct UkuleleChord {
     strings_hz: [u16; 4],
     bass_hz: u16,
-    melody_a_hz: u16,
-    melody_b_hz: u16,
 }
 
 impl UkuleleChord {
-    const fn new(strings_hz: [u16; 4], bass_hz: u16, melody_a_hz: u16, melody_b_hz: u16) -> Self {
+    const fn new(strings_hz: [u16; 4], bass_hz: u16) -> Self {
         Self {
             strings_hz,
             bass_hz,
-            melody_a_hz,
-            melody_b_hz,
         }
+    }
+}
+
+/// One 8-step bar pairing a strummed ukulele chord with an explicit eighth-note melody line
+/// (`0` = hold / rest, non-zero = frequency in Hz).
+#[derive(Clone, Copy)]
+struct AlohaBar {
+    chord: UkuleleChord,
+    melody_hz: [u16; STEPS_PER_BAR],
+}
+
+impl AlohaBar {
+    const fn new(chord: UkuleleChord, melody_hz: [u16; STEPS_PER_BAR]) -> Self {
+        Self { chord, melody_hz }
     }
 }
 
 // Standard C-tuning soprano ukulele chord voicings (G4, C4, E4, A4):
 // C  major (0-0-0-3): G4(392), C4(262), E4(330), C5(523)
-// G  major (0-2-3-2): G4(392), D4(294), G4(392), B4(494)
-// Am minor (2-0-0-0): A4(440), C4(262), E4(330), A4(440)
+// C7 dom7  (0-0-0-1): G4(392), C4(262), E4(330), Bb4(466)
 // F  major (2-0-1-0): A4(440), C4(262), F4(349), A4(440)
-// Em minor (0-4-3-2): G4(392), E4(330), G4(392), B4(494)
-const CHORD_C: UkuleleChord = UkuleleChord::new([392, 262, 330, 523], 131, 523, 659);
-const CHORD_G: UkuleleChord = UkuleleChord::new([392, 294, 392, 494], 98, 587, 494);
-const CHORD_AM: UkuleleChord = UkuleleChord::new([440, 262, 330, 440], 110, 659, 523);
-const CHORD_F: UkuleleChord = UkuleleChord::new([440, 262, 349, 440], 87, 523, 698);
-const CHORD_EM: UkuleleChord = UkuleleChord::new([392, 330, 392, 494], 82, 587, 659);
+// G7 dom7  (0-2-1-2): G4(392), D4(294), F4(349), B4(494)
+const CHORD_C: UkuleleChord = UkuleleChord::new([392, 262, 330, 523], 131);
+const CHORD_C7: UkuleleChord = UkuleleChord::new([392, 262, 330, 466], 131);
+const CHORD_F: UkuleleChord = UkuleleChord::new([440, 262, 349, 440], 87);
+const CHORD_G7: UkuleleChord = UkuleleChord::new([392, 294, 349, 494], 98);
 
-/// Three rotating sunny Hawaiian island ukulele progressions:
-/// 0. Over the Lagoon (`C -> G -> Am -> F -> C -> F -> G -> C`)
-/// 1. Waikiki Sunset (`F -> C -> G -> Am -> F -> G -> C -> G`)
-/// 2. Aloha Breeze (`C -> Em -> F -> C -> F -> C -> G -> Am`)
-const UKULELE_SONGS: [[UkuleleChord; BARS_PER_SONG]; UKULELE_SONG_COUNT] = [
+// C-major melody pitches (Hz): C5=523, D5=587, E5=659, F5=698, G5=784, A5=880.
+const C5: u16 = 523;
+const D5: u16 = 587;
+const E5: u16 = 659;
+const F5: u16 = 698;
+const G5: u16 = 784;
+const A5: u16 = 880;
+
+/// *"Aloha ʻOe"* (Queen Liliʻuokalani, 1878 — Public Domain) in C major:
+/// - Section 0: Iconic Chorus (*"Aloha ʻoe, aloha ʻoe, e ke onaona noho i ka lipo..."*)
+/// - Section 1: Gentle Verse (*"Haʻaheo ka ua i nā pali..."*)
+const ALOHA_OE_SECTIONS: [[AlohaBar; BARS_PER_SONG]; UKULELE_SONG_COUNT] = [
+    // Section 0 — Chorus: F | C | G7 | C7 | F | C | G7 | C
     [
-        CHORD_C, CHORD_G, CHORD_AM, CHORD_F, CHORD_C, CHORD_F, CHORD_G, CHORD_C,
+        AlohaBar::new(CHORD_F, [A5, 0, 0, G5, F5, 0, 0, 0]),
+        AlohaBar::new(CHORD_C, [G5, 0, 0, F5, E5, 0, 0, 0]),
+        AlohaBar::new(CHORD_G7, [D5, 0, E5, F5, G5, 0, F5, D5]),
+        AlohaBar::new(CHORD_C7, [E5, 0, 0, 0, G5, 0, C5, 0]),
+        AlohaBar::new(CHORD_F, [A5, 0, 0, G5, F5, 0, 0, 0]),
+        AlohaBar::new(CHORD_C, [G5, 0, 0, F5, E5, 0, 0, 0]),
+        AlohaBar::new(CHORD_G7, [D5, 0, F5, 0, E5, 0, D5, 0]),
+        AlohaBar::new(CHORD_C, [C5, 0, 0, 0, 0, 0, E5, G5]),
     ],
+    // Section 1 — Verse: C | F | C | G7 | C | F | G7 | C7
     [
-        CHORD_F, CHORD_C, CHORD_G, CHORD_AM, CHORD_F, CHORD_G, CHORD_C, CHORD_G,
-    ],
-    [
-        CHORD_C, CHORD_EM, CHORD_F, CHORD_C, CHORD_F, CHORD_C, CHORD_G, CHORD_AM,
+        AlohaBar::new(CHORD_C, [E5, 0, G5, 0, E5, 0, D5, C5]),
+        AlohaBar::new(CHORD_F, [F5, 0, A5, 0, G5, 0, F5, 0]),
+        AlohaBar::new(CHORD_C, [E5, 0, C5, 0, E5, 0, G5, 0]),
+        AlohaBar::new(CHORD_G7, [D5, 0, 0, 0, E5, 0, D5, 0]),
+        AlohaBar::new(CHORD_C, [E5, 0, G5, 0, E5, 0, D5, C5]),
+        AlohaBar::new(CHORD_F, [F5, 0, A5, 0, G5, 0, F5, 0]),
+        AlohaBar::new(CHORD_G7, [D5, 0, F5, 0, E5, 0, D5, 0]),
+        AlohaBar::new(CHORD_C7, [C5, 0, 0, 0, E5, 0, G5, 0]),
     ],
 ];
 
-/// Subtle ambient tropical sound effect triggered by [`crate::ukulele_screensaver::IslandEvent`].
+/// Subtle ambient tropical sound effect triggered by island events or leaping dolphins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IslandFxKind {
     /// Distant warm seagull call gliding over the lagoon.
@@ -124,6 +153,8 @@ pub(crate) enum IslandFxKind {
     OceanWaveSwell,
     /// Gentle crackle of glowing tiki torch embers.
     TikiCrackle,
+    /// Soft turquoise water splash as a dolphin leaps or dives in the lagoon.
+    DolphinSplash,
 }
 
 /// One plucked nylon ukulele string with staggered strum delay and warm woody harmonic decay.
@@ -263,7 +294,7 @@ impl MelodyVoice {
 
         let fund = i32::from(WAVE_NYLON[(self.phase >> 27) as usize]);
         let harm = i32::from(WAVE_TRI[(self.harm_phase >> 27) as usize]) >> 2;
-        let mono = ((fund + harm) * (env as i32) * 10) >> 8;
+        let mono = ((fund + harm) * (env as i32) * 14) >> 8;
         self.pan.apply(mono)
     }
 }
@@ -401,6 +432,16 @@ impl IslandFxVoice {
                 let spark = if (t & 0x1FF) < 24 { noise >> 3 } else { 0 };
                 (spark * (env as i32)) >> 9
             }
+            IslandFxKind::DolphinSplash => {
+                // Crisp initial water burst fading into a soft lagoon ripple.
+                self.lp = (self.lp * 7 + noise) >> 3;
+                let burst_env = if t < self.total / 3 {
+                    ((self.total / 3 - t) * 256) / (self.total / 3).max(1)
+                } else {
+                    (rem * 96) / ((self.total * 2) / 3).max(1)
+                };
+                ((self.lp >> 3) * (burst_env as i32)) >> 8
+            }
         };
         self.pan.apply(mono)
     }
@@ -459,18 +500,19 @@ impl UkuleleAudioSynth {
     }
 
     fn advance_step(&mut self) {
-        let chord = UKULELE_SONGS[self.song_idx][self.bar_idx];
+        let bar = ALOHA_OE_SECTIONS[self.song_idx][self.bar_idx];
+        let chord = bar.chord;
         let strum = ISLAND_STRUM_PATTERN[self.step_idx];
 
         match strum {
             StrumKind::Down => {
-                let vel = if self.step_idx == 0 { 16 } else { 13 };
+                let vel = if self.step_idx == 0 { 15 } else { 12 };
                 for (i, string) in self.strings.iter_mut().enumerate() {
                     string.pluck(chord.strings_hz[i], (i as u32) * STRUM_STAGGER_SAMPLES, vel);
                 }
             }
             StrumKind::Up => {
-                let vel = if self.step_idx == 5 { 12 } else { 10 };
+                let vel = if self.step_idx == 5 { 11 } else { 9 };
                 for (i, string) in self.strings.iter_mut().enumerate() {
                     let rev = (3 - i) as u32;
                     string.pluck(chord.strings_hz[i], rev * STRUM_STAGGER_SAMPLES, vel);
@@ -479,20 +521,18 @@ impl UkuleleAudioSynth {
             StrumKind::Rest => {}
         }
 
-        // Warm U-bass on beat 1 and gentle pickup on step 4.
+        // Warm U-bass on beat 1 and gentle fifth pickup on step 4.
         if self.step_idx == 0 {
             self.bass.pluck(chord.bass_hz);
         } else if self.step_idx == 4 {
             self.bass.pluck(chord.bass_hz.saturating_mul(3) / 2);
         }
 
-        // Gentle island fingerpicked melody notes on steps 1 and 5.
-        if self.step_idx == 1 {
-            self.melody
-                .strike(chord.melody_a_hz, StereoPan::clamped(140));
-        } else if self.step_idx == 5 {
-            self.melody
-                .strike(chord.melody_b_hz, StereoPan::clamped(116));
+        // Singing fingerpicked "Aloha ʻOe" melody line.
+        let melody_hz = bar.melody_hz[self.step_idx];
+        if melody_hz > 0 {
+            let pan = if (self.step_idx & 2) == 0 { 138 } else { 120 };
+            self.melody.strike(melody_hz, StereoPan::clamped(pan));
         }
 
         self.step_idx = (self.step_idx + 1) % STEPS_PER_BAR;

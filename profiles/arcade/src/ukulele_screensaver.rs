@@ -1,19 +1,23 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap simulation for the Badger Arcade
 //! Hawaiian Ukulele Beach screensaver: a cheerful plump man in a floral aloha shirt strumming
-//! a ukulele at golden tropical sunset, floating musical notes, rotating island background
-//! events (rainbow shimmer, gliding seabirds, glowing tiki sparks, warm ocean breeze), and
-//! live 4-string nylon ukulele stereo audio.
+//! *"Aloha ʻOe"* at golden tropical sunset, playful dolphins leaping out of the background
+//! Pacific lagoon, floating musical notes, rotating island background events (rainbow shimmer,
+//! gliding seabirds, glowing tiki sparks, warm ocean breeze), and live 4-string nylon ukulele
+//! stereo audio.
 
 use badger_abi::AudioSource;
 
-use crate::screensaver::Rng32;
+use crate::screensaver::{Rng32, VIRTUAL_WIDTH};
 use crate::screensaver_audio::StereoPan;
-use crate::ukulele_audio::{IslandFxKind, UkuleleAudioSynth, UKULELE_SONG_COUNT};
+use crate::ukulele_audio::{IslandFxKind, UkuleleAudioSynth};
 
 const UKULELE_INITIAL_SEED: u32 = 0xA10F_4BCE;
 
 /// Fixed number of floating musical note particles drifting up from the ukulele (zero-heap).
 pub(crate) const MAX_FLOATING_NOTES: usize = 6;
+
+/// Fixed number of leaping dolphin slots in the background Pacific lagoon (zero-heap).
+pub(crate) const MAX_DOLPHINS: usize = 2;
 
 /// Active tropical island background event cycling gently across the sunset beach.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +195,78 @@ impl FloatingNote {
     }
 }
 
+/// One playful Pacific dolphin leaping in a graceful parabolic arc out of the background lagoon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DolphinJump {
+    pub(crate) start_x: i16,
+    pub(crate) water_y: i16,
+    pub(crate) arc_dx: i16,
+    pub(crate) arc_height: i16,
+    pub(crate) age: u16,
+    pub(crate) max_age: u16,
+}
+
+impl DolphinJump {
+    const fn dormant(wait: u16) -> Self {
+        Self {
+            start_x: 218,
+            water_y: 108,
+            arc_dx: 34,
+            arc_height: 20,
+            age: wait,
+            max_age: 0,
+        }
+    }
+
+    pub(crate) const fn is_active(&self) -> bool {
+        self.max_age > 0 && self.age < self.max_age
+    }
+
+    fn step(&mut self, right_lagoon: bool, rng: &mut Rng32) -> Option<StereoPan> {
+        if self.max_age == 0 {
+            if self.age == 0 {
+                *self = Self::spawn(right_lagoon, rng);
+            } else {
+                self.age -= 1;
+            }
+            return None;
+        }
+        if self.age + 1 >= self.max_age {
+            let entry_x =
+                (i32::from(self.start_x) + i32::from(self.arc_dx)).clamp(0, VIRTUAL_WIDTH as i32);
+            let pan = ((entry_x * 255) / (VIRTUAL_WIDTH as i32)) as u16;
+            *self = Self::dormant(rng.range_u32(28, 72) as u16);
+            Some(StereoPan::clamped(pan))
+        } else {
+            self.age += 1;
+            None
+        }
+    }
+
+    fn spawn(right_lagoon: bool, rng: &mut Rng32) -> Self {
+        let leap_right = (rng.next_u32() & 1) == 0;
+        let (start_x, arc_dx) = if right_lagoon {
+            if leap_right {
+                (rng.range_u32(202, 234) as i16, 34)
+            } else {
+                (rng.range_u32(240, 272) as i16, -34)
+            }
+        } else if leap_right {
+            (rng.range_u32(60, 88) as i16, 32)
+        } else {
+            (rng.range_u32(96, 122) as i16, -32)
+        };
+        Self {
+            start_x,
+            water_y: rng.range_u32(105, 114) as i16,
+            arc_dx,
+            arc_height: rng.range_u32(18, 24) as i16,
+            age: 0,
+            max_age: rng.range_u32(34, 44) as u16,
+        }
+    }
+}
+
 /// Hardware-blind, zero-heap Hawaiian Ukulele Beach screensaver simulation state.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct UkuleleScene {
@@ -198,6 +274,7 @@ pub(crate) struct UkuleleScene {
     rng: Rng32,
     event: IslandEvent,
     notes: [FloatingNote; MAX_FLOATING_NOTES],
+    dolphins: [DolphinJump; MAX_DOLPHINS],
     audio: UkuleleAudioSynth,
 }
 
@@ -220,7 +297,9 @@ impl UkuleleScene {
                 FloatingNote::dormant(46),
                 FloatingNote::dormant(58),
             ],
-            audio: UkuleleAudioSynth::with_song(((seed_ms / 1_000) as usize) % UKULELE_SONG_COUNT),
+            dolphins: [DolphinJump::dormant(12), DolphinJump::dormant(34)],
+            // Always open with the iconic "Aloha ʻOe" Chorus (section 0).
+            audio: UkuleleAudioSynth::with_song(0),
         }
     }
 
@@ -242,6 +321,12 @@ impl UkuleleScene {
         &self.notes
     }
 
+    /// Playful dolphins leaping out of the background Pacific lagoon.
+    #[must_use]
+    pub(crate) const fn dolphins(&self) -> &[DolphinJump; MAX_DOLPHINS] {
+        &self.dolphins
+    }
+
     /// Current strumming & singing pose synchronized to the Hawaiian island strum groove.
     #[must_use]
     pub(crate) const fn strum_pose(&self) -> StrumPose {
@@ -258,11 +343,17 @@ impl UkuleleScene {
         }
     }
 
-    /// Advances the ukulele beach scene, floating notes, and island event director by one frame.
+    /// Advances the ukulele beach scene, floating notes, leaping dolphins, and island event director.
     pub(crate) fn step(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         for note in &mut self.notes {
             note.step(&mut self.rng);
+        }
+        for (idx, dolphin) in self.dolphins.iter_mut().enumerate() {
+            if let Some(pan) = dolphin.step(idx == 0, &mut self.rng) {
+                self.audio
+                    .trigger_island_fx(IslandFxKind::DolphinSplash, pan);
+            }
         }
         if let Some((fx, pan)) = self.event.step(&mut self.rng) {
             self.audio.trigger_island_fx(fx, pan);
@@ -281,7 +372,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cycles_through_island_events_strum_poses_and_floating_notes() {
+    fn cycles_through_island_events_strum_poses_dolphins_and_floating_notes() {
         let mut scene = UkuleleScene::seeded(17_000);
 
         let mut saw_rainbow = false;
@@ -292,6 +383,8 @@ mod tests {
         let mut saw_up = false;
         let mut saw_sing = false;
         let mut saw_note = false;
+        let mut saw_dolphin_right = false;
+        let mut saw_dolphin_left = false;
 
         for _ in 0..900 {
             scene.step();
@@ -310,6 +403,12 @@ mod tests {
             if scene.notes().iter().any(FloatingNote::is_active) {
                 saw_note = true;
             }
+            if scene.dolphins()[0].is_active() {
+                saw_dolphin_right = true;
+            }
+            if scene.dolphins()[1].is_active() {
+                saw_dolphin_left = true;
+            }
         }
 
         assert!(saw_rainbow, "must feature shimmering Hawaiian rainbow");
@@ -320,5 +419,7 @@ mod tests {
         assert!(saw_up, "must strum upward");
         assert!(saw_sing, "must feature joyful singing expression");
         assert!(saw_note, "must emit floating musical notes");
+        assert!(saw_dolphin_right, "must leap dolphins in right lagoon");
+        assert!(saw_dolphin_left, "must leap dolphins in left lagoon");
     }
 }
