@@ -122,9 +122,9 @@ exc_dabt:
     .global exc_irq
 exc_irq:
     sub lr, lr, #4
-    push {r0-r3, r12, lr}
+    stmfd sp!, {{r0-r3, r12, lr}}
     bl armv6_irq_dispatch
-    pop {r0-r3, r12, pc}^
+    ldmfd sp!, {{r0-r3, r12, pc}}^
 
     .global exc_fiq
 exc_fiq:
