@@ -3,19 +3,37 @@
 
 use badger_abi::LanguageTag;
 use badger_compositor::{
-    Color, GameHud, HudChampionBanner, HudMatchSetup, HudOverlay, HudSetupOption, HudText, KeyHint,
-    ShortcutSheet, UiFault, UiNode, UiTree, UiTreeSource,
+    Color, GameHud, HudChampionBanner, HudInfoEntry, HudInfoList, HudMatchSetup, HudOverlay,
+    HudSetupOption, HudText, KeyHint, ShortcutSheet, UiFault, UiNode, UiTree, UiTreeSource,
 };
 
 use crate::engine::{
     BadgerKartSession, GamePhase, ACTION_CLASS_NEXT, ACTION_NEXT_RACE, ACTION_RESET_CUP,
-    ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_TRACK_NEXT,
+    ACTION_SHOW_ITEMS, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_TRACK_NEXT,
 };
 use crate::entity::racer_outfit;
 use crate::mode7::BADGER_KART_SURFACE_ID;
 use crate::track::{TrackId, SURFACE_HEIGHT, SURFACE_WIDTH};
 
 const ACCENT_GOLD: Color = Color::rgb(255, 208, 42);
+const ACCENT_BERRY: Color = Color::rgb(255, 86, 92);
+const ACCENT_BANANA: Color = Color::rgb(255, 224, 38);
+const ACCENT_SHELL: Color = Color::rgb(52, 214, 84);
+
+/// English item reference entries displayed in the Badger Kart Items modal.
+pub const ITEM_GUIDE_ENTRIES: &[HudInfoEntry] = &[
+    HudInfoEntry::new(
+        "TURBO BERRY",
+        "Instant speed boost, ignores off-road",
+        ACCENT_BERRY,
+    ),
+    HudInfoEntry::new("BANANA", "Drop behind to spin out rivals", ACCENT_BANANA),
+    HudInfoEntry::new(
+        "BADGER SHELL",
+        "Fires ahead, bounces & spins rivals",
+        ACCENT_SHELL,
+    ),
+];
 
 const EN_HINTS: &[KeyHint] = &[
     KeyHint::new("Left/Right / A/D", "Steer"),
@@ -46,6 +64,7 @@ pub struct BadgerKartStrings {
     pub setup_title: &'static str,
     pub track_label: &'static str,
     pub class_label: &'static str,
+    pub items_button: &'static str,
     pub setup_hint: &'static str,
     pub paused: &'static str,
     pub next_race: &'static str,
@@ -69,6 +88,7 @@ impl BadgerKartStrings {
                 setup_title: "BADGER KART",
                 track_label: "STRECKE",
                 class_label: "KLASSE",
+                items_button: "ITEMS",
                 setup_hint: "ENTER/B3 START  PFEILE WAHL",
                 paused: "PAUSE",
                 next_race: "Naechstes Rennen",
@@ -87,6 +107,7 @@ impl BadgerKartStrings {
                 setup_title: "BADGER KART",
                 track_label: "TRACK",
                 class_label: "CLASS",
+                items_button: "ITEMS",
                 setup_hint: "ENTER/B3 RACE  ARROWS SELECT",
                 paused: "PAUSED",
                 next_race: "Next Race",
@@ -153,23 +174,32 @@ impl<'a> BadgerKartUi<'a> {
         let lang = self.session.language();
         let s = BadgerKartStrings::for_language(lang);
         match self.session.phase() {
-            GamePhase::Setup => Some(HudOverlay::MatchSetup(HudMatchSetup::new(
-                HudText::from_str_lossy(s.setup_title),
-                [
-                    HudSetupOption::new(
-                        HudText::from_str_lossy(s.track_label),
-                        HudText::from_str_lossy(BadgerKartStrings::track_name(
-                            lang,
-                            self.session.track().id(),
-                        )),
-                    ),
-                    HudSetupOption::new(
-                        HudText::from_str_lossy(s.class_label),
-                        HudText::from_str_lossy(self.session.race_class().label()),
-                    ),
-                ],
-                HudText::from_str_lossy(s.setup_hint),
-                self.session.setup_focus(),
+            GamePhase::Setup => Some(HudOverlay::MatchSetup(
+                HudMatchSetup::new(
+                    HudText::from_str_lossy(s.setup_title),
+                    [
+                        HudSetupOption::new(
+                            HudText::from_str_lossy(s.track_label),
+                            HudText::from_str_lossy(BadgerKartStrings::track_name(
+                                lang,
+                                self.session.track().id(),
+                            )),
+                        ),
+                        HudSetupOption::new(
+                            HudText::from_str_lossy(s.class_label),
+                            HudText::from_str_lossy(self.session.race_class().label()),
+                        ),
+                    ],
+                    HudText::from_str_lossy(s.setup_hint),
+                    self.session.setup_focus(),
+                )
+                .with_action_button(HudText::from_str_lossy(s.items_button)),
+            )),
+            GamePhase::Items => Some(HudOverlay::InfoList(HudInfoList::new(
+                "ITEMS",
+                "B2: BACK",
+                "B2 / ENTER: BACK",
+                ITEM_GUIDE_ENTRIES,
             ))),
             GamePhase::Paused => Some(HudOverlay::Banner {
                 title: HudText::from_str_lossy(s.paused),
@@ -198,7 +228,7 @@ impl UiTreeSource for BadgerKartUi<'_> {
         let lang = self.session.language();
         let s = BadgerKartStrings::for_language(lang);
         let primary_label = match self.session.phase() {
-            GamePhase::Setup => s.start,
+            GamePhase::Setup | GamePhase::Items => s.start,
             GamePhase::Paused => s.resume,
             GamePhase::RaceOver { .. } => s.next_race,
             GamePhase::CupOver { .. } => s.reset_cup,
@@ -238,6 +268,7 @@ impl UiTreeSource for BadgerKartUi<'_> {
                 1,
                 UiNode::action(self.session.race_class().label(), ACTION_CLASS_NEXT)?,
             )?
+            .with(1, UiNode::action(s.items_button, ACTION_SHOW_ITEMS)?)?
             .with(1, UiNode::action(sound_label, ACTION_TOGGLE_MUTE)?)
     }
 }

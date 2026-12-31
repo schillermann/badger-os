@@ -28,6 +28,10 @@ pub const ACTION_CLASS_NEXT: u16 = 3;
 pub const ACTION_NEXT_RACE: u16 = 4;
 pub const ACTION_RESET_CUP: u16 = 5;
 pub const ACTION_TOGGLE_MUTE: u16 = 6;
+pub const ACTION_SHOW_ITEMS: u16 = 7;
+
+const SETUP_ROW_COUNT: u8 = 3;
+const SETUP_ROW_ITEMS: u8 = 2;
 
 const ITEM_BOX_RESPAWN_TICKS: u16 = 150;
 /// Pickup radius in world texels matching visual contact between the player kart
@@ -43,7 +47,9 @@ const BTN_L1: u8 = 5;
 const BTN_R1: u8 = 6;
 const BTN_L2: u8 = 7;
 const BTN_R2: u8 = 8;
+const BTN_B2_MASK: u16 = 1 << (BTN_B2 - 1);
 const BTN_B3_MASK: u16 = 1 << (BTN_B3 - 1);
+const BTN_B4_MASK: u16 = 1 << (BTN_B4 - 1);
 const BTN_B9_MASK: u16 = 1 << 8;
 const BTN_B10_MASK: u16 = 1 << 9;
 
@@ -51,6 +57,7 @@ const BTN_B10_MASK: u16 = 1 << 9;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GamePhase {
     Setup,
+    Items,
     Countdown { ticks_left: u16 },
     Racing,
     Paused,
@@ -380,7 +387,7 @@ impl BadgerKartSession {
     pub fn handle_action(&mut self, action_id: u16) -> bool {
         match action_id {
             ACTION_START_PAUSE => match self.phase {
-                GamePhase::Setup => {
+                GamePhase::Setup | GamePhase::Items => {
                     self.start_race();
                     true
                 }
@@ -413,6 +420,15 @@ impl BadgerKartSession {
             }
             ACTION_TOGGLE_MUTE => {
                 self.synth.toggle_mute();
+                true
+            }
+            ACTION_SHOW_ITEMS => {
+                self.phase = if self.phase == GamePhase::Items {
+                    GamePhase::Setup
+                } else {
+                    self.synth.update_engine(0, false, false);
+                    GamePhase::Items
+                };
                 true
             }
             _ => false,
@@ -727,8 +743,12 @@ impl BadgerKartSession {
         right: bool,
         confirm: bool,
     ) -> bool {
-        if up || down {
-            self.setup_focus ^= 1;
+        if up {
+            self.setup_focus = (self.setup_focus + SETUP_ROW_COUNT - 1) % SETUP_ROW_COUNT;
+            return true;
+        }
+        if down {
+            self.setup_focus = (self.setup_focus + 1) % SETUP_ROW_COUNT;
             return true;
         }
         if left || right {
@@ -739,17 +759,24 @@ impl BadgerKartSession {
                     self.track.id().prev()
                 };
                 self.select_track(next);
-            } else {
+                return true;
+            }
+            if self.setup_focus == 1 {
                 self.race_class = if right {
                     self.race_class.next()
                 } else {
                     self.race_class.prev()
                 };
+                return true;
             }
-            return true;
+            return false;
         }
         if confirm {
-            self.start_race();
+            if self.setup_focus == SETUP_ROW_ITEMS {
+                self.phase = GamePhase::Items;
+            } else {
+                self.start_race();
+            }
             return true;
         }
         false
@@ -813,8 +840,9 @@ impl ArcadeGame for BadgerKartSession {
                 }
                 if (rising_btns & BTN_B10_MASK) != 0 {
                     return match self.phase {
-                        GamePhase::Setup => {
-                            self.start_race();
+                        GamePhase::Setup => self.handle_setup_nav(false, false, false, false, true),
+                        GamePhase::Items => {
+                            self.phase = GamePhase::Setup;
                             true
                         }
                         GamePhase::Paused => {
@@ -843,6 +871,13 @@ impl ArcadeGame for BadgerKartSession {
                         (rising_dirs & GamepadState::DIR_RIGHT) != 0,
                         (rising_btns & BTN_B3_MASK) != 0,
                     ),
+                    GamePhase::Items
+                        if (rising_btns & (BTN_B2_MASK | BTN_B3_MASK | BTN_B4_MASK)) != 0 =>
+                    {
+                        self.phase = GamePhase::Setup;
+                        true
+                    }
+                    GamePhase::Items => false,
                     GamePhase::RaceOver { .. } if (rising_btns & BTN_B3_MASK) != 0 => {
                         self.advance_next_race();
                         true
@@ -892,6 +927,10 @@ impl ArcadeGame for BadgerKartSession {
             },
             AppInput::Char(' ') => match self.phase {
                 GamePhase::Setup => self.handle_setup_nav(false, false, false, false, true),
+                GamePhase::Items => {
+                    self.phase = GamePhase::Setup;
+                    true
+                }
                 GamePhase::RaceOver { .. } => {
                     self.advance_next_race();
                     true
@@ -919,8 +958,9 @@ impl ArcadeGame for BadgerKartSession {
                 }
             }
             AppInput::Enter => match self.phase {
-                GamePhase::Setup => {
-                    self.start_race();
+                GamePhase::Setup => self.handle_setup_nav(false, false, false, false, true),
+                GamePhase::Items => {
+                    self.phase = GamePhase::Setup;
                     true
                 }
                 GamePhase::Paused => {
@@ -940,6 +980,14 @@ impl ArcadeGame for BadgerKartSession {
                     true
                 }
             },
+            AppInput::Escape | AppInput::Backspace => {
+                if self.phase == GamePhase::Items {
+                    self.phase = GamePhase::Setup;
+                    true
+                } else {
+                    false
+                }
+            }
             AppInput::Char('p' | 'P') => match self.phase {
                 GamePhase::Racing | GamePhase::Countdown { .. } => {
                     self.phase = GamePhase::Paused;

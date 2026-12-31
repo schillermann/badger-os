@@ -1683,7 +1683,8 @@ impl GameHudPainter {
         let entry_text_h = line_h * 2 + entry_line_gap;
         let entry_gap = 10 * s;
 
-        let header_w = font.measure_width(list.title) + 16 * s + font.measure_width(list.close_label);
+        let header_w =
+            font.measure_width(list.title) + 16 * s + font.measure_width(list.close_label);
         let mut content_w = header_w.max(font.measure_width(list.footer));
         for entry in list.entries {
             let row_w = text_indent
@@ -1696,8 +1697,8 @@ impl GameHudPainter {
         let count = list.entries.len() as u32;
         let body_h = count * entry_text_h + count.saturating_sub(1) * entry_gap + 16 * s;
         let modal_w = (content_w + pad_x * 2).min(play.width().saturating_sub(16 * s));
-        let modal_h = (pad_y * 2 + header_h + body_h + footer_h)
-            .min(play.height().saturating_sub(16 * s));
+        let modal_h =
+            (pad_y * 2 + header_h + body_h + footer_h).min(play.height().saturating_sub(16 * s));
         let modal_x = play.x() + play.width().saturating_sub(modal_w) / 2;
         let modal_y = play.y() + play.height().saturating_sub(modal_h) / 2;
         let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
@@ -3108,11 +3109,7 @@ mod tests {
 
         let layout =
             GameHudLayout::compute_for_hud(Rect::new(0, 0, 640, 360), 320, 180, &make_setup(0));
-        let mut fb1 = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
-        let mut fb2 = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
-        GameHudPainter::new(layout).paint(&mut fb1, &make_setup(1));
-        GameHudPainter::new(layout).paint(&mut fb2, &make_setup(2));
-
+        let mut fb = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
         let focus_y = |fb: &FakeFramebuffer<{ 640 * 360 }>| {
             let mut sum = 0u64;
             let mut count = 0u64;
@@ -3128,8 +3125,14 @@ mod tests {
             assert!(count > 0);
             sum / count
         };
+
+        GameHudPainter::new(layout).paint(&mut fb, &make_setup(1));
+        let y1 = focus_y(&fb);
+        fb.fill_rect(Rect::new(0, 0, 640, 360), Color::rgb(0, 0, 0));
+        GameHudPainter::new(layout).paint(&mut fb, &make_setup(2));
+        let y2 = focus_y(&fb);
         assert!(
-            focus_y(&fb2) > focus_y(&fb1),
+            y2 > y1,
             "focused_row=2 (action button) must highlight below focused_row=1"
         );
 
@@ -3151,8 +3154,8 @@ mod tests {
             "B2 / ENTER: BACK",
             ENTRIES,
         )));
-        let mut fb_info = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
-        GameHudPainter::new(layout).paint(&mut fb_info, &info_hud);
+        fb.fill_rect(Rect::new(0, 0, 640, 360), Color::rgb(0, 0, 0));
+        GameHudPainter::new(layout).paint(&mut fb, &info_hud);
 
         let mut saw_bg = false;
         let mut saw_accent = false;
@@ -3160,7 +3163,7 @@ mod tests {
         let mut saw_banana = false;
         for y in 0..360 {
             for x in 0..640 {
-                let c = fb_info.get_pixel(x, y);
+                let c = fb.get_pixel(x, y);
                 saw_bg |= c == MODAL_BG;
                 saw_accent |= c == MODAL_ACCENT;
                 saw_berry |= c == Color::rgb(255, 86, 92);

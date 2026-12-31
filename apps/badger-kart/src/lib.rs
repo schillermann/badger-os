@@ -25,7 +25,7 @@ pub mod ui;
 
 pub use engine::{
     BadgerKartSession, GamePhase, ACTION_CLASS_NEXT, ACTION_NEXT_RACE, ACTION_RESET_CUP,
-    ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_TRACK_NEXT, STEP_INTERVAL_MS,
+    ACTION_SHOW_ITEMS, ACTION_START_PAUSE, ACTION_TOGGLE_MUTE, ACTION_TRACK_NEXT, STEP_INTERVAL_MS,
 };
 pub use entity::{
     racer_outfit, ControllerKind, Hazard, HazardKind, ItemKind, Kart, KartInput, RaceClass,
@@ -37,7 +37,7 @@ pub use track::{
     ItemBoxSpawn, SceneryProp, TileKind, TrackId, TrackMap, TrackTheme, Waypoint, MAX_ITEM_BOXES,
     SURFACE_HEIGHT, SURFACE_WIDTH, TRACK_COLS, TRACK_ROWS, WAYPOINT_COUNT,
 };
-pub use ui::{BadgerKartStrings, BadgerKartUi};
+pub use ui::{BadgerKartStrings, BadgerKartUi, ITEM_GUIDE_ENTRIES};
 
 #[cfg(test)]
 mod tests {
@@ -253,5 +253,67 @@ mod tests {
             assert_eq!(layout.play_rect(), screen);
             assert_eq!(layout.frame_rect(), screen);
         }
+    }
+
+    #[test]
+    fn setup_menu_items_button_opens_english_item_descriptions_and_returns() {
+        use badger_compositor::HudOverlay;
+
+        const B2_MASK: u16 = 1 << 1;
+        const B3_MASK: u16 = 1 << 2;
+
+        // Verify even in German UI mode, the Items modal lists all items in English.
+        let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, 0b0001);
+        assert_eq!(session.phase(), GamePhase::Setup);
+        assert_eq!(session.setup_focus(), 0);
+
+        let setup_hud = session
+            .game_hud(BADGER_KART_SURFACE_ID)
+            .expect("setup hud must be present");
+        let Some(HudOverlay::MatchSetup(setup)) = setup_hud.overlay() else {
+            panic!("expected MatchSetup overlay in Setup phase");
+        };
+        assert_eq!(setup.action_button(), Some("ITEMS"));
+
+        // Navigate down twice: TRACK (0) -> CLASS (1) -> ITEMS (2).
+        assert!(session.handle_input(AppInput::ArrowDown));
+        assert_eq!(session.setup_focus(), 1);
+        assert!(session.handle_input(AppInput::ArrowDown));
+        assert_eq!(session.setup_focus(), 2);
+
+        // Press B3 on ITEMS button -> opens GamePhase::Items.
+        assert!(session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B3_MASK))));
+        assert_eq!(session.phase(), GamePhase::Items);
+
+        let items_hud = session
+            .game_hud(BADGER_KART_SURFACE_ID)
+            .expect("items hud must be present");
+        let Some(HudOverlay::InfoList(list)) = items_hud.overlay() else {
+            panic!("expected InfoList overlay in Items phase");
+        };
+        assert_eq!(list.title(), "ITEMS");
+        assert_eq!(list.entries().len(), 3);
+        assert_eq!(list.entries()[0].name(), "TURBO BERRY");
+        assert!(list.entries()[0].description().contains("boost"));
+        assert_eq!(list.entries()[1].name(), "BANANA");
+        assert!(list.entries()[1].description().contains("spin out"));
+        assert_eq!(list.entries()[2].name(), "BADGER SHELL");
+        assert!(list.entries()[2].description().contains("bounces"));
+
+        // Release and press B2 -> returns to Setup with focus preserved on ITEMS.
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B2_MASK))));
+        assert_eq!(session.phase(), GamePhase::Setup);
+        assert_eq!(session.setup_focus(), 2);
+
+        // Keyboard Enter on ITEMS opens it, Escape closes it, and Desktop Action toggles it.
+        assert!(session.handle_input(AppInput::Enter));
+        assert_eq!(session.phase(), GamePhase::Items);
+        assert!(session.handle_input(AppInput::Escape));
+        assert_eq!(session.phase(), GamePhase::Setup);
+        assert!(session.handle_input(AppInput::Action(ACTION_SHOW_ITEMS)));
+        assert_eq!(session.phase(), GamePhase::Items);
+        assert!(session.handle_input(AppInput::Action(ACTION_SHOW_ITEMS)));
+        assert_eq!(session.phase(), GamePhase::Setup);
     }
 }
