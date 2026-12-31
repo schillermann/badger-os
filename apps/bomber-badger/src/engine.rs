@@ -1722,15 +1722,10 @@ impl BomberBadgerSession {
         const MASK_SECONDARY: u16 = (1 << 1) | (1 << 3);
         const MASK_ANY_FACE: u16 = MASK_BOMB | MASK_SECONDARY;
         const BTN_RESET: u16 = 1 << 8;
-        const MASK_MUTE: u16 = (1 << 4) | (1 << 5);
 
-        if (newly_pressed & BTN_RESET) != 0 {
+        if pad_id == 0 && (newly_pressed & BTN_RESET) != 0 {
             self.reset_match();
             return true;
-        }
-        if (newly_pressed & MASK_MUTE) != 0 {
-            self.synth.flip_mute();
-            ui_changed = true;
         }
         if matches!(self.clock.phase, GamePhase::Setup { .. }) {
             if let Some(dir) = InputDeck::first_dir_in_mask(newly_dirs) {

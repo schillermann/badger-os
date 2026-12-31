@@ -793,4 +793,52 @@ mod tests {
         }
         assert!(matches!(game.phase(), GamePhase::RoundOver { .. }));
     }
+
+    #[test]
+    fn shoulder_buttons_never_mute_any_controller() {
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0b1111);
+        game.start_match();
+        assert!(!game.is_sound_muted());
+
+        // Each shoulder button (L1, R1) on each of the 4 controllers must individually leave audio unmuted.
+        for pad in 0..4u8 {
+            for btn in [1u16 << 4, 1u16 << 5] {
+                let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(pad, 0, btn)));
+                assert!(
+                    !game.is_sound_muted(),
+                    "shoulder button {btn:#06x} on controller {} must not mute Bomber Badger",
+                    pad + 1
+                );
+                let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(pad, 0, 0)));
+            }
+        }
+
+        // Next round still produces audible PCM when a bomb is placed.
+        game.start_next_round();
+        assert!(!game.is_sound_muted());
+        let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 1 << 0)));
+        let mut pcm = [[0i16; 2]; 256];
+        game.mix_stereo_i16(&mut pcm);
+        assert!(
+            pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+            "expected audible bomb-place SFX in round 2"
+        );
+    }
+
+    #[test]
+    fn non_p1_reset_button_never_resets_active_match() {
+        let mut game = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0b1111);
+        game.start_match();
+        assert_eq!(game.phase(), GamePhase::Playing);
+
+        for pad in 1..4u8 {
+            let _ = game.handle_input(AppInput::Gamepad(GamepadState::new(pad, 0, 1 << 8)));
+            assert_eq!(
+                game.phase(),
+                GamePhase::Playing,
+                "B9 on controller {} must not reset the match",
+                pad + 1
+            );
+        }
+    }
 }

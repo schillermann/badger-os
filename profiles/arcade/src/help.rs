@@ -144,10 +144,10 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
             }
         }
         ControllerHelpContext::BomberBadger => {
-            if let Some(c) = draw_label(x, y, 258, 30, "R1: MUTE", LINE_PRIMARY) {
+            if let Some(c) = draw_label(x, y, 260, 51, "B1/3: BOMB", LINE_PRIMARY) {
                 return Some(c);
             }
-            if let Some(c) = draw_label(x, y, 260, 63, "B1-4: BOMB", LINE_PRIMARY) {
+            if let Some(c) = draw_label(x, y, 260, 64, "B2/4: PUNCH", LINE_PRIMARY) {
                 return Some(c);
             }
         }
@@ -201,11 +201,10 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if ctx == ControllerHelpContext::Launcher && y == 80 && (234..=258).contains(&x) {
         return Some(LINE_SOFT);
     }
-    if ctx == ControllerHelpContext::BomberBadger && y == 67 && (247..=258).contains(&x) {
-        return Some(LINE_SOFT);
-    }
-    if ctx == ControllerHelpContext::BadgerFall
-        && ((y == 54 && (234..=258).contains(&x)) || (y == 67 && (247..=258).contains(&x)))
+    if matches!(
+        ctx,
+        ControllerHelpContext::BomberBadger | ControllerHelpContext::BadgerFall
+    ) && ((y == 54 && (234..=258).contains(&x)) || (y == 67 && (247..=258).contains(&x)))
     {
         return Some(LINE_SOFT);
     }
@@ -220,10 +219,8 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     {
         return Some(LINE_SOFT);
     }
-    if matches!(
-        ctx,
-        ControllerHelpContext::BomberBadger | ControllerHelpContext::BadgerFall
-    ) && ((y == 33 && (232..=255).contains(&x)) || (x == 232 && (33..=39).contains(&y)))
+    if ctx == ControllerHelpContext::BadgerFall
+        && ((y == 33 && (232..=255).contains(&x)) || (x == 232 && (33..=39).contains(&y)))
     {
         return Some(LINE_SOFT);
     }
@@ -255,12 +252,10 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     if on_rect_border(x, y, 98, 39, 128, 45) {
         return Some(l1_color);
     }
-    // R1 shoulder bumper (Mute in Bomber Badger & Badger Fall, Item in Badger Kart).
+    // R1 shoulder bumper (Mute in Badger Fall, Item in Badger Kart).
     let r1_color = if matches!(
         ctx,
-        ControllerHelpContext::BomberBadger
-            | ControllerHelpContext::BadgerFall
-            | ControllerHelpContext::BadgerKart
+        ControllerHelpContext::BadgerFall | ControllerHelpContext::BadgerKart
     ) {
         LINE_PRIMARY
     } else {
@@ -488,5 +483,38 @@ mod tests {
                 "Face button {label} should be dimmed when unmapped"
             );
         }
+    }
+
+    #[test]
+    fn bomber_badger_guide_omits_r1_mute_and_shows_bomb_and_punch_labels() {
+        let art = ControllerHelpArt::new(ControllerHelpContext::BomberBadger);
+
+        // R1: MUTE area (x = 258..310, y = 30..37) must remain empty background.
+        let r1_label_lit = (30..37)
+            .any(|y| (258..310).any(|x| art.sample(CONTROLLER_HELP_SURFACE_ID, x, y) != MODAL_BG));
+        assert!(
+            !r1_label_lit,
+            "Bomber Badger guide must not render R1: MUTE label"
+        );
+
+        // R1 shoulder bumper border (212, 39) should be dimmed (LINE_SOFT).
+        assert_eq!(
+            art.sample(CONTROLLER_HELP_SURFACE_ID, 212, 39),
+            LINE_SOFT,
+            "R1 bumper should be dimmed when unmapped in Bomber Badger"
+        );
+
+        // B1/3: BOMB (y = 51..58) and B2/4: PUNCH (y = 64..71) labels must be rendered.
+        let bomb_lit = (51..58).any(|y| {
+            (260..320).any(|x| art.sample(CONTROLLER_HELP_SURFACE_ID, x, y) == LINE_PRIMARY)
+        });
+        let punch_lit = (64..71).any(|y| {
+            (260..326).any(|x| art.sample(CONTROLLER_HELP_SURFACE_ID, x, y) == LINE_PRIMARY)
+        });
+        assert!(bomb_lit, "Bomber Badger guide must render B1/3: BOMB label");
+        assert!(
+            punch_lit,
+            "Bomber Badger guide must render B2/4: PUNCH label"
+        );
     }
 }
