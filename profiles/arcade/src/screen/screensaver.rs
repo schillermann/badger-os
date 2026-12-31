@@ -10,10 +10,13 @@ use crate::screensaver::{
     RocketPhase, FP_SHIFT, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
 };
 
+use super::circus_screensaver::CircusRenderer;
 use super::dj_screensaver::DjRenderer;
+use super::kirmes_screensaver::KirmesRenderer;
 use super::miami_screensaver::MiamiRenderer;
 use super::midnight_screensaver::MidnightRenderer;
 use super::palette::BG_BLACK;
+use super::tokyo_screensaver::TokyoRenderer;
 use super::ukulele_screensaver::UkuleleRenderer;
 
 /// Precomputed 16-ray unit circle directions scaled by 256 (`(cos θ * 256, sin θ * 256)`).
@@ -595,6 +598,15 @@ impl Drawable for ScreensaverScreen<'_> {
             }
             ActiveScreensaverScene::Ukulele(ukulele) => {
                 UkuleleRenderer::new(&mut canvas, ukulele).draw(ukulele);
+            }
+            ActiveScreensaverScene::Circus(circus) => {
+                CircusRenderer::new(&mut canvas, circus).draw(circus);
+            }
+            ActiveScreensaverScene::Tokyo(tokyo) => {
+                TokyoRenderer::new(&mut canvas, tokyo).draw(tokyo);
+            }
+            ActiveScreensaverScene::Kirmes(kirmes) => {
+                KirmesRenderer::new(&mut canvas, kirmes).draw(kirmes);
             }
         }
     }

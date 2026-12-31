@@ -5,17 +5,20 @@
 
 use badger_abi::AudioSource;
 
+use crate::circus_screensaver::CircusScene;
 use crate::dj_screensaver::DjScene;
+use crate::kirmes_screensaver::KirmesScene;
 use crate::miami_screensaver::MiamiScene;
 use crate::midnight_screensaver::MidnightScene;
 use crate::screensaver_audio::{DiscoAudioSynth, StereoPan, DISCO_TRACK_COUNT};
+use crate::tokyo_screensaver::TokyoScene;
 use crate::ukulele_screensaver::UkuleleScene;
 
 /// Selectable Badger Arcade idle screensaver mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreensaverKind {
-    /// Rotates automatically across Disco, Miami, Dj, Midnight, and Ukulele every
-    /// [`SCREENSAVER_ALTERNATE_FRAMES`] frames (3 minutes) and across consecutive activations.
+    /// Rotates automatically across Disco, Miami, Dj, Midnight, Ukulele, Tokyo, Circus, and Kirmes
+    /// every [`SCREENSAVER_ALTERNATE_FRAMES`] frames (3 minutes) and across consecutive activations.
     #[default]
     Auto,
     /// Retro 70s/80s disco dancers, spinning mirror ball, and New Year's Eve fireworks.
@@ -32,17 +35,29 @@ pub enum ScreensaverKind {
     /// Cheerful plump man in a floral aloha shirt strumming a Hawaiian ukulele on a golden
     /// tropical sunset beach with pastel rainbow, swaying palms, and floating musical notes.
     Ukulele,
+    /// Rainy midnight Tokyo neon alleyway with a cozy steaming ramen yatai stall, swaying red
+    /// lanterns, elevated Shinkansen viaduct, Lo-Fi Rhodes & rain audio, and cat/badger cameos.
+    Tokyo,
+    /// Classic red-and-ivory big-top circus with oval sawdust ring (Manege), rotating live acts,
+    /// enthusiastic cheering grandstand spectators, calliope march music, and confetti bursts.
+    Circus,
+    /// German night Kirmes (funfair / Volksfest) with rotating illuminated Ferris wheel, striped
+    /// dome carousel, freefall tower, midway stalls, fairground street-organ music, and Badger cameo.
+    Kirmes,
 }
 
 impl ScreensaverKind {
     /// All available Badger Arcade screensaver modes in menu cycle order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Auto,
         Self::Disco,
         Self::Miami,
         Self::Dj,
         Self::Midnight,
         Self::Ukulele,
+        Self::Tokyo,
+        Self::Circus,
+        Self::Kirmes,
     ];
 
     /// Compact uppercase English mode name shown inside the `Select` menu modal.
@@ -55,6 +70,9 @@ impl ScreensaverKind {
             Self::Dj => "DJ",
             Self::Midnight => "MIDNIGHT",
             Self::Ukulele => "UKULELE",
+            Self::Tokyo => "TOKYO",
+            Self::Circus => "CIRCUS",
+            Self::Kirmes => "KIRMES",
         }
     }
 
@@ -68,6 +86,9 @@ impl ScreensaverKind {
             Self::Dj => 3usize,
             Self::Midnight => 4usize,
             Self::Ukulele => 5usize,
+            Self::Tokyo => 6usize,
+            Self::Circus => 7usize,
+            Self::Kirmes => 8usize,
         };
         let len = Self::ALL.len();
         let next = if delta < 0 {
@@ -276,6 +297,9 @@ enum ScreensaverTheme {
     Dj,
     Midnight,
     Ukulele,
+    Tokyo,
+    Circus,
+    Kirmes,
 }
 
 impl ScreensaverTheme {
@@ -285,7 +309,10 @@ impl ScreensaverTheme {
             Self::Miami => Self::Dj,
             Self::Dj => Self::Midnight,
             Self::Midnight => Self::Ukulele,
-            Self::Ukulele => Self::Disco,
+            Self::Ukulele => Self::Tokyo,
+            Self::Tokyo => Self::Circus,
+            Self::Circus => Self::Kirmes,
+            Self::Kirmes => Self::Disco,
         }
     }
 
@@ -296,6 +323,9 @@ impl ScreensaverTheme {
             Self::Dj => ScreensaverKind::Dj,
             Self::Midnight => ScreensaverKind::Midnight,
             Self::Ukulele => ScreensaverKind::Ukulele,
+            Self::Tokyo => ScreensaverKind::Tokyo,
+            Self::Circus => ScreensaverKind::Circus,
+            Self::Kirmes => ScreensaverKind::Kirmes,
         }
     }
 
@@ -306,6 +336,9 @@ impl ScreensaverTheme {
             Self::Dj => ActiveScreensaverScene::Dj(DjScene::seeded(seed_ms)),
             Self::Midnight => ActiveScreensaverScene::Midnight(MidnightScene::seeded(seed_ms)),
             Self::Ukulele => ActiveScreensaverScene::Ukulele(UkuleleScene::seeded(seed_ms)),
+            Self::Tokyo => ActiveScreensaverScene::Tokyo(TokyoScene::seeded(seed_ms)),
+            Self::Circus => ActiveScreensaverScene::Circus(CircusScene::seeded(seed_ms)),
+            Self::Kirmes => ActiveScreensaverScene::Kirmes(KirmesScene::seeded(seed_ms)),
         }
     }
 }
@@ -399,6 +432,9 @@ pub(crate) enum ActiveScreensaverScene {
     Dj(DjScene),
     Midnight(MidnightScene),
     Ukulele(UkuleleScene),
+    Tokyo(TokyoScene),
+    Circus(CircusScene),
+    Kirmes(KirmesScene),
 }
 
 impl ActiveScreensaverScene {
@@ -409,6 +445,9 @@ impl ActiveScreensaverScene {
             Self::Dj(_) => ScreensaverTheme::Dj,
             Self::Midnight(_) => ScreensaverTheme::Midnight,
             Self::Ukulele(_) => ScreensaverTheme::Ukulele,
+            Self::Tokyo(_) => ScreensaverTheme::Tokyo,
+            Self::Circus(_) => ScreensaverTheme::Circus,
+            Self::Kirmes(_) => ScreensaverTheme::Kirmes,
         }
     }
 
@@ -419,6 +458,9 @@ impl ActiveScreensaverScene {
             Self::Dj(dj) => dj.frame(),
             Self::Midnight(midnight) => midnight.frame(),
             Self::Ukulele(ukulele) => ukulele.frame(),
+            Self::Tokyo(tokyo) => tokyo.frame(),
+            Self::Circus(circus) => circus.frame(),
+            Self::Kirmes(kirmes) => kirmes.frame(),
         }
     }
 
@@ -429,6 +471,9 @@ impl ActiveScreensaverScene {
             Self::Dj(dj) => dj.step(),
             Self::Midnight(midnight) => midnight.step(),
             Self::Ukulele(ukulele) => ukulele.step(),
+            Self::Tokyo(tokyo) => tokyo.step(),
+            Self::Circus(circus) => circus.step(),
+            Self::Kirmes(kirmes) => kirmes.step(),
         }
     }
 }
@@ -565,6 +610,9 @@ impl ArcadeScreensaver {
             ScreensaverKind::Dj => ScreensaverTheme::Dj,
             ScreensaverKind::Midnight => ScreensaverTheme::Midnight,
             ScreensaverKind::Ukulele => ScreensaverTheme::Ukulele,
+            ScreensaverKind::Circus => ScreensaverTheme::Circus,
+            ScreensaverKind::Tokyo => ScreensaverTheme::Tokyo,
+            ScreensaverKind::Kirmes => ScreensaverTheme::Kirmes,
         };
         self.mode = Mode::Active {
             last_frame_ms: anchor_ms,
@@ -605,6 +653,9 @@ impl AudioSource for ArcadeScreensaver {
             ActiveScreensaverScene::Dj(dj) => dj.mix_stereo_i16(out),
             ActiveScreensaverScene::Midnight(midnight) => midnight.mix_stereo_i16(out),
             ActiveScreensaverScene::Ukulele(ukulele) => ukulele.mix_stereo_i16(out),
+            ActiveScreensaverScene::Circus(circus) => circus.mix_stereo_i16(out),
+            ActiveScreensaverScene::Tokyo(tokyo) => tokyo.mix_stereo_i16(out),
+            ActiveScreensaverScene::Kirmes(kirmes) => kirmes.mix_stereo_i16(out),
         }
     }
 }
@@ -691,12 +742,45 @@ mod tests {
     }
 
     #[test]
+    fn selecting_tokyo_kind_activates_tokyo_scene_on_idle_timeout() {
+        let mut saver = ArcadeScreensaver::new();
+        saver.set_kind(ScreensaverKind::Tokyo);
+        assert_eq!(saver.kind(), ScreensaverKind::Tokyo);
+        assert_eq!(saver.active_scene_kind(), None);
+        assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
+        assert_eq!(saver.tick(SCREENSAVER_IDLE_MS), ScreensaverTick::Activated);
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Tokyo));
+    }
+
+    #[test]
+    fn selecting_circus_kind_activates_circus_scene_on_idle_timeout() {
+        let mut saver = ArcadeScreensaver::new();
+        saver.set_kind(ScreensaverKind::Circus);
+        assert_eq!(saver.kind(), ScreensaverKind::Circus);
+        assert_eq!(saver.active_scene_kind(), None);
+        assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
+        assert_eq!(saver.tick(SCREENSAVER_IDLE_MS), ScreensaverTick::Activated);
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Circus));
+    }
+
+    #[test]
+    fn selecting_kirmes_kind_activates_kirmes_scene_on_idle_timeout() {
+        let mut saver = ArcadeScreensaver::new();
+        saver.set_kind(ScreensaverKind::Kirmes);
+        assert_eq!(saver.kind(), ScreensaverKind::Kirmes);
+        assert_eq!(saver.active_scene_kind(), None);
+        assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
+        assert_eq!(saver.tick(SCREENSAVER_IDLE_MS), ScreensaverTick::Activated);
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Kirmes));
+    }
+
+    #[test]
     fn auto_mode_rotates_across_all_themes_while_running_and_across_activations() {
         let mut saver = ArcadeScreensaver::new();
         assert_eq!(saver.kind(), ScreensaverKind::Auto);
         assert_eq!(saver.active_scene_kind(), None);
 
-        // First activation starts on Disco, then rotates Miami -> Dj -> Midnight -> Ukulele -> Disco.
+        // First activation starts on Disco, then rotates Miami -> Dj -> Midnight -> Ukulele -> Tokyo -> Circus -> Disco.
         assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
         let mut now = SCREENSAVER_IDLE_MS;
         assert_eq!(saver.tick(now), ScreensaverTick::Activated);
@@ -725,6 +809,24 @@ mod tests {
             assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
         }
         assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Ukulele));
+
+        for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+            now += SCREENSAVER_FRAME_MS;
+            assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
+        }
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Tokyo));
+
+        for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+            now += SCREENSAVER_FRAME_MS;
+            assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
+        }
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Circus));
+
+        for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+            now += SCREENSAVER_FRAME_MS;
+            assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
+        }
+        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Kirmes));
 
         for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
             now += SCREENSAVER_FRAME_MS;

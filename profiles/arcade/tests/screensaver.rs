@@ -367,6 +367,129 @@ fn miami_sunset_screensaver_selectable_in_menu_animates_hair_action_and_plays_re
 }
 
 #[test]
+fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> KIRMES).
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Kirmes);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_kirmes_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_auto_crc, menu_kirmes_crc,
+        "cycling to KIRMES in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Kirmes Funfair screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Kirmes)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 27_000u64;
+    let mut kirmes_colors = BTreeSet::new();
+    let mut rides_hashes = BTreeSet::new();
+    let mut midway_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..80u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 4 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    kirmes_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Upper fairground rides region (Ferris wheel, carousel, drop tower, spotlights).
+            let (rides_hash, rides_lit) =
+                region_stats(&session, w, h, Rect::new(24, 36, 592, 180));
+            assert!(
+                rides_lit > 12_000,
+                "illuminated Ferris wheel, carousel, and drop tower must be richly rendered"
+            );
+            rides_hashes.insert(rides_hash);
+
+            // Midway stalls, grill steam, and strolling visitors region.
+            let (midway_hash, midway_lit) =
+                region_stats(&session, w, h, Rect::new(20, 220, 600, 132));
+            assert!(
+                midway_lit > 12_000,
+                "Kirmes midway stalls and cobblestone promenade must be clearly rendered"
+            );
+            midway_hashes.insert(midway_hash);
+        }
+    }
+
+    assert!(
+        kirmes_colors.len() >= 14,
+        "Kirmes Funfair scene must render rich neon/fairground colors (saw {})",
+        kirmes_colors.len()
+    );
+    assert!(
+        rides_hashes.len() >= 6,
+        "Ferris wheel, carousel horses, drop tower, and spotlights must animate smoothly"
+    );
+    assert!(
+        midway_hashes.len() >= 6,
+        "Kirmes midway stalls, grill steam, and strolling visitors must animate smoothly"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Kirmes fairground organ audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Kirmes audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
 fn auto_screensaver_mode_rotates_across_all_themes() {
     let mut session = ConsoleSession::new();
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
@@ -419,6 +542,36 @@ fn auto_screensaver_mode_rotates_across_all_themes() {
     assert_eq!(
         session.active_screensaver_scene(),
         Some(ScreensaverKind::Ukulele)
+    );
+
+    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Tokyo.
+    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+    }
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Tokyo)
+    );
+
+    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Circus.
+    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+    }
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Circus)
+    );
+
+    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Kirmes.
+    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+    }
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Kirmes)
     );
 
     // And wraps cleanly back to Disco.
@@ -543,6 +696,129 @@ fn dj_party_screensaver_selectable_in_menu_animates_dj_crowd_and_plays_party_son
     );
 
     // Muting console master volume silences DJ party audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> KIRMES).
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Kirmes);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_kirmes_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_auto_crc, menu_kirmes_crc,
+        "cycling to KIRMES in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Kirmes Funfair screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Kirmes)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 27_000u64;
+    let mut kirmes_colors = BTreeSet::new();
+    let mut rides_hashes = BTreeSet::new();
+    let mut midway_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..80u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 4 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    kirmes_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Upper fairground rides region (Ferris wheel, carousel, drop tower, spotlights).
+            let (rides_hash, rides_lit) =
+                region_stats(&session, w, h, Rect::new(24, 36, 592, 180));
+            assert!(
+                rides_lit > 12_000,
+                "illuminated Ferris wheel, carousel, and drop tower must be richly rendered"
+            );
+            rides_hashes.insert(rides_hash);
+
+            // Midway stalls, grill steam, and strolling visitors region.
+            let (midway_hash, midway_lit) =
+                region_stats(&session, w, h, Rect::new(20, 220, 600, 132));
+            assert!(
+                midway_lit > 12_000,
+                "Kirmes midway stalls and cobblestone promenade must be clearly rendered"
+            );
+            midway_hashes.insert(midway_hash);
+        }
+    }
+
+    assert!(
+        kirmes_colors.len() >= 14,
+        "Kirmes Funfair scene must render rich neon/fairground colors (saw {})",
+        kirmes_colors.len()
+    );
+    assert!(
+        rides_hashes.len() >= 6,
+        "Ferris wheel, carousel horses, drop tower, and spotlights must animate smoothly"
+    );
+    assert!(
+        midway_hashes.len() >= 6,
+        "Kirmes midway stalls, grill steam, and strolling visitors must animate smoothly"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Kirmes fairground organ audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Kirmes audio cleanly.
     session.restore_audio_volume(AudioVolume::MUTED);
     let mut muted = [[1i16, -1i16]; 64];
     session.mix_stereo_i16(&mut muted);
@@ -686,6 +962,129 @@ fn ukulele_beach_screensaver_selectable_in_menu_animates_plump_player_and_plays_
 }
 
 #[test]
+fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> KIRMES).
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Kirmes);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_kirmes_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_auto_crc, menu_kirmes_crc,
+        "cycling to KIRMES in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Kirmes Funfair screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Kirmes)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 27_000u64;
+    let mut kirmes_colors = BTreeSet::new();
+    let mut rides_hashes = BTreeSet::new();
+    let mut midway_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..80u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 4 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    kirmes_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Upper fairground rides region (Ferris wheel, carousel, drop tower, spotlights).
+            let (rides_hash, rides_lit) =
+                region_stats(&session, w, h, Rect::new(24, 36, 592, 180));
+            assert!(
+                rides_lit > 12_000,
+                "illuminated Ferris wheel, carousel, and drop tower must be richly rendered"
+            );
+            rides_hashes.insert(rides_hash);
+
+            // Midway stalls, grill steam, and strolling visitors region.
+            let (midway_hash, midway_lit) =
+                region_stats(&session, w, h, Rect::new(20, 220, 600, 132));
+            assert!(
+                midway_lit > 12_000,
+                "Kirmes midway stalls and cobblestone promenade must be clearly rendered"
+            );
+            midway_hashes.insert(midway_hash);
+        }
+    }
+
+    assert!(
+        kirmes_colors.len() >= 14,
+        "Kirmes Funfair scene must render rich neon/fairground colors (saw {})",
+        kirmes_colors.len()
+    );
+    assert!(
+        rides_hashes.len() >= 6,
+        "Ferris wheel, carousel horses, drop tower, and spotlights must animate smoothly"
+    );
+    assert!(
+        midway_hashes.len() >= 6,
+        "Kirmes midway stalls, grill steam, and strolling visitors must animate smoothly"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Kirmes fairground organ audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Kirmes audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
 fn midnight_party_screensaver_selectable_in_menu_renders_3d_nyc_rooftop_and_siren_audio() {
     let mut session = ConsoleSession::new();
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
@@ -796,6 +1195,630 @@ fn midnight_party_screensaver_selectable_in_menu_renders_3d_nyc_rooftop_and_sire
     );
 
     // Muting console master volume silences Midnight Party audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> KIRMES).
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Kirmes);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_kirmes_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_auto_crc, menu_kirmes_crc,
+        "cycling to KIRMES in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Kirmes Funfair screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Kirmes)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 27_000u64;
+    let mut kirmes_colors = BTreeSet::new();
+    let mut rides_hashes = BTreeSet::new();
+    let mut midway_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..80u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 4 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    kirmes_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Upper fairground rides region (Ferris wheel, carousel, drop tower, spotlights).
+            let (rides_hash, rides_lit) =
+                region_stats(&session, w, h, Rect::new(24, 36, 592, 180));
+            assert!(
+                rides_lit > 12_000,
+                "illuminated Ferris wheel, carousel, and drop tower must be richly rendered"
+            );
+            rides_hashes.insert(rides_hash);
+
+            // Midway stalls, grill steam, and strolling visitors region.
+            let (midway_hash, midway_lit) =
+                region_stats(&session, w, h, Rect::new(20, 220, 600, 132));
+            assert!(
+                midway_lit > 12_000,
+                "Kirmes midway stalls and cobblestone promenade must be clearly rendered"
+            );
+            midway_hashes.insert(midway_hash);
+        }
+    }
+
+    assert!(
+        kirmes_colors.len() >= 14,
+        "Kirmes Funfair scene must render rich neon/fairground colors (saw {})",
+        kirmes_colors.len()
+    );
+    assert!(
+        rides_hashes.len() >= 6,
+        "Ferris wheel, carousel horses, drop tower, and spotlights must animate smoothly"
+    );
+    assert!(
+        midway_hashes.len() >= 6,
+        "Kirmes midway stalls, grill steam, and strolling visitors must animate smoothly"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Kirmes fairground organ audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Kirmes audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn tokyo_rain_ramen_screensaver_selectable_in_menu_animates_stall_and_plays_lofi_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle AUTO -> DISCO -> MIAMI -> DJ -> MIDNIGHT -> UKULELE -> TOKYO.
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Disco);
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Miami);
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Dj);
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Midnight);
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Ukulele);
+    let (menu_ukulele_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Tokyo);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_tokyo_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_ukulele_crc, menu_tokyo_crc,
+        "cycling to TOKYO in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Tokyo Rain & Neon Ramen Stand screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Tokyo)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 21_000u64;
+    let mut scene_colors = BTreeSet::new();
+    let mut stall_hashes = BTreeSet::new();
+    let mut alley_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..80u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 4 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    scene_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Center wooden ramen yatai stall, chef, lanterns, and rising steam (virtual x=80..240, y=66..148).
+            let (stall_hash, stall_lit) =
+                region_stats(&session, w, h, Rect::new(160, 132, 320, 164));
+            assert!(
+                stall_lit > 10_000,
+                "warm neon ramen stall must be clearly rendered in center foreground"
+            );
+            stall_hashes.insert(stall_hash);
+
+            // Elevated viaduct, skyline, wet neon reflections, and rain streaks region.
+            let (alley_hash, _) = region_stats(&session, w, h, Rect::new(16, 20, 608, 320));
+            alley_hashes.insert(alley_hash);
+        }
+    }
+
+    assert!(
+        scene_colors.len() >= 14,
+        "Tokyo Rain & Neon Ramen Stand must render rich neon & warm lantern palette (saw {})",
+        scene_colors.len()
+    );
+    assert!(
+        stall_hashes.len() >= 6,
+        "ramen chef, swaying lanterns, noren curtains, and rising steam must animate smoothly"
+    );
+    assert!(
+        alley_hashes.len() >= 6,
+        "Tokyo rain streaks, elevated train, wet neon reflections, and puddle ripples must animate"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Tokyo Lo-Fi Rhodes & rain audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Tokyo audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> KIRMES).
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Kirmes);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_kirmes_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_auto_crc, menu_kirmes_crc,
+        "cycling to KIRMES in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Kirmes Funfair screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Kirmes)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 27_000u64;
+    let mut kirmes_colors = BTreeSet::new();
+    let mut rides_hashes = BTreeSet::new();
+    let mut midway_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..80u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 4 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    kirmes_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Upper fairground rides region (Ferris wheel, carousel, drop tower, spotlights).
+            let (rides_hash, rides_lit) =
+                region_stats(&session, w, h, Rect::new(24, 36, 592, 180));
+            assert!(
+                rides_lit > 12_000,
+                "illuminated Ferris wheel, carousel, and drop tower must be richly rendered"
+            );
+            rides_hashes.insert(rides_hash);
+
+            // Midway stalls, grill steam, and strolling visitors region.
+            let (midway_hash, midway_lit) =
+                region_stats(&session, w, h, Rect::new(20, 220, 600, 132));
+            assert!(
+                midway_lit > 12_000,
+                "Kirmes midway stalls and cobblestone promenade must be clearly rendered"
+            );
+            midway_hashes.insert(midway_hash);
+        }
+    }
+
+    assert!(
+        kirmes_colors.len() >= 14,
+        "Kirmes Funfair scene must render rich neon/fairground colors (saw {})",
+        kirmes_colors.len()
+    );
+    assert!(
+        rides_hashes.len() >= 6,
+        "Ferris wheel, carousel horses, drop tower, and spotlights must animate smoothly"
+    );
+    assert!(
+        midway_hashes.len() >= 6,
+        "Kirmes midway stalls, grill steam, and strolling visitors must animate smoothly"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Kirmes fairground organ audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Kirmes audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn circus_screensaver_selectable_in_menu_renders_manege_cheering_crowd_and_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle AUTO -> ... -> TOKYO -> CIRCUS.
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    for _ in 0..6 {
+        assert!(tap(&mut session, PAD_RIGHT));
+    }
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Tokyo);
+    let (menu_tokyo_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Circus);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_circus_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_tokyo_crc, menu_circus_crc,
+        "cycling to CIRCUS in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Big-Top Circus screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Circus)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 21_000u64;
+    let mut circus_colors = BTreeSet::new();
+    let mut crowd_hashes = BTreeSet::new();
+    let mut manege_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..80u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 4 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    circus_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Tiered amphitheater grandstands & cheering spectators region (virtual y=56..112).
+            let (crowd_hash, crowd_lit) =
+                region_stats(&session, w, h, Rect::new(20, 112, 600, 112));
+            assert!(
+                crowd_lit > 10_000,
+                "tiered grandstands and enthusiastic spectators must be richly rendered"
+            );
+            crowd_hashes.insert(crowd_hash);
+
+            // Oval sawdust circus ring (Manege) & performers region (virtual y=108..178).
+            let (manege_hash, manege_lit) =
+                region_stats(&session, w, h, Rect::new(24, 216, 592, 140));
+            assert!(
+                manege_lit > 15_000,
+                "oval sawdust circus Manege and ring performers must be clearly rendered"
+            );
+            manege_hashes.insert(manege_hash);
+        }
+    }
+
+    assert!(
+        circus_colors.len() >= 14,
+        "Big-Top Circus scene must render rich festive red/ivory/gold/crowd colors (saw {})",
+        circus_colors.len()
+    );
+    assert!(
+        crowd_hashes.len() >= 6,
+        "cheering spectators, La-Ola wave, balloons, and cheer bursts must animate smoothly"
+    );
+    assert!(
+        manege_hashes.len() >= 6,
+        "Manege spotlights, Ringmaster, and rotating circus acts must animate smoothly"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Circus calliope march & crowd applause audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Circus audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> KIRMES).
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Kirmes);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_kirmes_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_auto_crc, menu_kirmes_crc,
+        "cycling to KIRMES in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Kirmes Funfair screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Kirmes)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 27_000u64;
+    let mut kirmes_colors = BTreeSet::new();
+    let mut rides_hashes = BTreeSet::new();
+    let mut midway_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..80u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 4 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    kirmes_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Upper fairground rides region (Ferris wheel, carousel, drop tower, spotlights).
+            let (rides_hash, rides_lit) =
+                region_stats(&session, w, h, Rect::new(24, 36, 592, 180));
+            assert!(
+                rides_lit > 12_000,
+                "illuminated Ferris wheel, carousel, and drop tower must be richly rendered"
+            );
+            rides_hashes.insert(rides_hash);
+
+            // Midway stalls, grill steam, and strolling visitors region.
+            let (midway_hash, midway_lit) =
+                region_stats(&session, w, h, Rect::new(20, 220, 600, 132));
+            assert!(
+                midway_lit > 12_000,
+                "Kirmes midway stalls and cobblestone promenade must be clearly rendered"
+            );
+            midway_hashes.insert(midway_hash);
+        }
+    }
+
+    assert!(
+        kirmes_colors.len() >= 14,
+        "Kirmes Funfair scene must render rich neon/fairground colors (saw {})",
+        kirmes_colors.len()
+    );
+    assert!(
+        rides_hashes.len() >= 6,
+        "Ferris wheel, carousel horses, drop tower, and spotlights must animate smoothly"
+    );
+    assert!(
+        midway_hashes.len() >= 6,
+        "Kirmes midway stalls, grill steam, and strolling visitors must animate smoothly"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Kirmes fairground organ audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Kirmes audio cleanly.
     session.restore_audio_volume(AudioVolume::MUTED);
     let mut muted = [[1i16, -1i16]; 64];
     session.mix_stereo_i16(&mut muted);
