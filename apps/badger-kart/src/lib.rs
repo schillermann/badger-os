@@ -42,7 +42,9 @@ pub use ui::{BadgerKartStrings, BadgerKartUi};
 #[cfg(test)]
 mod tests {
     use badger_abi::{AudioSource, LanguageTag};
-    use badger_compositor::{AppInput, ArcadeGame, Color, GamepadState, MediaSurfaceSource};
+    use badger_compositor::{
+        AppInput, ArcadeGame, Color, GameHudLayout, GamepadState, MediaSurfaceSource, Rect,
+    };
 
     use super::*;
 
@@ -159,5 +161,24 @@ mod tests {
             pcm.iter().any(|&[l, r]| l != 0 || r != 0),
             "engine + racing synth must emit audible PCM"
         );
+    }
+
+    #[test]
+    fn hud_omits_sidebar_and_fills_full_widescreen_viewport() {
+        let session = BadgerKartSession::new();
+        let hud = session
+            .game_hud(BADGER_KART_SURFACE_ID)
+            .expect("Badger Kart must publish a GameHud");
+        assert!(
+            hud.standings().is_none(),
+            "Badger Kart must not reserve a right-hand standings sidebar"
+        );
+        for (w, h) in [(640, 360), (1280, 720), (1920, 1080)] {
+            let screen = Rect::new(0, 0, w, h);
+            let layout =
+                GameHudLayout::compute_for_hud(screen, SURFACE_WIDTH, SURFACE_HEIGHT, &hud);
+            assert_eq!(layout.play_rect(), screen);
+            assert_eq!(layout.frame_rect(), screen);
+        }
     }
 }

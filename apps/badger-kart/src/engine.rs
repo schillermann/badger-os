@@ -16,7 +16,7 @@ use crate::math::{LcgRng, POS_SHIFT};
 use crate::mode7::{RaceScene, BADGER_KART_SURFACE_ID};
 use crate::sound::{BadgerKartSynth, KartSfx};
 use crate::track::{TrackId, TrackMap, MAX_ITEM_BOXES};
-use crate::ui::{build_game_hud, BadgerKartUi};
+use crate::ui::BadgerKartUi;
 
 /// Simulation step interval in milliseconds (~30 Hz fixed timestep).
 pub const STEP_INTERVAL_MS: u64 = 33;
@@ -748,7 +748,7 @@ impl MediaSurfaceSource for BadgerKartSession {
 
     fn game_hud(&self, surface_id: u32) -> Option<GameHud> {
         if surface_id == BADGER_KART_SURFACE_ID {
-            Some(build_game_hud(self))
+            Some(BadgerKartUi::new(self).game_hud())
         } else {
             None
         }

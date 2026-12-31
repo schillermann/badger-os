@@ -5,10 +5,11 @@ use badger_compositor::Color;
 
 use crate::math::{atan2_u8, isqrt_u32, POS_SHIFT};
 
-/// Logical surface width in pixels (16:10 SNES/Mode-7 aspect ratio).
+/// Logical surface width in pixels (16:9 widescreen Mode-7 aspect ratio).
 pub const SURFACE_WIDTH: u32 = 320;
-/// Logical surface height in pixels (divides cleanly for 2P and 2×2 4P splitscreen).
-pub const SURFACE_HEIGHT: u32 = 200;
+/// Logical surface height in pixels (16:9 fullscreen on 360p/720p/1080p; divides cleanly for
+/// 2P and 2×2 4P splitscreen).
+pub const SURFACE_HEIGHT: u32 = 180;
 
 /// Track grid width in tiles (`64 × 16 = 1024` texels).
 pub const TRACK_COLS: usize = 64;
