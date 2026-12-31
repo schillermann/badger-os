@@ -30,7 +30,11 @@ const WALL_FILL: Color = Color::rgb(13, 24, 70);
 const GATE_COLOR: Color = Color::rgb(255, 168, 214);
 const DOT_COLOR: Color = Color::rgb(255, 224, 178);
 const POWER_COLOR: Color = Color::rgb(255, 244, 196);
-const PLAYER_COLOR: Color = Color::rgb(255, 218, 10);
+const ACCENT_GOLD: Color = Color::rgb(255, 218, 10);
+const BADGER_WHITE: Color = Color::rgb(246, 248, 252);
+const BADGER_DARK: Color = Color::rgb(34, 40, 54);
+const BADGER_NOSE: Color = Color::rgb(18, 20, 28);
+const BADGER_EYE: Color = Color::rgb(255, 224, 96);
 const GAME_OVER_COLOR: Color = Color::rgb(255, 68, 68);
 const EYE_WHITE: Color = Color::rgb(250, 252, 255);
 const EYE_PUPIL: Color = Color::rgb(18, 44, 170);
@@ -53,8 +57,8 @@ fn build_game_hud(session: &BadgerMazeSession) -> GameHud {
     let mut high_metric = HudMetric::new(
         HudText::from_str_lossy(strings.hud_high_score()),
         HudText::from_u32_6(session.high_score()),
-        PLAYER_COLOR,
-        PLAYER_COLOR,
+        ACCENT_GOLD,
+        ACCENT_GOLD,
     )
     .with_dim_leading_zeros();
     if let Some(top) = session.high_scores().top_entry() {
@@ -75,9 +79,9 @@ fn build_game_hud(session: &BadgerMazeSession) -> GameHud {
         HudText::from_str_lossy(strings.hud_lives()),
         session.lives().min(MAX_LIVES),
         HUD_LABEL,
-        PLAYER_COLOR,
+        BADGER_WHITE,
     )
-    .with_icon(LifeIcon::PacWedge);
+    .with_icon(LifeIcon::Badger);
 
     let hud = GameHud::empty()
         .with_metric(score_metric)
@@ -98,7 +102,7 @@ fn build_phase_overlay(
     match session.phase() {
         GamePhase::Paused => Some(HudOverlay::Banner {
             title: HudText::from_str_lossy(strings.overlay_label(GamePhase::Paused)?),
-            accent: PLAYER_COLOR,
+            accent: ACCENT_GOLD,
         }),
         GamePhase::NameEntry => {
             let digits = HudText::from_u32_6(session.score());
@@ -112,7 +116,7 @@ fn build_phase_overlay(
                 HudText::from_str_lossy(strings.entry_hint()),
                 *entry.chars(),
                 entry.cursor() as u8,
-                PLAYER_COLOR,
+                ACCENT_GOLD,
             )))
         }
         GamePhase::GameOver => {
@@ -148,7 +152,7 @@ fn build_phase_overlay(
                 HudText::from_str_lossy(strings.restart_hint()),
                 rows,
                 GAME_OVER_COLOR,
-                PLAYER_COLOR,
+                ACCENT_GOLD,
             )))
         }
         _ => None,
@@ -340,7 +344,7 @@ impl MediaSurfaceSource for BadgerMazeSession {
                 let ax1 = (cx + 8).min(x_end as i16);
                 if (ax0 as i16) < ax1 {
                     for px in ax0..(ax1 as usize) {
-                        if let Some(c) = sample_ghost(*ghost, px as i16, py, tick, fright) {
+                        if let Some(c) = sample_bug(*ghost, px as i16, py, tick, fright) {
                             row_out[px - x0] = c;
                         }
                     }
@@ -364,7 +368,7 @@ impl BadgerMazeSession {
         let fright = FrightPalette::for_timer(self.frightened_ticks(), tick);
 
         for ghost in self.ghosts() {
-            if let Some(c) = sample_ghost(*ghost, px, py, tick, fright) {
+            if let Some(c) = sample_bug(*ghost, px, py, tick, fright) {
                 return Some(c);
             }
         }
@@ -534,31 +538,43 @@ fn sample_player(session: &BadgerMazeSession, px: i16, py: i16) -> Option<Color>
     }
 
     let dist_sq = (dx as i32) * (dx as i32) + (dy as i32) * (dy as i32);
-
     if let GamePhase::Dying { ticks_left } = session.phase() {
-        return (dist_sq <= i32::from(ticks_left.min(44))).then_some(PLAYER_COLOR);
+        return (dist_sq <= i32::from(ticks_left.min(44))).then_some(BADGER_WHITE);
     }
-    if dist_sq > 45 {
+
+    let adx = dx.abs();
+    let dir = session.player_dir();
+    let ear_dist_sq = ((adx - 5) as i32).pow(2) + ((dy + 5) as i32).pow(2);
+    let in_ear = ear_dist_sq <= 5;
+    let in_head = (dx as i32).pow(2) * 5 + (dy as i32).pow(2) * 6 <= 210;
+    if !in_head && !in_ear {
         return None;
     }
-
-    let (forward, perp) = match session.player_dir() {
-        Direction::Right => (dx, dy),
-        Direction::Left => (-dx, dy),
-        Direction::Up => (-dy, dx),
-        Direction::Down => (dy, dx),
-    };
-
-    let cycle = ((session.tick_counter() / 3) % 6) as i16;
-    let mouth = if cycle <= 3 { cycle } else { 6 - cycle };
-    if forward > 0 && perp.abs() * 3 < forward * mouth {
-        return None;
+    if in_ear && !in_head {
+        return Some(if ear_dist_sq <= 1 {
+            BADGER_DARK
+        } else {
+            BADGER_WHITE
+        });
     }
 
-    Some(PLAYER_COLOR)
+    let nose_y = 4 - (((session.tick_counter() / 4) & 1) as i16);
+    if (dx - dir.dx()).abs() <= 1 && (dy - nose_y).abs() <= 1 && dy >= 2 {
+        return Some(BADGER_NOSE);
+    }
+
+    if (2..=4).contains(&adx) && (-4..=3).contains(&dy) {
+        let eye_y = -1 + dir.dy().clamp(-1, 0);
+        if dy == eye_y && (dx == -3 + dir.dx() || dx == 3 + dir.dx()) {
+            return Some(BADGER_EYE);
+        }
+        return Some(BADGER_DARK);
+    }
+
+    Some(BADGER_WHITE)
 }
 
-fn sample_ghost(ghost: Ghost, px: i16, py: i16, tick: u32, fright: FrightPalette) -> Option<Color> {
+fn sample_bug(ghost: Ghost, px: i16, py: i16, tick: u32, fright: FrightPalette) -> Option<Color> {
     let dx = px - ghost.pos().x();
     let dy = py - ghost.pos().y();
     if dx.abs() > 7 || dy.abs() > 7 {
@@ -567,39 +583,75 @@ fn sample_ghost(ghost: Ghost, px: i16, py: i16, tick: u32, fright: FrightPalette
 
     let mode = ghost.mode();
     if mode == GhostMode::Eyes {
-        return sample_ghost_eyes(dx, dy, ghost.dir());
+        return sample_bug_eyes(dx, dy, ghost.dir());
     }
 
-    let in_body = if dy <= 0 {
-        (dx as i32) * (dx as i32) + (dy as i32) * (dy as i32) <= 44
-    } else if dy <= 4 {
-        dx.abs() <= 6
-    } else if dy <= 6 && dx.abs() <= 6 {
-        let phase = ((tick / 6) & 1) as i16;
-        let wave = (dx + 6 + phase) & 3;
-        !(dy == 6 && wave == 2)
+    let adx = dx.abs();
+    let stride = ((tick / 4) & 1) as i16;
+    let is_fright = mode == GhostMode::Frightened;
+    let base_color = if is_fright {
+        fright.body
     } else {
-        false
+        ghost.kind().color()
     };
-    if !in_body {
+    let trim = base_color.lerp(BG_COLOR, 1, 2);
+    let highlight = base_color.lerp(EYE_WHITE, 1, 3);
+
+    // Antennae above the bug's head (tucked when frightened).
+    if !is_fright {
+        if (dy == -5 && adx == 2) || (dy == -6 && adx == 3) {
+            return Some(trim);
+        }
+        if dy == -7 && adx == 4 {
+            return Some(highlight);
+        }
+    } else if dy == -5 && adx == 2 {
+        return Some(fright.face);
+    }
+
+    // Six animated scuttling legs (3 per side).
+    if adx == 6 || adx == 7 {
+        let (front_y, mid_y, back_y) = (-1 + stride, 2 - stride, 5 - stride);
+        let on_leg = (adx == 6 && (dy == front_y || dy == mid_y || dy == back_y))
+            || (adx == 7 && (dy == front_y - 1 || dy == mid_y || dy == back_y + 1));
+        if on_leg {
+            return Some(if is_fright { fright.face } else { trim });
+        }
+    }
+
+    // Rounded oval bug shell (`dx in -5..=5`, `dy in -4..=6`).
+    let cy = dy - 1;
+    let in_shell = adx <= 5
+        && (-4..=6).contains(&dy)
+        && ((dx as i32) * (dx as i32) * 6 + (cy as i32) * (cy as i32) * 5 <= 158);
+    if !in_shell {
         return None;
     }
 
-    if mode == GhostMode::Frightened {
+    if is_fright {
         if (dy == -2 || dy == -1) && (dx == -3 || dx == -2 || dx == 2 || dx == 3) {
             return Some(fright.face);
         }
         let zig = if ((dx + 4) & 1) == 0 { 2 } else { 3 };
-        if dy == zig && (-4..=4).contains(&dx) {
+        if dy == zig && (-3..=3).contains(&dx) {
             return Some(fright.face);
         }
         return Some(fright.body);
     }
 
-    sample_ghost_eyes(dx, dy, ghost.dir()).or_else(|| Some(ghost.kind().color()))
+    if let Some(eye) = sample_bug_eyes(dx, dy, ghost.dir()) {
+        return Some(eye);
+    }
+    if (dy == 0 && adx <= 4) || (dx == 0 && (0..=5).contains(&dy)) {
+        return Some(trim);
+    }
+    if (dx == -3 || dx == 2) && dy == 2 {
+        return Some(highlight);
+    }
+    Some(base_color)
 }
 
-fn sample_ghost_eyes(dx: i16, dy: i16, dir: Direction) -> Option<Color> {
+fn sample_bug_eyes(dx: i16, dy: i16, dir: Direction) -> Option<Color> {
     let look_x = dir.dx();
     let look_y = dir.dy();
 

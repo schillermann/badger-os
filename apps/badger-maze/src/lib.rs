@@ -253,14 +253,14 @@ mod tests {
     }
 
     #[test]
-    fn procedural_media_surface_renders_badger_maze_walls_and_ghosts() {
+    fn procedural_media_surface_renders_badger_maze_walls_and_bugs() {
         let game = BadgerMazeSession::new();
-        let pac = game.sample(
+        let badger = game.sample(
             BADGER_MAZE_SURFACE_ID,
             game.player_pos().x() as u32,
             game.player_pos().y() as u32,
         );
-        assert_eq!(pac, Color::rgb(255, 218, 10));
+        assert_eq!(badger, Color::rgb(246, 248, 252));
 
         let wall = game.sample(BADGER_MAZE_SURFACE_ID, 0, 0);
         assert_eq!(wall, Color::rgb(42, 104, 255));
@@ -271,8 +271,8 @@ mod tests {
         let blinky = game.ghosts()[0].pos();
         let red = game.sample(
             BADGER_MAZE_SURFACE_ID,
-            blinky.x() as u32,
-            (blinky.y() - 5) as u32,
+            (blinky.x() + 2) as u32,
+            (blinky.y() + 3) as u32,
         );
         assert_eq!(red, GhostKind::Blinky.color());
     }

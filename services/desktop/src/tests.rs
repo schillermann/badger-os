@@ -1220,7 +1220,7 @@ fn badger_maze_launches_via_intent_search_ticks_and_renders_media_surface() {
     struct ColorProbe {
         width: u32,
         height: u32,
-        yellow_pixels: u32,
+        badger_pixels: u32,
         saw_wall: bool,
         saw_dot: bool,
         saw_blinky: bool,
@@ -1231,7 +1231,7 @@ fn badger_maze_launches_via_intent_search_ticks_and_renders_media_surface() {
             Self {
                 width,
                 height,
-                yellow_pixels: 0,
+                badger_pixels: 0,
                 saw_wall: false,
                 saw_dot: false,
                 saw_blinky: false,
@@ -1252,8 +1252,8 @@ fn badger_maze_launches_via_intent_search_ticks_and_renders_media_surface() {
             if x >= self.width || y >= self.height {
                 return;
             }
-            if color == Color::rgb(255, 218, 10) {
-                self.yellow_pixels = self.yellow_pixels.saturating_add(1);
+            if color == Color::rgb(246, 248, 252) {
+                self.badger_pixels = self.badger_pixels.saturating_add(1);
             } else if color == Color::rgb(42, 104, 255) {
                 self.saw_wall = true;
             } else if color == Color::rgb(255, 224, 178) {
@@ -1316,15 +1316,12 @@ fn badger_maze_launches_via_intent_search_ticks_and_renders_media_surface() {
             );
             assert!(dirty.is_some());
             assert!(
-                probe.yellow_pixels > 50,
-                "expected Badger Maze yellow in MediaSurface"
+                probe.badger_pixels > 50,
+                "expected Badger hero white fur in MediaSurface"
             );
             assert!(probe.saw_wall, "expected neon blue walls in MediaSurface");
             assert!(probe.saw_dot, "expected pellets in MediaSurface");
-            assert!(
-                probe.saw_blinky,
-                "expected Blinky red ghost in MediaSurface"
-            );
+            assert!(probe.saw_blinky, "expected Blinky red bug in MediaSurface");
 
             // Collapsing the docked virtual keyboard expands the viewport height; Badger Maze must
             // scale up to use the full available height of the app window!
@@ -1351,10 +1348,10 @@ fn badger_maze_launches_via_intent_search_ticks_and_renders_media_surface() {
                 StatusTelemetry::without_date("12:00", false, 100),
             );
             assert!(
-                kbd_collapsed.yellow_pixels > kbd_expanded.yellow_pixels * 2,
+                kbd_collapsed.badger_pixels > kbd_expanded.badger_pixels * 2,
                 "expected collapsing virtual keyboard to scale Badger Maze up to fill full card height ({} vs {})",
-                kbd_collapsed.yellow_pixels,
-                kbd_expanded.yellow_pixels,
+                kbd_collapsed.badger_pixels,
+                kbd_expanded.badger_pixels,
             );
 
             // Cycling Text Size (`Standard` -> `Large` in System Settings `Alt+,`) continues to
@@ -1375,10 +1372,10 @@ fn badger_maze_launches_via_intent_search_ticks_and_renders_media_surface() {
                 StatusTelemetry::without_date("12:00", false, 100),
             );
             assert!(
-                large_hd.yellow_pixels > probe.yellow_pixels * 2,
+                large_hd.badger_pixels > probe.badger_pixels * 2,
                 "expected 1920x1080 Badger Maze to scale well above 1024x600 ({} vs {})",
-                large_hd.yellow_pixels,
-                probe.yellow_pixels,
+                large_hd.badger_pixels,
+                probe.badger_pixels,
             );
 
             // Active Badger Maze emits live 48 kHz stereo PCM through GatedDesktop's AudioSource!

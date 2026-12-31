@@ -45,7 +45,7 @@ impl GameId {
                 self,
                 "BADGER MAZE",
                 "ARCADE  ·  1 PLAYER",
-                "EAT EVERY PELLET AND OUTSMART THE GHOSTS",
+                "EAT EVERY PELLET AND OUTSMART THE BUGS",
                 Color::rgb(0xFF, 0xD2, 0x1E),
                 BADGER_MAZE_COVER_ID,
                 BADGER_MAZE_SURFACE_ID,
@@ -71,7 +71,7 @@ impl GameId {
     pub const fn screenshot_caption(self, slot: usize) -> &'static str {
         match (self, slot) {
             (Self::BadgerMaze, 0) => "MAZE START",
-            (Self::BadgerMaze, 1) => "GHOST CHASE",
+            (Self::BadgerMaze, 1) => "BUG CHASE",
             (Self::BadgerMaze, _) => "POWER-PELLET",
             (Self::BomberBadger, 0) => "ARENA START",
             (Self::BomberBadger, 1) => "DROP BOMBS",
@@ -362,32 +362,20 @@ fn sample_badger_maze_cover(x: u32, y: u32) -> Color {
         }
     }
 
-    // Large iconic Badger Maze hero on the left (center 56, 58, radius 26) chomping right.
-    let hero_cx = 56i32;
-    let hero_cy = 58i32;
-    let dx = x as i32 - hero_cx;
-    let dy = y as i32 - hero_cy;
-    let dist2 = dx * dx + dy * dy;
-    if dist2 <= 26 * 26 {
-        let in_mouth = dx > 2 && dy.abs() * 10 < dx * 7;
-        if !in_mouth {
-            color = if dist2 > 23 * 23 {
-                Color::rgb(0xE8, 0xA8, 0x00)
-            } else {
-                Color::rgb(0xFF, 0xDC, 0x16)
-            };
-        }
+    // Large iconic Badger hero on the left (center 56, 58) facing the pellets and bugs.
+    if let Some(c) = sample_cover_badger(x as i32 - 56, y as i32 - 58) {
+        color = c;
     }
 
-    // Four colorful maze ghosts lined up on the right.
-    let ghosts: [(i32, i32, Color); 4] = [
+    // Four colorful pixel bugs lined up on the right.
+    let bugs: [(i32, i32, Color); 4] = [
         (150, 56, Color::rgb(0xFF, 0x2A, 0x2A)),
         (174, 62, Color::rgb(0xFF, 0x8A, 0xC8)),
         (198, 56, Color::rgb(0x28, 0xE2, 0xF8)),
         (220, 62, Color::rgb(0xFF, 0x9C, 0x24)),
     ];
-    for (gx, gy, body) in ghosts {
-        if let Some(c) = sample_cover_ghost(x as i32 - gx, y as i32 - gy, body) {
+    for (bx, by, body) in bugs {
+        if let Some(c) = sample_cover_bug(x as i32 - bx, y as i32 - by, body) {
             color = c;
         }
     }
@@ -408,26 +396,108 @@ fn sample_badger_maze_cover(x: u32, y: u32) -> Color {
     color
 }
 
-fn sample_cover_ghost(dx: i32, dy: i32, body: Color) -> Option<Color> {
-    if dx.abs() > 10 || !(-11..=11).contains(&dy) {
+fn sample_cover_badger(dx: i32, dy: i32) -> Option<Color> {
+    let adx = dx.abs();
+    // Rounded badger ears with dark inner hollows and white tips.
+    let ear_dx = adx - 19;
+    let ear_dy = dy + 20;
+    let ear_dist2 = ear_dx * ear_dx + ear_dy * ear_dy;
+    let in_ear = ear_dist2 <= 9 * 9;
+
+    // Wide oval badger head.
+    let in_head = dx * dx * 5 + dy * dy * 6 <= 26 * 26 * 5;
+    if !in_head && !in_ear {
         return None;
     }
-    let in_dome = dy <= 0 && (dx * dx + dy * dy <= 100);
-    let in_skirt = dy > 0 && dy <= 10 && dx.abs() <= 10 && !(dy > 8 && ((dx + 10) / 4) % 2 == 1);
-    if !in_dome && !in_skirt {
+    if in_ear && !in_head {
+        return Some(if ear_dist2 <= 5 * 5 {
+            Color::rgb(0x24, 0x2A, 0x38)
+        } else {
+            Color::rgb(0xF6, 0xF8, 0xFC)
+        });
+    }
+
+    // Cute dark snout & nose at the bottom center.
+    let nose_dx = dx - 2;
+    let nose_dy = dy - 14;
+    if nose_dx * nose_dx + nose_dy * nose_dy <= 6 * 6 {
+        if nose_dx == -1 && nose_dy == -2 {
+            return Some(Color::rgb(0xB4, 0xBE, 0xCE));
+        }
+        return Some(Color::rgb(0x12, 0x16, 0x20));
+    }
+
+    // Iconic dark charcoal vertical eye-mask stripes flanking the white center blaze.
+    let in_stripe = (6..=16).contains(&adx) && (-15..=12).contains(&dy);
+    if in_stripe {
+        for ex in [-11i32, 11i32] {
+            let edx = dx - ex;
+            let edy = dy + 3;
+            if edx * edx + edy * edy <= 14 {
+                let pdx = dx - (ex + 2);
+                if pdx * pdx + edy * edy <= 3 {
+                    return Some(Color::rgb(0x12, 0x18, 0x28));
+                }
+                return Some(Color::rgb(0xFF, 0xE0, 0x58));
+            }
+        }
+        return Some(Color::rgb(0x24, 0x2A, 0x38));
+    }
+
+    // Subtle silver-grey fur shading along the outer chin/head rim.
+    if dx * dx * 5 + dy * dy * 6 > 23 * 23 * 5 {
+        return Some(Color::rgb(0xB8, 0xC4, 0xD6));
+    }
+    Some(Color::rgb(0xF6, 0xF8, 0xFC))
+}
+
+fn sample_cover_bug(dx: i32, dy: i32, body: Color) -> Option<Color> {
+    if dx.abs() > 12 || !(-13..=11).contains(&dy) {
         return None;
     }
-    // Two white eyes with blue pupils looking left toward Badger Maze.
+    let adx = dx.abs();
+    let trim = body.lerp(Color::rgb(0x06, 0x0A, 0x20), 1, 2);
+    let glow = body.lerp(Color::rgb(0xFF, 0xFF, 0xFF), 1, 3);
+
+    // Pair of antennae with glowing tips above the bug's head.
+    if (-11..=-8).contains(&dy) && adx == -dy - 5 {
+        return Some(trim);
+    }
+    if (-13..=-12).contains(&dy) && (6..=7).contains(&adx) {
+        return Some(glow);
+    }
+
+    // Six pixel bug legs (3 per side).
+    if (10..=12).contains(&adx) && (dy == -2 || dy == 3 || dy == 8) {
+        return Some(trim);
+    }
+
+    // Rounded oval bug shell (`adx <= 9`, `dy in -8..=10`).
+    let cy = dy - 1;
+    let in_shell = adx <= 9 && (-8..=10).contains(&dy) && (dx * dx * 6 + cy * cy * 5 <= 480);
+    if !in_shell {
+        return None;
+    }
+
+    // Two white eyes with blue pupils looking left toward the Badger.
     for ex in [-4i32, 4i32] {
         let edx = dx - ex;
-        let edy = dy + 2;
-        if edx * edx + edy * edy <= 9 {
+        let edy = dy + 3;
+        if edx * edx + edy * edy <= 8 {
             let pdx = dx - (ex - 1);
             if pdx * pdx + edy * edy <= 2 {
                 return Some(Color::rgb(0x12, 0x2C, 0xA8));
             }
             return Some(Color::rgb(0xF8, 0xFA, 0xFF));
         }
+    }
+
+    // Collar divider, center wing-case seam, and glossy shell shine.
+    if (dy == 0 && adx <= 8) || (dx == 0 && (0..=9).contains(&dy)) {
+        return Some(trim);
+    }
+    if (dx == -4 || dx == 4) && dy == 4 {
+        return Some(glow);
     }
     Some(body)
 }

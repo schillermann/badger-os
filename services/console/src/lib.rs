@@ -219,10 +219,10 @@ mod tests {
         );
         assert_eq!(
             session.selected_metadata().tagline(),
-            "EAT EVERY PELLET AND OUTSMART THE GHOSTS"
+            "EAT EVERY PELLET AND OUTSMART THE BUGS"
         );
         assert_eq!(GameId::BadgerMaze.screenshot_caption(0), "MAZE START");
-        assert_eq!(GameId::BadgerMaze.screenshot_caption(1), "GHOST CHASE");
+        assert_eq!(GameId::BadgerMaze.screenshot_caption(1), "BUG CHASE");
         assert_eq!(
             GameId::BomberBadger.metadata().subtitle(),
             "ACTION  ·  1-4 PLAYERS"

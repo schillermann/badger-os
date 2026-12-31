@@ -245,6 +245,8 @@ pub enum LifeIcon {
     Disc,
     /// Classic arcade wedge-mouth icon.
     PacWedge,
+    /// Striped Badger head icon (ears, white blaze, dark eye-mask stripes, nose).
+    Badger,
 }
 
 /// Immutable lives-icon column placed at the right edge of the top HUD bar.
@@ -1009,6 +1011,10 @@ fn paint_life_icon<F: Framebuffer>(
     icon: LifeIcon,
     color: Color,
 ) {
+    if matches!(icon, LifeIcon::Badger) {
+        paint_badger_life_icon(fb, cx, cy, radius, color);
+        return;
+    }
     let r_sq = radius * radius + radius;
     for dy in -radius..=radius {
         let py = cy + dy;
@@ -1024,6 +1030,56 @@ fn paint_life_icon<F: Framebuffer>(
             if dx * dx + dy * dy <= r_sq && !mouth {
                 fb.put_pixel(px as u32, py as u32, color);
             }
+        }
+    }
+}
+
+fn paint_badger_life_icon<F: Framebuffer>(
+    fb: &mut F,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    fur_white: Color,
+) {
+    let stripe_dark = Color::rgb(34, 40, 54);
+    let nose_dark = Color::rgb(18, 20, 28);
+    let r = radius.max(3);
+    let ear_x = (r * 7) / 10;
+    let ear_y = -(r * 7) / 10;
+    let ear_r = (r / 3).max(1);
+    let ear_r_sq = ear_r * ear_r + ear_r;
+    let r_sq = r * r + r;
+
+    for dy in -(r + ear_r)..=r {
+        let py = cy + dy;
+        if py < 0 {
+            continue;
+        }
+        for dx in -r..=r {
+            let px = cx + dx;
+            if px < 0 {
+                continue;
+            }
+            let adx = dx.abs();
+            let in_ear = (adx - ear_x) * (adx - ear_x) + (dy - ear_y) * (dy - ear_y) <= ear_r_sq;
+            let in_head = dx * dx + dy * dy <= r_sq;
+            if !in_head && !in_ear {
+                continue;
+            }
+            let in_stripe = in_head
+                && adx * 5 >= r
+                && adx * 10 <= r * 7
+                && dy >= -(r * 6) / 10
+                && dy <= (r * 4) / 10;
+            let is_nose = in_head && adx <= (r / 4).max(1) && dy >= (r * 5) / 10;
+            let pixel = if is_nose {
+                nose_dark
+            } else if in_stripe {
+                stripe_dark
+            } else {
+                fur_white
+            };
+            fb.put_pixel(px as u32, py as u32, pixel);
         }
     }
 }
