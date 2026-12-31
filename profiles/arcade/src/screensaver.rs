@@ -13,7 +13,7 @@ use crate::screensaver_audio::{DiscoAudioSynth, StereoPan, DISCO_TRACK_COUNT};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreensaverKind {
     /// Rotates automatically across Disco, Miami, and Dj every [`SCREENSAVER_ALTERNATE_FRAMES`]
-    /// frames (~30 s) and across consecutive activations.
+    /// frames (3 minutes) and across consecutive activations.
     #[default]
     Auto,
     /// Retro 70s/80s disco dancers, spinning mirror ball, and New Year's Eve fireworks.
@@ -66,9 +66,9 @@ pub const SCREENSAVER_IDLE_MS: u64 = 5 * 60 * 1_000;
 /// Animation frame period (`50 ms` = 20 FPS) while the screensaver is active.
 pub const SCREENSAVER_FRAME_MS: u64 = 50;
 
-/// Number of animation frames (`600` frames = 30 seconds at 20 FPS) before [`ScreensaverKind::Auto`]
-/// switches automatically between Disco and Miami.
-pub const SCREENSAVER_ALTERNATE_FRAMES: u32 = 600;
+/// Number of animation frames (`3_600` frames = 3 minutes at 20 FPS) before [`ScreensaverKind::Auto`]
+/// switches automatically across Disco, Miami, and Dj.
+pub const SCREENSAVER_ALTERNATE_FRAMES: u32 = 3 * 60 * 20;
 
 /// Logical 16:9 retro pixel-art width of the screensaver scene.
 pub(crate) const VIRTUAL_WIDTH: u32 = 320;
@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(saver.kind(), ScreensaverKind::Auto);
         assert_eq!(saver.active_scene_kind(), None);
 
-        // First activation starts on Disco, then rotates Miami -> Dj -> Disco every ~30 s.
+        // First activation starts on Disco, then rotates Miami -> Dj -> Disco every 3 minutes.
         assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
         let mut now = SCREENSAVER_IDLE_MS;
         assert_eq!(saver.tick(now), ScreensaverTick::Activated);

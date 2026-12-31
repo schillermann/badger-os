@@ -382,7 +382,7 @@ fn auto_screensaver_mode_rotates_across_disco_miami_and_dj() {
         Some(ScreensaverKind::Disco)
     );
 
-    // After SCREENSAVER_ALTERNATE_FRAMES (~30 s), Auto switches seamlessly to Miami.
+    // After SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Miami.
     for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
         now += SCREENSAVER_FRAME_MS;
         assert!(session.tick(now));
@@ -392,7 +392,7 @@ fn auto_screensaver_mode_rotates_across_disco_miami_and_dj() {
         Some(ScreensaverKind::Miami)
     );
 
-    // After another SCREENSAVER_ALTERNATE_FRAMES (~30 s), Auto switches seamlessly to Dj.
+    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Dj.
     for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
         now += SCREENSAVER_FRAME_MS;
         assert!(session.tick(now));
