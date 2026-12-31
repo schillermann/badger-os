@@ -3,12 +3,13 @@
 //! sweeping Art-Deco searchlights, iconic Empire State & Chrysler skyline with traveling
 //! street-level emergency light reflections below, 3D perspective skyscraper rooftop terrace
 //! with Art-Deco marble floor & stone balustrades, champagne bar, live jazz saxophonist,
-//! and animated high-society guests in tuxedos and evening gowns.
+//! animated high-society guests and dancing couples in tuxedos and evening gowns, and an
+//! occasional silverback gorilla strolling across the rooftop.
 
 use badger_compositor::{Color, Framebuffer};
 
 use crate::midnight_audio::EmergencyVehicle;
-use crate::midnight_screensaver::{EmergencyPass, MidnightScene};
+use crate::midnight_screensaver::{EmergencyPass, GorillaPose, GorillaVisit, MidnightScene};
 use crate::screensaver::VIRTUAL_WIDTH;
 
 use super::screensaver::{scale_color, PixelCanvas};
@@ -511,6 +512,161 @@ const GUESTS: [PartyGuest; 8] = [
     },
 ];
 
+/// High-society ballroom / jazz-swing dancing couple gliding across the rooftop marble floor.
+#[derive(Clone, Copy)]
+struct DancingCouple {
+    center_x: i32,
+    feet_y: i32,
+    phase: u32,
+    leader_skin: Color,
+    leader_hair: Color,
+    leader_jacket: Color,
+    leader_bowtie: Color,
+    partner_skin: Color,
+    partner_hair: Color,
+    partner_gown: Color,
+    partner_accent: Color,
+}
+
+impl DancingCouple {
+    fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>, frame: u32) {
+        let t = frame + self.phase * 13;
+        let glide = WAVE_16[((t / 6) as usize) % 16] * 2;
+        let beat = (t / 5) % 4;
+        let bob = match beat {
+            1 | 3 => -1,
+            _ => 0,
+        };
+        let step = match beat {
+            0 => -1,
+            2 => 1,
+            _ => 0,
+        };
+        let twirling = (t % 64) < 16;
+        let sep = if twirling { 7 } else { 5 };
+
+        let cx = self.center_x + glide;
+        let fy = self.feet_y;
+        let lx = cx - sep;
+        let px = cx + sep;
+        let shoe = Color::rgb(0x0E, 0x10, 0x18);
+
+        // Subtle floor shadow beneath the dancing couple.
+        canvas.rect(cx - 12, fy - 1, 24, 2, Color::rgb(0x0C, 0x0E, 0x18));
+
+        // Leader in tuxedo.
+        let l_head_y = fy - 24 + bob;
+        canvas.rect(lx - 2, l_head_y - 2, 5, 2, self.leader_hair);
+        canvas.rect(lx - 2, l_head_y, 5, 4, self.leader_skin);
+        canvas.rect(lx - 4, l_head_y + 4, 8, 9, self.leader_jacket);
+        canvas.rect(lx - 1, l_head_y + 4, 3, 6, Color::rgb(0xF6, 0xF4, 0xEE));
+        canvas.rect(lx - 1, l_head_y + 5, 3, 1, self.leader_bowtie);
+        // Stepping tuxedo legs & dress shoes.
+        canvas.rect(lx - 3 + step, l_head_y + 13, 3, 9, self.leader_jacket);
+        canvas.rect(lx + 1 - step, l_head_y + 13, 3, 9, self.leader_jacket);
+        canvas.rect(lx - 3 + step, fy - 2, 3, 2, shoe);
+        canvas.rect(lx + 1 - step, fy - 2, 3, 2, shoe);
+
+        // Partner in glamorous evening gown.
+        let p_head_y = fy - 23 + bob;
+        canvas.rect(px - 2, p_head_y - 2, 5, 3, self.partner_hair);
+        canvas.rect(px - 2, p_head_y, 5, 1, self.partner_accent);
+        canvas.rect(px - 2, p_head_y + 1, 5, 3, self.partner_skin);
+        canvas.rect(px - 1, p_head_y + 4, 3, 1, Color::rgb(0xFF, 0xFA, 0xF0));
+        canvas.rect(px - 3, p_head_y + 5, 6, 6, self.partner_gown);
+        let flare = if twirling { 2 } else { 0 };
+        let skirt_shift = if twirling {
+            WAVE_16[((t / 2) as usize) % 16] / 2
+        } else {
+            step
+        };
+        canvas.rect(
+            px - 4 - flare + skirt_shift / 2,
+            p_head_y + 11,
+            8 + flare * 2,
+            10,
+            self.partner_gown,
+        );
+        canvas.rect(
+            px - 4 - flare + skirt_shift / 2,
+            p_head_y + 11,
+            8 + flare * 2,
+            1,
+            self.partner_accent,
+        );
+        canvas.rect(
+            px - 5 - flare + skirt_shift,
+            fy - 4,
+            10 + flare * 2,
+            2,
+            self.partner_gown,
+        );
+        // Dancing heels peeking beneath the swaying gown hem.
+        canvas.rect(px - 2 - step, fy - 2, 2, 2, self.partner_accent);
+        canvas.rect(px + 1 + step, fy - 2, 2, 2, self.partner_accent);
+
+        // Linked dance arms & periodic overhead jazz swing twirl.
+        if twirling {
+            canvas.rect(lx + 3, l_head_y - 3, 2, 8, self.leader_jacket);
+            canvas.rect(px - 4, p_head_y - 3, 2, 7, self.partner_skin);
+            canvas.rect(cx - 2, l_head_y - 4, 5, 2, self.partner_skin);
+            if (frame / 2) % 2 == 0 {
+                canvas.px(cx, l_head_y - 6, Color::rgb(0xFF, 0xF4, 0xB8));
+            }
+        } else {
+            canvas.rect(lx + 4, l_head_y + 7, 5, 2, self.leader_jacket);
+            canvas.rect(px - 6, p_head_y + 5, 3, 2, self.partner_skin);
+            canvas.rect(lx - 6, l_head_y + 5, 2, 2, self.leader_skin);
+            canvas.rect(px + 3, p_head_y + 6, 2, 2, self.partner_skin);
+        }
+    }
+}
+
+const DANCING_COUPLES: [DancingCouple; 3] = [
+    // Left-center marble dance floor couple (midnight navy tux & rose-crimson gown).
+    DancingCouple {
+        center_x: 112,
+        feet_y: 146,
+        phase: 0,
+        leader_skin: Color::rgb(0xF0, 0xBC, 0x96),
+        leader_hair: Color::rgb(0x20, 0x16, 0x14),
+        leader_jacket: Color::rgb(0x14, 0x1A, 0x2E),
+        leader_bowtie: Color::rgb(0xE8, 0xC4, 0x52),
+        partner_skin: Color::rgb(0xF6, 0xC4, 0x9E),
+        partner_hair: Color::rgb(0xF2, 0xCC, 0x5A),
+        partner_gown: Color::rgb(0xDC, 0x2C, 0x64),
+        partner_accent: Color::rgb(0xFF, 0xEC, 0xA8),
+    },
+    // Right-center marble dance floor couple (ivory dinner jacket & turquoise satin gown).
+    DancingCouple {
+        center_x: 196,
+        feet_y: 147,
+        phase: 3,
+        leader_skin: Color::rgb(0x9C, 0x62, 0x40),
+        leader_hair: Color::rgb(0x16, 0x12, 0x18),
+        leader_jacket: Color::rgb(0xEE, 0xEA, 0xE0),
+        leader_bowtie: Color::rgb(0x16, 0x18, 0x24),
+        partner_skin: Color::rgb(0xD8, 0x9C, 0x72),
+        partner_hair: Color::rgb(0x1C, 0x14, 0x18),
+        partner_gown: Color::rgb(0x20, 0xB8, 0xB0),
+        partner_accent: Color::rgb(0xFF, 0xF6, 0xD2),
+    },
+    // Jazz-side couple swinging near the saxophonist (classic black tux & lavender silk gown).
+    DancingCouple {
+        center_x: 272,
+        feet_y: 150,
+        phase: 6,
+        leader_skin: Color::rgb(0xEA, 0xB4, 0x8E),
+        leader_hair: Color::rgb(0x4E, 0x32, 0x1E),
+        leader_jacket: Color::rgb(0x16, 0x16, 0x22),
+        leader_bowtie: Color::rgb(0xD8, 0x2A, 0x42),
+        partner_skin: Color::rgb(0xF4, 0xC6, 0xA4),
+        partner_hair: Color::rgb(0xC8, 0x48, 0x28),
+        partner_gown: Color::rgb(0x98, 0x56, 0xE0),
+        partner_accent: Color::rgb(0xF8, 0xF0, 0xFF),
+    },
+];
+
 /// Stateless retro pixel-art renderer for the New York High-Society Midnight Party scene.
 pub(super) struct MidnightRenderer<'a, 'b, F: Framebuffer> {
     canvas: &'a mut PixelCanvas<'b, F>,
@@ -541,8 +697,12 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
         self.draw_jazz_corner();
         self.draw_cocktail_table(154, 126, DepthLayer::Midground);
         self.draw_guests(DepthLayer::Midground);
+        self.draw_dancing_couples();
         self.draw_cocktail_table(156, 158, DepthLayer::Foreground);
         self.draw_guests(DepthLayer::Foreground);
+        if let Some(gorilla) = self.scene.gorilla_visit() {
+            self.draw_gorilla(gorilla);
+        }
     }
 
     /// Computes the left and right 3D perspective edges of the skyscraper roof at `y` (`104..=180`).
@@ -1032,5 +1192,268 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
                 guest.draw(self.canvas, frame);
             }
         }
+    }
+
+    fn draw_dancing_couples(&mut self) {
+        let frame = self.frame();
+        for couple in &DANCING_COUPLES {
+            couple.draw(self.canvas, frame);
+        }
+    }
+
+    fn draw_gorilla(&mut self, visit: GorillaVisit) {
+        let cx = visit.x();
+        let fy = 172;
+        match visit.pose() {
+            GorillaPose::Walking => self.draw_gorilla_walking(cx, fy, visit.direction().sign()),
+            GorillaPose::ChestBeat => self.draw_gorilla_chest_beat(cx, fy),
+        }
+    }
+
+    fn draw_gorilla_walking(&mut self, cx: i32, fy: i32, dir: i32) {
+        let frame = self.frame();
+        let stride = WAVE_16[((frame / 2) as usize) % 16] / 2;
+        let bob = if ((frame / 4) % 2) == 0 { 0 } else { -1 };
+
+        let shadow = Color::rgb(0x0A, 0x0B, 0x12);
+        let fur_dark = Color::rgb(0x16, 0x17, 0x20);
+        let fur_mid = Color::rgb(0x28, 0x2B, 0x36);
+        let silverback = Color::rgb(0x88, 0x90, 0xA4);
+        let silver_hi = Color::rgb(0xB4, 0xBC, 0xCE);
+        let face_skin = Color::rgb(0x3E, 0x3A, 0x42);
+        let eye_white = Color::rgb(0xF2, 0xEC, 0xDC);
+
+        // Ground shadow across the marble rooftop floor.
+        self.canvas.rect(cx - 15, fy - 2, 30, 3, shadow);
+
+        let mut rect = |rel_x: i32, y: i32, w: i32, h: i32, color: Color| {
+            let x = if dir >= 0 { cx + rel_x } else { cx - rel_x - w };
+            self.canvas.rect(x, y, w, h, color);
+        };
+
+        // Far hind leg & far front knuckle-walking arm (drawn behind torso for depth).
+        rect(-12 - stride, fy - 11, 5, 9, fur_dark);
+        rect(-13 - stride, fy - 3, 6, 3, face_skin);
+        rect(6 + stride, fy - 16 + bob, 4, 14, fur_dark);
+        rect(6 + stride, fy - 3, 5, 3, face_skin);
+
+        // Muscular sloped gorilla torso & iconic silverback saddle.
+        rect(-11, fy - 21 + bob, 20, 12, fur_dark);
+        rect(-9, fy - 23 + bob, 16, 4, fur_mid);
+        rect(-10, fy - 22 + bob, 11, 5, silverback);
+        rect(-8, fy - 22 + bob, 7, 2, silver_hi);
+        // Broad chest & heavy shoulder hump.
+        rect(2, fy - 20 + bob, 8, 9, fur_mid);
+        rect(4, fy - 18 + bob, 5, 6, face_skin);
+
+        // Near hind leg & foot.
+        rect(-8 + stride, fy - 11, 6, 9, fur_mid);
+        rect(-9 + stride, fy - 3, 7, 3, face_skin);
+
+        // Near long muscular knuckle-walking arm & curled knuckles.
+        rect(3 - stride, fy - 19 + bob, 6, 6, fur_mid);
+        rect(4 - stride, fy - 14 + bob, 5, 11, fur_dark);
+        rect(4 - stride, fy - 4, 6, 4, face_skin);
+        rect(5 - stride, fy - 3, 4, 1, fur_dark);
+
+        // Gorilla head with domed sagittal crest, heavy brow ridge, eyes & muzzle.
+        let hy = fy - 27 + bob;
+        rect(7, hy - 2, 5, 2, fur_dark); // Sagittal crest
+        rect(5, hy, 9, 8, fur_dark); // Skull
+        rect(4, hy + 2, 2, 3, face_skin); // Ear
+        rect(8, hy + 1, 7, 2, fur_mid); // Heavy brow ridge
+        rect(10, hy + 3, 2, 1, eye_white); // Eye sclera
+        rect(11, hy + 3, 1, 1, fur_dark); // Pupil looking forward
+        rect(9, hy + 4, 7, 4, face_skin); // Broad muzzle
+        rect(13, hy + 5, 1, 1, fur_dark); // Nostril
+        rect(11, hy + 7, 4, 1, fur_dark); // Mouth line
+    }
+
+    fn draw_gorilla_chest_beat(&mut self, cx: i32, fy: i32) {
+        let frame = self.frame();
+        let beat_left = ((frame / 3) % 2) == 0;
+        let bounce = if (frame % 3) == 0 { -1 } else { 0 };
+
+        let shadow = Color::rgb(0x0A, 0x0B, 0x12);
+        let fur_dark = Color::rgb(0x16, 0x17, 0x20);
+        let fur_mid = Color::rgb(0x28, 0x2B, 0x36);
+        let silverback = Color::rgb(0x88, 0x90, 0xA4);
+        let silver_hi = Color::rgb(0xB4, 0xBC, 0xCE);
+        let face_skin = Color::rgb(0x3E, 0x3A, 0x42);
+        let chest_skin = Color::rgb(0x36, 0x33, 0x3C);
+        let eye_white = Color::rgb(0xF2, 0xEC, 0xDC);
+        let mouth_red = Color::rgb(0x8A, 0x2A, 0x36);
+        let thump_spark = Color::rgb(0xFF, 0xF2, 0xB8);
+
+        // Ground shadow beneath planted wide stance.
+        self.canvas.rect(cx - 13, fy - 2, 26, 3, shadow);
+
+        // Stocky legs & broad feet.
+        self.canvas.rect(cx - 9, fy - 11, 6, 9, fur_dark);
+        self.canvas.rect(cx + 3, fy - 11, 6, 9, fur_dark);
+        self.canvas.rect(cx - 10, fy - 3, 7, 3, face_skin);
+        self.canvas.rect(cx + 3, fy - 3, 7, 3, face_skin);
+
+        // Upright broad gorilla torso & silverback shoulder mantle.
+        let ty = fy - 27 + bounce;
+        self.canvas.rect(cx - 10, ty, 20, 17, fur_dark);
+        self.canvas.rect(cx - 9, ty - 1, 18, 4, silverback);
+        self.canvas.rect(cx - 7, ty - 1, 14, 2, silver_hi);
+        // Bare muscular chest with pectoral definition.
+        self.canvas.rect(cx - 6, ty + 3, 12, 9, chest_skin);
+        self.canvas.rect(cx - 5, ty + 7, 4, 1, fur_dark);
+        self.canvas.rect(cx + 1, ty + 7, 4, 1, fur_dark);
+
+        // Upright domed head facing viewer with roaring grin.
+        let hy = ty - 9;
+        self.canvas.rect(cx - 3, hy - 2, 6, 2, fur_dark); // Sagittal crest
+        self.canvas.rect(cx - 5, hy, 10, 9, fur_dark); // Skull
+        self.canvas.rect(cx - 6, hy + 3, 1, 3, face_skin); // Left ear
+        self.canvas.rect(cx + 5, hy + 3, 1, 3, face_skin); // Right ear
+        self.canvas.rect(cx - 4, hy + 1, 8, 2, fur_mid); // Heavy brow ridge
+        self.canvas.rect(cx - 3, hy + 3, 2, 1, eye_white); // Left eye
+        self.canvas.rect(cx + 1, hy + 3, 2, 1, eye_white); // Right eye
+        self.canvas.px(cx - 2, hy + 3, fur_dark);
+        self.canvas.px(cx + 2, hy + 3, fur_dark);
+        self.canvas.rect(cx - 4, hy + 4, 8, 5, face_skin); // Muzzle
+        self.canvas.px(cx - 2, hy + 5, fur_dark); // Left nostril
+        self.canvas.px(cx + 1, hy + 5, fur_dark); // Right nostril
+        self.canvas.rect(cx - 2, hy + 6, 4, 2, mouth_red); // Open roar
+        self.canvas.px(cx - 2, hy + 6, eye_white); // Canine
+        self.canvas.px(cx + 1, hy + 6, eye_white); // Canine
+
+        // Alternating muscular arms & fists pounding the chest!
+        if beat_left {
+            // Left fist thumping chest, right arm cocked outward.
+            self.canvas.rect(cx - 13, ty + 2, 4, 9, fur_mid);
+            self.canvas.rect(cx - 10, ty + 6, 7, 4, fur_dark);
+            self.canvas.rect(cx - 5, ty + 5, 4, 4, face_skin);
+            self.canvas.rect(cx + 10, ty + 1, 5, 10, fur_mid);
+            self.canvas.rect(cx + 12, ty + 8, 4, 4, face_skin);
+            self.canvas.px(cx - 1, ty + 4, thump_spark);
+            self.canvas.px(cx - 6, ty + 3, thump_spark);
+        } else {
+            // Right fist thumping chest, left arm cocked outward.
+            self.canvas.rect(cx + 9, ty + 2, 4, 9, fur_mid);
+            self.canvas.rect(cx + 3, ty + 6, 7, 4, fur_dark);
+            self.canvas.rect(cx + 1, ty + 5, 4, 4, face_skin);
+            self.canvas.rect(cx - 15, ty + 1, 5, 10, fur_mid);
+            self.canvas.rect(cx - 16, ty + 8, 4, 4, face_skin);
+            self.canvas.px(cx, ty + 4, thump_spark);
+            self.canvas.px(cx + 5, ty + 3, thump_spark);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screensaver::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
+
+    struct TestFb {
+        pixels: [Color; (VIRTUAL_WIDTH * VIRTUAL_HEIGHT) as usize],
+    }
+
+    impl TestFb {
+        const fn new() -> Self {
+            Self {
+                pixels: [Color::rgb(0, 0, 0); (VIRTUAL_WIDTH * VIRTUAL_HEIGHT) as usize],
+            }
+        }
+    }
+
+    impl Framebuffer for TestFb {
+        fn width(&self) -> u32 {
+            VIRTUAL_WIDTH
+        }
+
+        fn height(&self) -> u32 {
+            VIRTUAL_HEIGHT
+        }
+
+        fn put_pixel(&mut self, x: u32, y: u32, color: Color) {
+            if x < VIRTUAL_WIDTH && y < VIRTUAL_HEIGHT {
+                self.pixels[(y * VIRTUAL_WIDTH + x) as usize] = color;
+            }
+        }
+
+        fn get_pixel(&self, x: u32, y: u32) -> Color {
+            if x < VIRTUAL_WIDTH && y < VIRTUAL_HEIGHT {
+                self.pixels[(y * VIRTUAL_WIDTH + x) as usize]
+            } else {
+                Color::rgb(0, 0, 0)
+            }
+        }
+    }
+
+    #[test]
+    fn renders_dancing_couples_and_gorilla_cameo_on_rooftop() {
+        let mut scene = MidnightScene::seeded(0);
+        let mut fb_a = TestFb::new();
+        {
+            let mut canvas = PixelCanvas::new(&mut fb_a);
+            MidnightRenderer::new(&mut canvas, &scene).draw();
+        }
+
+        // Advance several frames so dancing couples glide & step across the marble floor.
+        for _ in 0..12 {
+            scene.step();
+        }
+        let mut fb_b = TestFb::new();
+        {
+            let mut canvas = PixelCanvas::new(&mut fb_b);
+            MidnightRenderer::new(&mut canvas, &scene).draw();
+        }
+
+        // Verify pixels in the left-center dance floor region changed due to dancing couples.
+        let mut dance_diff = 0u32;
+        for y in 120..148 {
+            for x in 94..132 {
+                if fb_a.get_pixel(x, y) != fb_b.get_pixel(x, y) {
+                    dance_diff += 1;
+                }
+            }
+        }
+        assert!(
+            dance_diff > 20,
+            "dancing couples must visibly animate on the rooftop dance floor (diff={dance_diff})"
+        );
+
+        // Advance until the gorilla reaches the center chest-beat pose and verify silverback pixels.
+        let mut saw_gorilla_center = false;
+        for _ in 0..400 {
+            scene.step();
+            if let Some(visit) = scene.gorilla_visit() {
+                if visit.pose() == GorillaPose::ChestBeat {
+                    saw_gorilla_center = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_gorilla_center,
+            "gorilla must reach center chest-beat pose"
+        );
+
+        let mut fb_gorilla = TestFb::new();
+        {
+            let mut canvas = PixelCanvas::new(&mut fb_gorilla);
+            MidnightRenderer::new(&mut canvas, &scene).draw();
+        }
+
+        // Silverback shoulder highlight pixel must appear around center foreground (x=145..175, y=136..155).
+        let silverback = Color::rgb(0x88, 0x90, 0xA4);
+        let mut silver_pixels = 0u32;
+        for y in 136..155 {
+            for x in 145..175 {
+                if fb_gorilla.get_pixel(x, y) == silverback {
+                    silver_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            silver_pixels > 10,
+            "visiting silverback gorilla must render visibly on the foreground rooftop (silver_pixels={silver_pixels})"
+        );
     }
 }
