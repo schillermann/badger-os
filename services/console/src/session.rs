@@ -177,10 +177,10 @@ impl ActiveGame {
         }
     }
 
-    fn surface(&self, language: LanguageTag) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
+    fn surface(&self) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
         let id = self.game_id()?;
         let game = self.as_game()?;
-        Some((game, id.metadata(language)))
+        Some((game, id.metadata()))
     }
 }
 
@@ -420,7 +420,6 @@ pub struct ConsoleSession {
     scroll_row: usize,
     slideshow_frame: usize,
     slideshow_last_ms: Option<u64>,
-    language: LanguageTag,
     connected_gamepads: u8,
     prev_pads: [GamepadState; MAX_GAMEPADS],
     preview_reel: GamePreviewReel,
@@ -436,10 +435,10 @@ pub struct ConsoleSession {
 }
 
 impl ConsoleSession {
-    /// Creates a fresh console session in `language`, starting on the console tile launcher
+    /// Creates a fresh English Badger Arcade console session starting on the console tile launcher
     /// with the first game selected and its 3 gameplay screenshots ready.
     #[must_use]
-    pub fn with_language(language: LanguageTag) -> Self {
+    pub fn new() -> Self {
         let initial_game = GameId::ALL[0];
         Self {
             mode: ConsoleMode::Launcher,
@@ -447,10 +446,9 @@ impl ConsoleSession {
             scroll_row: 0,
             slideshow_frame: 0,
             slideshow_last_ms: None,
-            language,
             connected_gamepads: 0,
             prev_pads: [GamepadState::default(); MAX_GAMEPADS],
-            preview_reel: GamePreviewReel::for_game(initial_game, language),
+            preview_reel: GamePreviewReel::for_game(initial_game),
             active_game: ActiveGame::None,
             exit_hold: ExitHoldTimer::new(),
             status_bar: ConsoleStatusBar::default(),
@@ -461,12 +459,6 @@ impl ConsoleSession {
             badger_maze_scores_dirty: false,
             dirty: RenderDirty::Full,
         }
-    }
-
-    /// Creates a fresh console session in German (`LanguageTag::DE`).
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_language(LanguageTag::DE)
     }
 
     /// Current console screen mode (`Launcher` or `Playing(game)`).
@@ -500,16 +492,10 @@ impl ConsoleSession {
         GameId::ALL[self.selected_index]
     }
 
-    /// Metadata of the currently selected game tile in the session's active language.
+    /// Metadata of the currently selected game tile.
     #[must_use]
-    pub fn selected_metadata(&self) -> GameMetadata {
-        self.selected_game().metadata(self.language)
-    }
-
-    /// Active language tag.
-    #[must_use]
-    pub const fn language(&self) -> LanguageTag {
-        self.language
+    pub const fn selected_metadata(&self) -> GameMetadata {
+        self.selected_game().metadata()
     }
 
     /// Bitmask of currently connected USB gamepads (`bit i` = controller `i`).
@@ -545,7 +531,7 @@ impl ConsoleSession {
     /// Returns the active gameplay [`MediaSurfaceSource`] and its [`GameMetadata`] while playing.
     #[must_use]
     pub fn active_game_surface(&self) -> Option<(&dyn MediaSurfaceSource, GameMetadata)> {
-        self.active_game.surface(self.language)
+        self.active_game.surface()
     }
 
     /// Returns the immutable launcher footer version and live diagnostic snapshot.
@@ -759,7 +745,7 @@ impl ConsoleSession {
 
         let game = GameId::ALL[next];
         if self.preview_reel.game() != game {
-            self.preview_reel = GamePreviewReel::for_game(game, self.language);
+            self.preview_reel = GamePreviewReel::for_game(game);
         }
         let region = if self.scroll_row != old_scroll {
             RenderDirty::Full
@@ -776,13 +762,13 @@ impl ConsoleSession {
         self.active_game = match game {
             GameId::BadgerMaze => {
                 ActiveGame::BadgerMaze(BadgerMazeSession::with_language_and_high_scores(
-                    self.language,
+                    LanguageTag::EN,
                     self.badger_maze_scores,
                 ))
             }
             GameId::BomberBadger => {
                 ActiveGame::BomberBadger(BomberBadgerSession::with_language_and_gamepads(
-                    self.language,
+                    LanguageTag::EN,
                     self.connected_gamepads,
                 ))
             }

@@ -4,7 +4,6 @@
 
 use core::fmt::{self, Write};
 
-use badger_abi::LanguageTag;
 use badger_compositor::{
     Color, Drawable, Font, Framebuffer, GameHudLayout, GameHudPainter, MediaSurfaceSource, Rect,
     RoundedBox, RoundedOutline, ScaledFont, SystemFont,
@@ -156,18 +155,12 @@ impl ConsoleCompositor {
         );
 
         // Connected controller status label on the right (plain text, not a button badge).
-        let is_de = session.language() == LanguageTag::DE;
-        let pad_label = match (session.connected_gamepad_count(), is_de) {
-            (0, true) => "KEIN GAMEPAD",
-            (0, false) => "NO GAMEPAD",
-            (1, true) => "GAMEPAD: 1 VERBUNDEN",
-            (1, false) => "GAMEPAD: 1 CONNECTED",
-            (2, true) => "GAMEPAD: 2 VERBUNDEN",
-            (2, false) => "GAMEPAD: 2 CONNECTED",
-            (3, true) => "GAMEPAD: 3 VERBUNDEN",
-            (3, false) => "GAMEPAD: 3 CONNECTED",
-            (_, true) => "GAMEPAD: 4 VERBUNDEN",
-            (_, false) => "GAMEPAD: 4 CONNECTED",
+        let pad_label = match session.connected_gamepad_count() {
+            0 => "NO GAMEPAD",
+            1 => "GAMEPAD: 1 CONNECTED",
+            2 => "GAMEPAD: 2 CONNECTED",
+            3 => "GAMEPAD: 3 CONNECTED",
+            _ => "GAMEPAD: 4 CONNECTED",
         };
         let label_w = font.measure_width(pad_label);
         let label_x = header.right().saturating_sub(label_w);
@@ -229,7 +222,7 @@ impl ConsoleCompositor {
             return;
         };
 
-        let meta = game.metadata(session.language());
+        let meta = game.metadata();
         let outer = placement.outer();
         let mut fb_ref = fb;
 
@@ -335,19 +328,8 @@ impl ConsoleCompositor {
             sub_font.paint_text(&mut fb_ref, tag_x, sub_y, meta.tagline(), TEXT_SECONDARY);
         }
 
-        // Right-aligned gamepad launch hint (`[START] PLAY` / `[START] SPIELEN`).
-        let cta_label = if session.language() == LanguageTag::DE {
-            "SPIELEN"
-        } else {
-            "PLAY"
-        };
-        let cta_hint = ButtonHint::new(
-            "START",
-            cta_label,
-            ACCENT_BLUE_GLOW,
-            ACCENT_BLUE_GLOW,
-            scale,
-        );
+        // Right-aligned gamepad launch hint (`[START] PLAY`).
+        let cta_hint = ButtonHint::new("START", "PLAY", ACCENT_BLUE_GLOW, ACCENT_BLUE_GLOW, scale);
         let (cta_w, _) = cta_hint.size();
         cta_hint.paint(
             &mut fb_ref,

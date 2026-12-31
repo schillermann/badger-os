@@ -210,22 +210,37 @@ mod tests {
     }
 
     #[test]
-    fn launcher_localizes_metadata_captions_and_hud_for_de_and_en() {
-        let de = ConsoleSession::with_language(badger_abi::LanguageTag::DE);
-        let en = ConsoleSession::with_language(badger_abi::LanguageTag::EN);
+    fn badger_arcade_uses_english_metadata_captions_and_in_game_hud() {
+        let mut session = ConsoleSession::new();
 
-        assert_ne!(
-            de.selected_metadata().subtitle(),
-            en.selected_metadata().subtitle()
+        assert_eq!(
+            session.selected_metadata().subtitle(),
+            "ARCADE  ·  1 PLAYER"
         );
-        assert_ne!(
-            GameId::BadgerMaze.screenshot_caption(0, badger_abi::LanguageTag::DE),
-            GameId::BadgerMaze.screenshot_caption(0, badger_abi::LanguageTag::EN)
+        assert_eq!(
+            session.selected_metadata().tagline(),
+            "EAT EVERY PELLET AND OUTSMART THE GHOSTS"
         );
-        assert_ne!(
-            render_checksum(&de, 640, 360).0,
-            render_checksum(&en, 640, 360).0
+        assert_eq!(GameId::BadgerMaze.screenshot_caption(0), "MAZE START");
+        assert_eq!(GameId::BadgerMaze.screenshot_caption(1), "GHOST CHASE");
+        assert_eq!(
+            GameId::BomberBadger.metadata().subtitle(),
+            "ACTION  ·  1-4 PLAYERS"
         );
+        assert_eq!(GameId::BomberBadger.screenshot_caption(1), "DROP BOMBS");
+        assert_eq!(GameId::BomberBadger.screenshot_caption(2), "EXPLOSIONS");
+
+        // Launched Badger Maze exposes English HUD metrics (SCORE / HIGH SCORE / LIVES).
+        session.launch_selected();
+        let (surface, meta) = session
+            .active_game_surface()
+            .expect("Badger Maze surface active");
+        let hud = surface
+            .game_hud(meta.game_surface_id())
+            .expect("Badger Maze declarative HUD");
+        assert_eq!(hud.metric(0).unwrap().label(), "SCORE");
+        assert_eq!(hud.metric(1).unwrap().label(), "HIGH SCORE");
+        assert_eq!(hud.metric(2).unwrap().label(), "LVL");
     }
 
     #[test]

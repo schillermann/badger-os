@@ -37,24 +37,15 @@ impl GameId {
     /// Ordered list of all built-in games in the console launcher.
     pub const ALL: [Self; 2] = [Self::BadgerMaze, Self::BomberBadger];
 
-    /// Immutable localized display metadata for this game.
+    /// Immutable English display metadata for this game.
     #[must_use]
-    pub fn metadata(self, language: LanguageTag) -> GameMetadata {
-        let is_de = language == LanguageTag::DE;
+    pub const fn metadata(self) -> GameMetadata {
         match self {
             Self::BadgerMaze => GameMetadata::new(
                 self,
                 "BADGER MAZE",
-                if is_de {
-                    "ARCADE  ·  1 SPIELER"
-                } else {
-                    "ARCADE  ·  1 PLAYER"
-                },
-                if is_de {
-                    "FRISS ALLE PUNKTE UND WEICHE DEN GEISTERN AUS"
-                } else {
-                    "EAT EVERY PELLET AND OUTSMART THE GHOSTS"
-                },
+                "ARCADE  ·  1 PLAYER",
+                "EAT EVERY PELLET AND OUTSMART THE GHOSTS",
                 Color::rgb(0xFF, 0xD2, 0x1E),
                 BADGER_MAZE_COVER_ID,
                 BADGER_MAZE_SURFACE_ID,
@@ -64,16 +55,8 @@ impl GameId {
             Self::BomberBadger => GameMetadata::new(
                 self,
                 "BOMBER BADGER",
-                if is_de {
-                    "ACTION  ·  1-4 SPIELER"
-                } else {
-                    "ACTION  ·  1-4 PLAYERS"
-                },
-                if is_de {
-                    "16-BIT-ARENA MIT BIS ZU 4 GAMEPADS ODER CPU-GEGNERN"
-                } else {
-                    "16-BIT ARENA WITH UP TO 4 GAMEPADS OR CPU RIVALS"
-                },
+                "ACTION  ·  1-4 PLAYERS",
+                "16-BIT ARENA WITH UP TO 4 GAMEPADS OR CPU RIVALS",
                 Color::rgb(0xFF, 0x6A, 0x24),
                 BOMBER_BADGER_COVER_ID,
                 BOMBER_BADGER_SURFACE_ID,
@@ -83,21 +66,16 @@ impl GameId {
         }
     }
 
-    /// Short localized caption for each of the 3 preview screenshots.
+    /// Short English caption for each of the 3 preview screenshots.
     #[must_use]
-    pub fn screenshot_caption(self, slot: usize, language: LanguageTag) -> &'static str {
-        let is_de = language == LanguageTag::DE;
-        match (self, slot, is_de) {
-            (Self::BadgerMaze, 0, true) => "LABYRINTH START",
-            (Self::BadgerMaze, 0, false) => "MAZE START",
-            (Self::BadgerMaze, 1, true) => "GEISTERJAGD",
-            (Self::BadgerMaze, 1, false) => "GHOST CHASE",
-            (Self::BadgerMaze, _, _) => "POWER-PELLET",
-            (Self::BomberBadger, 0, _) => "ARENA START",
-            (Self::BomberBadger, 1, true) => "BOMBEN LEGEN",
-            (Self::BomberBadger, 1, false) => "DROP BOMBS",
-            (Self::BomberBadger, _, true) => "EXPLOSIONEN",
-            (Self::BomberBadger, _, false) => "EXPLOSIONS",
+    pub const fn screenshot_caption(self, slot: usize) -> &'static str {
+        match (self, slot) {
+            (Self::BadgerMaze, 0) => "MAZE START",
+            (Self::BadgerMaze, 1) => "GHOST CHASE",
+            (Self::BadgerMaze, _) => "POWER-PELLET",
+            (Self::BomberBadger, 0) => "ARENA START",
+            (Self::BomberBadger, 1) => "DROP BOMBS",
+            (Self::BomberBadger, _) => "EXPLOSIONS",
         }
     }
 }
@@ -235,12 +213,12 @@ pub enum GamePreviewReel {
 }
 
 impl GamePreviewReel {
-    /// Builds 3 deterministic gameplay screenshots for `game` in `language`.
+    /// Builds 3 deterministic English gameplay screenshots for `game`.
     #[must_use]
-    pub fn for_game(game: GameId, language: LanguageTag) -> Self {
+    pub fn for_game(game: GameId) -> Self {
         match game {
-            GameId::BadgerMaze => Self::BadgerMaze(build_badger_maze_screenshots(language)),
-            GameId::BomberBadger => Self::BomberBadger(build_bomber_badger_screenshots(language)),
+            GameId::BadgerMaze => Self::BadgerMaze(build_badger_maze_screenshots()),
+            GameId::BomberBadger => Self::BomberBadger(build_bomber_badger_screenshots()),
         }
     }
 
@@ -281,16 +259,16 @@ impl GamePreviewReel {
     }
 }
 
-fn build_badger_maze_screenshots(language: LanguageTag) -> [BadgerMazeSession; SCREENSHOT_COUNT] {
+fn build_badger_maze_screenshots() -> [BadgerMazeSession; SCREENSHOT_COUNT] {
     // Shot 1: Opening maze chase with Badger Maze moving left and dots lined up.
-    let mut shot0 = BadgerMazeSession::with_language(language);
+    let mut shot0 = BadgerMazeSession::with_language(LanguageTag::EN);
     let _ = shot0.handle_input(AppInput::ArrowLeft);
     for _ in 0..14 {
         let _ = shot0.step_tick();
     }
 
     // Shot 2: Mid-maze action with Badger Maze turning up/right and ghosts emerging.
-    let mut shot1 = BadgerMazeSession::with_language(language);
+    let mut shot1 = BadgerMazeSession::with_language(LanguageTag::EN);
     let _ = shot1.handle_input(AppInput::ArrowRight);
     for _ in 0..24 {
         let _ = shot1.step_tick();
@@ -301,7 +279,7 @@ fn build_badger_maze_screenshots(language: LanguageTag) -> [BadgerMazeSession; S
     }
 
     // Shot 3: Deeper chase toward upper corners / power-pellet corridor.
-    let mut shot2 = BadgerMazeSession::with_language(language);
+    let mut shot2 = BadgerMazeSession::with_language(LanguageTag::EN);
     let _ = shot2.handle_input(AppInput::ArrowLeft);
     for _ in 0..26 {
         let _ = shot2.step_tick();
@@ -318,15 +296,13 @@ fn build_badger_maze_screenshots(language: LanguageTag) -> [BadgerMazeSession; S
     [shot0, shot1, shot2]
 }
 
-fn build_bomber_badger_screenshots(
-    language: LanguageTag,
-) -> [BomberBadgerSession; SCREENSHOT_COUNT] {
+fn build_bomber_badger_screenshots() -> [BomberBadgerSession; SCREENSHOT_COUNT] {
     // Shot 1: Fresh 16-bit arena with all 4 players in their starting corners.
-    let mut shot0 = BomberBadgerSession::with_language_and_gamepads(language, 0);
+    let mut shot0 = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
     shot0.step_once();
 
     // Shot 2: Active movement & bomb placement in the arena.
-    let mut shot1 = BomberBadgerSession::with_language_and_gamepads(language, 0);
+    let mut shot1 = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
     let _ = shot1.handle_input(AppInput::ArrowRight);
     for _ in 0..12 {
         shot1.step_once();
@@ -338,7 +314,7 @@ fn build_bomber_badger_screenshots(
     }
 
     // Shot 3: Mid-round explosions & flames clearing soft brick blocks.
-    let mut shot2 = BomberBadgerSession::with_language_and_gamepads(language, 0);
+    let mut shot2 = BomberBadgerSession::with_language_and_gamepads(LanguageTag::EN, 0);
     let _ = shot2.handle_input(AppInput::ArrowRight);
     for _ in 0..10 {
         shot2.step_once();
