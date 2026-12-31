@@ -268,14 +268,6 @@ impl RaceClock {
     }
 }
 
-/// Verdict emitted each simulation tick by [`FinishGate`] to decide when a race concludes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FinishVerdict {
-    Racing,
-    Countdown { seconds_left: u8 },
-    Concluded,
-}
-
 /// Encapsulates official finish-line placement ordering and the multiplayer finish countdown
 /// (30 seconds at 30 Hz once the first human racer crosses the finish line).
 #[derive(Clone, Copy, Debug)]
@@ -295,10 +287,14 @@ impl FinishGate {
         }
     }
 
-    fn claim_place(&mut self) -> u8 {
+    /// Assigns the next official placement to `kart` when it crosses the finish line.
+    fn register_finish(&mut self, kart: &mut Kart) {
+        if kart.finished() {
+            return;
+        }
         let place = self.next_place;
         self.next_place = self.next_place.saturating_add(1);
-        place
+        kart.mark_finished(place);
     }
 
     const fn countdown_secs(&self) -> Option<u8> {
@@ -306,31 +302,39 @@ impl FinishGate {
             Some(ticks) if ticks > 0 => {
                 Some(((ticks.saturating_add(Self::TICKS_PER_SEC - 1)) / Self::TICKS_PER_SEC) as u8)
             }
-            Some(_) => Some(0),
-            None => None,
+            _ => None,
         }
     }
 
-    fn step(&mut self, human_finished: usize, human_total: usize) -> FinishVerdict {
+    /// Advances the finish countdown by one tick and returns `true` when the race should conclude.
+    fn concluded(&mut self, karts: &[Kart]) -> bool {
+        let mut human_total = 0usize;
+        let mut human_finished = 0usize;
+        for kart in karts {
+            if kart.controller().is_human() {
+                human_total += 1;
+                if kart.finished() {
+                    human_finished += 1;
+                }
+            }
+        }
         if human_total == 0 || human_finished >= human_total {
             self.countdown_ticks = None;
-            return FinishVerdict::Concluded;
+            return true;
         }
         if human_finished == 0 {
-            return FinishVerdict::Racing;
+            return false;
         }
         let rem = match self.countdown_ticks {
             Some(ticks) => ticks.saturating_sub(1),
             None => Self::COUNTDOWN_TICKS,
         };
         if rem == 0 {
-            self.countdown_ticks = Some(0);
-            FinishVerdict::Concluded
+            self.countdown_ticks = None;
+            true
         } else {
             self.countdown_ticks = Some(rem);
-            FinishVerdict::Countdown {
-                seconds_left: self.countdown_secs().unwrap_or(1),
-            }
+            false
         }
     }
 }
@@ -780,8 +784,7 @@ impl BadgerKartSession {
                     }
                 }
                 LapEvent::CrossedFinish => {
-                    let place = self.finish_gate.claim_place();
-                    self.karts[slot].mark_finished(place);
+                    self.finish_gate.register_finish(&mut self.karts[slot]);
                     if self.karts[slot].controller().is_human() {
                         self.synth.play(KartSfx::FinishFanfare);
                         self.celebration_ticks = 90;
@@ -804,17 +807,7 @@ impl BadgerKartSession {
             true,
         );
 
-        let human_total = self
-            .karts
-            .iter()
-            .filter(|k| k.controller().is_human())
-            .count();
-        let human_finished = self
-            .karts
-            .iter()
-            .filter(|k| k.controller().is_human() && k.finished())
-            .count();
-        if self.finish_gate.step(human_finished, human_total) == FinishVerdict::Concluded {
+        if self.finish_gate.concluded(&self.karts) {
             self.conclude_race();
         }
     }
@@ -1878,5 +1871,119 @@ mod tests {
         assert!(game.new_record_ticks > 0);
         // Other circuits remain untouched.
         assert_eq!(game.best_lap_ms(TrackId::FrostLake), None);
+    }
+
+    fn four_human_test_karts() -> [Kart; MAX_RACERS] {
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        core::array::from_fn(|i| {
+            let ctrl = if i < 4 {
+                ControllerKind::Gamepad(i as u8)
+            } else {
+                ControllerKind::Cpu
+            };
+            Kart::on_grid(i as u8, ctrl, &track, 0)
+        })
+    }
+
+    #[test]
+    fn finish_gate_concludes_immediately_when_all_four_humans_finish() {
+        let mut karts = four_human_test_karts();
+        let mut gate = FinishGate::new();
+        assert!(!gate.concluded(&karts));
+        assert_eq!(gate.countdown_secs(), None);
+
+        for kart in &mut karts[..3] {
+            gate.register_finish(kart);
+        }
+        assert!(!gate.concluded(&karts));
+        assert_eq!(gate.countdown_secs(), Some(30));
+
+        gate.register_finish(&mut karts[3]);
+        assert!(gate.concluded(&karts));
+        assert_eq!(gate.countdown_secs(), None);
+    }
+
+    #[test]
+    fn finish_gate_concludes_after_countdown_when_fourth_player_stalls() {
+        let mut karts = four_human_test_karts();
+        let mut gate = FinishGate::new();
+        gate.register_finish(&mut karts[0]);
+        assert!(!gate.concluded(&karts));
+        assert_eq!(gate.countdown_secs(), Some(30));
+
+        for _ in 0..(FinishGate::COUNTDOWN_TICKS - 1) {
+            assert!(!gate.concluded(&karts));
+        }
+        assert!(gate.concluded(&karts));
+    }
+
+    #[test]
+    fn four_player_race_concludes_after_countdown_and_autopilot_drives_finished_humans() {
+        use crate::entity::LapStatus;
+
+        let mut game = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b1111);
+        assert_eq!(game.human_player_count(), 4);
+        game.start_racing_now();
+
+        // Advance slots 0..3 around all 3 laps via their checkpoints while P4 (slot 3) stays parked.
+        let wps = *game.track.waypoints();
+        for slot in 0..3usize {
+            for _lap in 0..crate::entity::TOTAL_LAPS {
+                for wp in &wps {
+                    move_kart_to(&mut game.karts[slot], wp.x, wp.y);
+                    let ev = game.karts[slot].step(
+                        KartInput::default(),
+                        &game.track,
+                        game.race_class,
+                        RacePace::STANDARD,
+                    );
+                    if ev.lap_event == LapEvent::CrossedFinish {
+                        game.finish_gate.register_finish(&mut game.karts[slot]);
+                    }
+                }
+            }
+            move_kart_to(&mut game.karts[slot], wps[0].x, wps[0].y);
+            let ev = game.karts[slot].step(
+                KartInput::default(),
+                &game.track,
+                game.race_class,
+                RacePace::STANDARD,
+            );
+            if ev.lap_event == LapEvent::CrossedFinish {
+                game.finish_gate.register_finish(&mut game.karts[slot]);
+            }
+            assert!(
+                matches!(game.karts[slot].lap_status(), LapStatus::Finished { .. }),
+                "human slot {slot} must be marked finished after 3 laps"
+            );
+        }
+        assert!(!game.karts[3].finished(), "parked P4 must not be finished");
+
+        // Stepping simulation with zero gamepad input must keep finished P1 rolling via autopilot
+        // and activate the finish countdown.
+        let p1_start = (game.karts[0].x_q8(), game.karts[0].y_q8());
+        for _ in 0..15 {
+            game.step_simulation();
+        }
+        let p1_after = (game.karts[0].x_q8(), game.karts[0].y_q8());
+        assert_ne!(
+            p1_start, p1_after,
+            "finished human kart must be steered by autopilot instead of stopping or taking manual laps"
+        );
+        assert!(game.finish_gate.countdown_secs().is_some());
+        assert_eq!(game.phase(), GamePhase::Racing);
+
+        // Run through the rest of the 30-second finish countdown; the race must conclude cleanly.
+        for _ in 0..FinishGate::COUNTDOWN_TICKS {
+            if matches!(game.phase(), GamePhase::RaceOver { .. }) {
+                break;
+            }
+            game.step_simulation();
+        }
+        assert!(
+            matches!(game.phase(), GamePhase::RaceOver { .. }),
+            "4P race must conclude cleanly after finish countdown even if P4 never finishes, got {:?}",
+            game.phase()
+        );
     }
 }

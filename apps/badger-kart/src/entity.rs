@@ -1600,10 +1600,8 @@ mod tests {
     fn lap_progress_counts_three_laps_even_with_wide_offroad_excursion() {
         let track = TrackMap::generate(TrackId::BadgerCircuit);
         let (x_q8, y_q8, _) = track.start_grid_pose(0);
-        let mut progress = LapProgress::starting(
-            track.sector_at(x_q8 >> POS_SHIFT, y_q8 >> POS_SHIFT),
-            0,
-        );
+        let mut progress =
+            LapProgress::starting(track.sector_at(x_q8 >> POS_SHIFT, y_q8 >> POS_SHIFT), 0);
 
         let mut lap_completions = 0u8;
         let mut crossed_finish = 0u8;

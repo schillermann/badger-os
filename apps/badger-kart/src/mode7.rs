@@ -998,20 +998,14 @@ impl<'a> RaceScene<'a> {
             }
         }
 
-        // Multiplayer finish countdown pill below the rank/lap pill for racers still on track.
-        if let Some(secs) = self.finish_countdown_secs {
-            if !kart.finished() && (16..24).contains(&local_y) {
+        // Sub-pill badge below rank/lap: finish countdown for racers still on track, otherwise
+        // brief "REC!" gold badge for P1 on a new best lap record (never overlapping).
+        if (16..24).contains(&local_y) {
+            if let Some(secs) = self.finish_countdown_secs.filter(|_| !kart.finished()) {
                 draw_finish_countdown_row(local_x0, local_y, pill_x, 16, secs, dst);
+            } else if self.new_record_ticks > 0 && vp.kart_slot == 0 && ((self.tick / 6) & 1) == 0 {
+                draw_record_badge_row(local_x0, local_y, pill_x, 16, dst);
             }
-        }
-
-        // Brief "REC!" gold badge beneath P1's rank/lap pill when a new best lap record is set.
-        if self.new_record_ticks > 0
-            && vp.kart_slot == 0
-            && ((self.tick / 6) & 1) == 0
-            && (16..24).contains(&local_y)
-        {
-            draw_record_badge_row(local_x0, local_y, pill_x, 16, dst);
         }
 
         // Center countdown traffic light bar (3 - 2 - 1 - GO!).
@@ -3372,6 +3366,55 @@ mod tests {
         assert!(
             diff_px >= 60,
             "celebration confetti, boost speedlines, and REC! badge must render visibly (diff={diff_px})"
+        );
+    }
+
+    #[test]
+    fn finished_kart_renders_fin_badge_and_trailing_player_sees_countdown() {
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let mut karts = test_karts(&track, 4);
+        karts[0].mark_finished(1);
+        let hazards = [None; MAX_HAZARDS];
+        let cds = [0u16; MAX_ITEM_BOXES];
+
+        let scene = RaceScene::new(&track, &karts, TEST_RANKS, &hazards, &cds, 0, 0, 4)
+            .with_finish_countdown(Some(9));
+        let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        let fin_gold = Color::rgb(255, 224, 68);
+        let urgent_red = Color::rgb(255, 84, 72);
+
+        // P1 (top-left viewport) must render gold "FIN" in its top pill and NO countdown below.
+        let mut p1_has_fin = false;
+        for y in 6..11u32 {
+            scene.sample_row(0, y, &mut row);
+            if row[20..42].contains(&fin_gold) {
+                p1_has_fin = true;
+            }
+        }
+        assert!(
+            p1_has_fin,
+            "finished P1 viewport must render gold FIN badge"
+        );
+
+        for y in 17..22u32 {
+            scene.sample_row(0, y, &mut row);
+            assert!(
+                !row[4..24].contains(&urgent_red),
+                "finished P1 must not see finish countdown badge"
+            );
+        }
+
+        // P2 (top-right viewport, x >= 161, pill docked top-right) must see urgent red "09s" countdown.
+        let mut p2_has_countdown = false;
+        for y in 17..22u32 {
+            scene.sample_row(0, y, &mut row);
+            if row[260..316].contains(&urgent_red) {
+                p2_has_countdown = true;
+            }
+        }
+        assert!(
+            p2_has_countdown,
+            "trailing P2 viewport must render urgent finish countdown pill"
         );
     }
 }
