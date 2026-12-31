@@ -52,11 +52,12 @@ pub use font::{
 };
 pub use game::{ArcadeGame, FakeArcadeGame};
 pub use hud::{
-    GameHud, GameHudLayout, GameHudPainter, HudChampionBanner, HudFigureColors, HudLeaderboard,
-    HudLeaderboardRow, HudLives, HudMatchSetup, HudMetric, HudNameEntry, HudOverlay, HudPlayerRow,
-    HudPlayerStandings, HudSetupOption, HudSidebar, HudSidebarBoard, HudText, LifeIcon, HUD_BG,
-    HUD_BORDER, HUD_LABEL, HUD_VALUE, MAX_HUD_LEADERBOARD_ROWS, MAX_HUD_METRICS,
-    MAX_HUD_NAME_SLOTS, MAX_HUD_PLAYERS, MAX_HUD_SIDEBAR_ROWS, MAX_HUD_TEXT,
+    GameHud, GameHudLayout, GameHudPainter, HudChampionBanner, HudFigureColors, HudInfoEntry,
+    HudInfoList, HudLeaderboard, HudLeaderboardRow, HudLives, HudMatchSetup, HudMetric,
+    HudNameEntry, HudOverlay, HudPlayerRow, HudPlayerStandings, HudSetupOption, HudSidebar,
+    HudSidebarBoard, HudText, LifeIcon, HUD_BG, HUD_BORDER, HUD_LABEL, HUD_VALUE,
+    MAX_HUD_LEADERBOARD_ROWS, MAX_HUD_METRICS, MAX_HUD_NAME_SLOTS, MAX_HUD_PLAYERS,
+    MAX_HUD_SIDEBAR_ROWS, MAX_HUD_TEXT,
 };
 pub use keyboard::{
     KeyboardDock, KeyboardToggleButton, KeyboardVisibility, TouchId, TouchSwipe, VirtualKeyInput,

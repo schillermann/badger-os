@@ -12,7 +12,7 @@ use crate::entity::{
     ControllerKind, Hazard, ItemKind, Kart, KartInput, RaceClass, CUP_POINTS, MAX_HAZARDS,
     MAX_PLAYERS,
 };
-use crate::math::{LcgRng, POS_SHIFT};
+use crate::math::{isqrt_u32, LcgRng, POS_SHIFT};
 use crate::mode7::{RaceScene, BADGER_KART_SURFACE_ID};
 use crate::sound::{BadgerKartSynth, KartSfx};
 use crate::track::{TrackId, TrackMap, MAX_ITEM_BOXES};
@@ -30,10 +30,12 @@ pub const ACTION_RESET_CUP: u16 = 5;
 pub const ACTION_TOGGLE_MUTE: u16 = 6;
 
 const ITEM_BOX_RESPAWN_TICKS: u16 = 150;
+/// Pickup radius in world texels matching visual contact between the player kart
+/// (~3.4 texels half-width) and an item box (~2.4 texels half-width at camera depth).
+const ITEM_BOX_PICKUP_RADIUS_TEXELS: i32 = 6;
 const COUNTDOWN_STEP_TICKS: u16 = 24;
 
 // 1-indexed USB HID gamepad buttons matching the Hama / standard 12-button layout.
-const BTN_B1: u8 = 1;
 const BTN_B2: u8 = 2;
 const BTN_B3: u8 = 3;
 const BTN_B4: u8 = 4;
@@ -155,7 +157,7 @@ impl GamepadBank {
         };
         KartInput::new(
             steer,
-            state.button(BTN_B1) || state.button(BTN_R2) || state.up(),
+            state.button(BTN_R2),
             state.button(BTN_B4) || state.button(BTN_L2) || state.down(),
             state.button(BTN_B2) || state.button(BTN_R1),
             rising.button(BTN_B3) || rising.button(BTN_L1),
@@ -532,15 +534,24 @@ impl BadgerKartSession {
     }
 
     fn resolve_kart_bumps(&mut self) {
+        const MIN_SEP_TEXELS: i32 = 14;
+        const MIN_SEP_Q8: i32 = MIN_SEP_TEXELS << POS_SHIFT;
+
         for i in 0..MAX_PLAYERS {
             for j in (i + 1)..MAX_PLAYERS {
                 let dx = self.karts[j].x_q8() - self.karts[i].x_q8();
                 let dy = self.karts[j].y_q8() - self.karts[i].y_q8();
-                let d_sq = ((dx >> POS_SHIFT) * (dx >> POS_SHIFT))
-                    + ((dy >> POS_SHIFT) * (dy >> POS_SHIFT));
-                if d_sq > 0 && d_sq < 14 * 14 {
-                    let push_x = (dx / 4).clamp(-512, 512);
-                    let push_y = (dy / 4).clamp(-512, 512);
+                let dx_tex = dx >> POS_SHIFT;
+                let dy_tex = dy >> POS_SHIFT;
+                let d_sq = dx_tex * dx_tex + dy_tex * dy_tex;
+                if d_sq < MIN_SEP_TEXELS * MIN_SEP_TEXELS {
+                    let (push_x, push_y) = if dx == 0 && dy == 0 {
+                        (MIN_SEP_Q8 / 2, 0)
+                    } else {
+                        let dist_q8 = isqrt_u32((dx * dx + dy * dy) as u32).max(1) as i32;
+                        let half_overlap = ((MIN_SEP_Q8 - dist_q8) / 2).clamp(64, 1024);
+                        ((dx * half_overlap) / dist_q8, (dy * half_overlap) / dist_q8)
+                    };
                     self.karts[i].apply_bump(-push_x, -push_y);
                     self.karts[j].apply_bump(push_x, push_y);
                 }
@@ -562,7 +573,9 @@ impl BadgerKartSession {
                 }
                 let dx = kx - spawn.x;
                 let dy = ky - spawn.y;
-                if dx * dx + dy * dy <= 16 * 16 {
+                if dx * dx + dy * dy
+                    <= ITEM_BOX_PICKUP_RADIUS_TEXELS * ITEM_BOX_PICKUP_RADIUS_TEXELS
+                {
                     self.item_box_cooldowns[b_idx] = ITEM_BOX_RESPAWN_TICKS;
                     let item = self.roll_item_for_rank(ranks[slot]);
                     self.karts[slot].collect_item(item);
@@ -962,5 +975,48 @@ impl ArcadeGame for BadgerKartSession {
                 kart.reassign_controller(controllers[idx]);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn move_kart_to(kart: &mut Kart, target_x: i32, target_y: i32) {
+        let dx_q8 = (target_x << POS_SHIFT) - kart.x_q8();
+        let dy_q8 = (target_y << POS_SHIFT) - kart.y_q8();
+        kart.apply_bump(dx_q8, dy_q8);
+    }
+
+    #[test]
+    fn item_box_is_only_collected_on_visual_contact() {
+        let mut game = BadgerKartSession::new();
+        let spawn = game.track.item_boxes()[0];
+
+        // 10 texels away: still clearly in front of the kart on screen, must not collect.
+        move_kart_to(&mut game.karts[0], spawn.x + 10, spawn.y);
+        game.collect_item_boxes();
+        assert_eq!(game.karts[0].held_item(), ItemKind::None);
+        assert_eq!(game.item_box_cooldowns[0], 0);
+
+        // Just outside the pickup radius: still must not collect.
+        move_kart_to(
+            &mut game.karts[0],
+            spawn.x + ITEM_BOX_PICKUP_RADIUS_TEXELS + 1,
+            spawn.y,
+        );
+        game.collect_item_boxes();
+        assert_eq!(game.karts[0].held_item(), ItemKind::None);
+        assert_eq!(game.item_box_cooldowns[0], 0);
+
+        // Within visual contact radius: collects the item box and starts its respawn cooldown.
+        move_kart_to(
+            &mut game.karts[0],
+            spawn.x + ITEM_BOX_PICKUP_RADIUS_TEXELS,
+            spawn.y,
+        );
+        game.collect_item_boxes();
+        assert_ne!(game.karts[0].held_item(), ItemKind::None);
+        assert_eq!(game.item_box_cooldowns[0], ITEM_BOX_RESPAWN_TICKS);
     }
 }

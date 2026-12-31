@@ -90,11 +90,14 @@ mod tests {
 
     #[test]
     fn kart_accelerates_drifts_and_triggers_mini_turbo() {
+        const R2_MASK: u16 = 1 << 7;
+        const B2_MASK: u16 = 1 << 1;
+
         let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
         session.start_racing_now();
 
-        // Accelerate straight with Pad 0 B1.
-        let gas = GamepadState::new(0, 0, 1 << 0);
+        // Accelerate straight with Pad 0 R2.
+        let gas = GamepadState::new(0, 0, R2_MASK);
         session.handle_input(AppInput::Gamepad(gas));
         for i in 0..25u64 {
             session.tick_effect(i * STEP_INTERVAL_MS);
@@ -104,8 +107,8 @@ mod tests {
             "kart should accelerate"
         );
 
-        // Hop + steer right + hold drift (B1 + B2 + Right) for 24 ticks to charge Mini-Turbo.
-        let drift_right = GamepadState::new(0, GamepadState::DIR_RIGHT, (1 << 0) | (1 << 1));
+        // Hop + steer right + hold drift (R2 + B2 + Right) for 24 ticks to charge Mini-Turbo.
+        let drift_right = GamepadState::new(0, GamepadState::DIR_RIGHT, R2_MASK | B2_MASK);
         session.handle_input(AppInput::Gamepad(drift_right));
         for i in 25..50u64 {
             session.tick_effect(i * STEP_INTERVAL_MS);
@@ -125,15 +128,31 @@ mod tests {
     }
 
     #[test]
-    fn r2_accelerates_and_l2_brakes_kart() {
-        const R2_MASK: u16 = 1 << 7;
+    fn only_r2_accelerates_and_l2_brakes_kart() {
+        const B1_MASK: u16 = 1 << 0;
         const L2_MASK: u16 = 1 << 6;
+        const R2_MASK: u16 = 1 << 7;
 
         let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::EN, 0b0001);
         session.start_racing_now();
 
-        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, R2_MASK)));
+        // B1 and D-Pad Up must NOT accelerate on gamepad.
+        session.handle_input(AppInput::Gamepad(GamepadState::new(
+            0,
+            GamepadState::DIR_UP,
+            B1_MASK,
+        )));
         for i in 0..25u64 {
+            session.tick_effect(i * STEP_INTERVAL_MS);
+        }
+        assert_eq!(
+            session.karts()[0].speed_q8(),
+            0,
+            "B1 and D-Pad Up must not accelerate kart"
+        );
+
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, R2_MASK)));
+        for i in 25..50u64 {
             session.tick_effect(i * STEP_INTERVAL_MS);
         }
         let speed_after_gas = session.karts()[0].speed_q8();
@@ -143,7 +162,7 @@ mod tests {
         );
 
         session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, L2_MASK)));
-        for i in 25..40u64 {
+        for i in 50..65u64 {
             session.tick_effect(i * STEP_INTERVAL_MS);
         }
         let speed_after_brake = session.karts()[0].speed_q8();

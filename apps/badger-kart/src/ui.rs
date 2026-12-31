@@ -19,7 +19,7 @@ const ACCENT_GOLD: Color = Color::rgb(255, 208, 42);
 
 const EN_HINTS: &[KeyHint] = &[
     KeyHint::new("Left/Right / A/D", "Steer"),
-    KeyHint::new("Up/W / R2/B1", "Accelerate"),
+    KeyHint::new("Up/W / R2", "Accelerate"),
     KeyHint::new("Down/S / L2/B4", "Brake"),
     KeyHint::new("Space / B2/R1", "Hop & Drift"),
     KeyHint::new("E / B3/L1", "Use Item"),
@@ -30,7 +30,7 @@ const EN_HINTS: &[KeyHint] = &[
 
 const DE_HINTS: &[KeyHint] = &[
     KeyHint::new("Links/Rechts / A/D", "Lenken"),
-    KeyHint::new("Hoch/W / R2/B1", "Gas geben"),
+    KeyHint::new("Hoch/W / R2", "Gas geben"),
     KeyHint::new("Runter/S / L2/B4", "Bremsen"),
     KeyHint::new("Leertaste / B2/R1", "Huepfen & Drift"),
     KeyHint::new("E / B3/L1", "Item nutzen"),

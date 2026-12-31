@@ -818,6 +818,19 @@ impl ConsoleSession {
         true
     }
 
+    /// Opens the centered Controller Guide (`CONTROLS`) modal directly (freezes gameplay ticks while open).
+    pub fn open_controls(&mut self) -> bool {
+        if let Some(game) = self.active_game.as_game_mut() {
+            game.suspend_clock();
+        }
+        self.modal = ConsoleModal::Controls {
+            return_to_menu: false,
+        };
+        self.exit_hold.reset();
+        self.dirty = self.dirty.merge(RenderDirty::Modal);
+        true
+    }
+
     /// Opens or closes the centered `Select` menu modal (freezes gameplay ticks while open).
     pub fn toggle_menu(&mut self) -> bool {
         if matches!(self.modal, ConsoleModal::None) {
@@ -1262,6 +1275,16 @@ impl ConsoleSession {
                     return true;
                 }
 
+                // When Controls was opened directly via Select in gameplay, pressing Select opens GAME MENU.
+                if return_action.is_none()
+                    && matches!(self.mode, ConsoleMode::Playing(_))
+                    && button_pressed(pad, prev, MENU_GAMEPAD_BUTTON)
+                {
+                    self.open_menu();
+                    self.dirty = RenderDirty::Full;
+                    return true;
+                }
+
                 // Only B2 (right face button, PS4 Circle) exits/returns from sub-modals.
                 if button_pressed(pad, prev, BACK_GAMEPAD_BUTTON) {
                     return self.close_sub_modal(return_action);
@@ -1398,9 +1421,9 @@ impl ConsoleSession {
                     self.return_to_launcher();
                     return true;
                 }
-                // Select (B9) opens the centered Game Menu modal and freezes gameplay.
+                // Select (B9) opens the game-specific Controller Guide modal directly and freezes gameplay.
                 if button_pressed(pad, prev, MENU_GAMEPAD_BUTTON) {
-                    return self.open_menu();
+                    return self.open_controls();
                 }
                 // Right analog stick is strictly a launcher screenshot-switcher and does nothing in-game.
                 if pad.dirs() == prev.dirs() && pad.buttons() == prev.buttons() {

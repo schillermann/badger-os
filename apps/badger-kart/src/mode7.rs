@@ -17,6 +17,11 @@ pub const BADGER_KART_SURFACE_ID: u32 = 0x424B_5254;
 
 const DIVIDER_COLOR: Color = Color::rgb(18, 22, 36);
 const MAX_VISIBLE_SPRITES: usize = 28;
+/// Distance in world texels between the trailing Mode-7 camera and the player's kart.
+///
+/// Chosen so the player's world position projects to `bottom_y ≈ vp.h - 10 * scale` on the
+/// Mode-7 perspective floor across 1P (`320×180`), 2P (`320×89`), and 4P (`159×89`) viewports.
+const CAMERA_TRAIL_TEXELS: i32 = 26;
 
 /// Immutable snapshot of race state needed to render a scanline or pixel.
 #[derive(Clone, Copy)]
@@ -229,9 +234,9 @@ impl<'a> RaceScene<'a> {
         let cos_a = cos_q10_fine(cam_angle_q8);
         let sin_a = sin_q10_fine(cam_angle_q8);
 
-        // Camera trails 38 texels behind the kart so the player sees their kart + track ahead.
-        let cam_x_tex = kart.x_texel() - ((cos_a * 38) >> TRIG_SHIFT);
-        let cam_y_tex = kart.y_texel() - ((sin_a * 38) >> TRIG_SHIFT);
+        // Camera trails behind the kart so the player sits on their exact Mode-7 floor position.
+        let cam_x_tex = kart.x_texel() - ((cos_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
+        let cam_y_tex = kart.y_texel() - ((sin_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
 
         // 1. Sky + parallax horizon OR Mode-7 perspective ground scanline.
         if local_y < horizon_y {
@@ -283,34 +288,37 @@ impl<'a> RaceScene<'a> {
             }
         }
 
-        // 2. Depth-sorted billboard sprites (other karts, item boxes, hazards, scenery props).
+        // 2. Depth-sorted billboard sprites interleaved with the player's own kart at
+        //    `depth == CAMERA_TRAIL_TEXELS` (back-to-front painter's order).
         let (sprites, sprite_count) =
             self.collect_projected_sprites(vp, cam_x_tex, cam_y_tex, cos_a, sin_a, horizon_y);
-        for spr in &sprites[..sprite_count] {
-            let top_y = spr.bottom_y - spr.height;
-            if (local_y as i32) < top_y || (local_y as i32) >= spr.bottom_y {
-                continue;
-            }
-            let sy = (local_y as i32) - top_y;
-            let x_min = (spr.sx - spr.half_w).max(local_x0 as i32);
-            let x_max = (spr.sx + spr.half_w).min((local_x0 as i32) + (dst.len() as i32));
-            if x_min >= x_max {
-                continue;
-            }
-            let w_full = (spr.half_w * 2).max(1);
-            let h_full = spr.height.max(1);
-            for sx_px in x_min..x_max {
-                let u_norm = ((sx_px - (spr.sx - spr.half_w)) * 16) / w_full;
-                let v_norm = (sy * 16) / h_full;
-                if let Some(c) = sample_billboard_pixel(spr.kind, u_norm, v_norm, theme, self.tick)
-                {
-                    dst[(sx_px - (local_x0 as i32)) as usize] = c;
-                }
-            }
-        }
+        let active_sprites = &sprites[..sprite_count];
+        let split = active_sprites
+            .iter()
+            .position(|spr| spr.depth < CAMERA_TRAIL_TEXELS)
+            .unwrap_or(sprite_count);
 
-        // 3. Player's own kart in foreground bottom-center.
+        draw_billboard_sprites_row(
+            &active_sprites[..split],
+            local_x0,
+            local_y,
+            theme,
+            self.tick,
+            dst,
+        );
+
+        // 3. Player's own kart at `depth == CAMERA_TRAIL_TEXELS`.
         draw_player_kart_row(vp, kart, local_x0, local_y, self.tick, dst);
+
+        // Sprites strictly behind the player (closer to the camera) occlude the player kart.
+        draw_billboard_sprites_row(
+            &active_sprites[split..],
+            local_x0,
+            local_y,
+            theme,
+            self.tick,
+            dst,
+        );
 
         // 4. Live minimap in 1-player fullscreen mode (bottom-right corner).
         if self.human_count <= 1 {
@@ -378,7 +386,8 @@ impl<'a> RaceScene<'a> {
                 count += 1;
             };
 
-        // Rival karts.
+        // Rival karts (base 12×10 projects to 48×40 at `forward == CAMERA_TRAIL_TEXELS`, matching
+        // the player kart sprite dimensions).
         for (slot, other) in self.karts.iter().enumerate() {
             if slot == vp.kart_slot {
                 continue;
@@ -386,8 +395,8 @@ impl<'a> RaceScene<'a> {
             push_world(
                 other.x_texel(),
                 other.y_texel(),
-                20,
-                16,
+                12,
+                10,
                 other.hop_z(),
                 SpriteKind::Kart {
                     slot: slot as u8,
@@ -402,7 +411,7 @@ impl<'a> RaceScene<'a> {
         // Active item boxes.
         for (idx, spawn) in self.track.item_boxes().iter().enumerate() {
             if self.item_box_cooldowns[idx] == 0 {
-                push_world(spawn.x, spawn.y, 12, 12, 0, SpriteKind::ItemBox);
+                push_world(spawn.x, spawn.y, 10, 10, 0, SpriteKind::ItemBox);
             }
         }
 
@@ -412,7 +421,7 @@ impl<'a> RaceScene<'a> {
                 HazardKind::Banana => SpriteKind::Banana,
                 HazardKind::BadgerShell => SpriteKind::BadgerShell,
             };
-            push_world(hazard.x_texel(), hazard.y_texel(), 10, 10, 0, kind);
+            push_world(hazard.x_texel(), hazard.y_texel(), 8, 8, 0, kind);
         }
 
         // Trackside scenery props.
@@ -600,6 +609,37 @@ fn render_sky_row(
         }
 
         *slot = c;
+    }
+}
+
+fn draw_billboard_sprites_row(
+    sprites: &[ProjectedSprite],
+    local_x0: u32,
+    local_y: u32,
+    theme: &TrackTheme,
+    tick: u32,
+    dst: &mut [Color],
+) {
+    for spr in sprites {
+        let top_y = spr.bottom_y - spr.height;
+        if (local_y as i32) < top_y || (local_y as i32) >= spr.bottom_y {
+            continue;
+        }
+        let sy = (local_y as i32) - top_y;
+        let x_min = (spr.sx - spr.half_w).max(local_x0 as i32);
+        let x_max = (spr.sx + spr.half_w).min((local_x0 as i32) + (dst.len() as i32));
+        if x_min >= x_max {
+            continue;
+        }
+        let w_full = (spr.half_w * 2).max(1);
+        let h_full = spr.height.max(1);
+        for sx_px in x_min..x_max {
+            let u_norm = ((sx_px - (spr.sx - spr.half_w)) * 16) / w_full;
+            let v_norm = (sy * 16) / h_full;
+            if let Some(c) = sample_billboard_pixel(spr.kind, u_norm, v_norm, theme, tick) {
+                dst[(sx_px - (local_x0 as i32)) as usize] = c;
+            }
+        }
     }
 }
 
@@ -1127,5 +1167,112 @@ mod tests {
         assert_ne!(berry, banana);
         assert_ne!(banana, shell);
         assert_ne!(berry, shell);
+    }
+
+    #[test]
+    fn rival_side_by_side_matches_player_kart_scale_and_baseline() {
+        use crate::entity::ControllerKind;
+        use crate::math::POS_SHIFT;
+        use crate::track::TrackId;
+
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let mut karts = [
+            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
+            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
+        ];
+        // Place rival 1 exactly side-by-side with player 0 (same forward, 16 texels lateral).
+        let ang = karts[0].angle_q8();
+        let cos_a = cos_q10_fine(ang);
+        let sin_a = sin_q10_fine(ang);
+        let dx_lat = (-sin_a * 16) >> TRIG_SHIFT;
+        let dy_lat = (cos_a * 16) >> TRIG_SHIFT;
+        let target_x = karts[0].x_texel() + dx_lat;
+        let target_y = karts[0].y_texel() + dy_lat;
+        karts[1].apply_bump(
+            (target_x - karts[1].x_texel()) << POS_SHIFT,
+            (target_y - karts[1].y_texel()) << POS_SHIFT,
+        );
+
+        let hazards = [None; MAX_HAZARDS];
+        let cds = [0u16; MAX_ITEM_BOXES];
+        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+
+        let vp = Viewport {
+            x: 0,
+            y: 0,
+            w: SURFACE_WIDTH,
+            h: SURFACE_HEIGHT,
+            kart_slot: 0,
+        };
+        let horizon_y = (vp.h * 36) / 100;
+        let cam_x = karts[0].x_texel() - ((cos_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
+        let cam_y = karts[0].y_texel() - ((sin_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
+        let (sprites, count) =
+            scene.collect_projected_sprites(vp, cam_x, cam_y, cos_a, sin_a, horizon_y);
+
+        let rival = sprites[..count]
+            .iter()
+            .find(|s| matches!(s.kind, SpriteKind::Kart { slot: 1, .. }))
+            .expect("side-by-side rival kart must be projected");
+
+        // Player kart in 1P is 48×40 with bottom_y = 160; side-by-side rival must match closely.
+        assert!((rival.height - 40).abs() <= 2, "height={}", rival.height);
+        assert!(
+            (rival.half_w * 2 - 48).abs() <= 4,
+            "width={}",
+            rival.half_w * 2
+        );
+        assert!(
+            (rival.bottom_y - 160).abs() <= 2,
+            "bottom_y={}",
+            rival.bottom_y
+        );
+    }
+
+    #[test]
+    fn rival_behind_player_is_sorted_in_front_of_player_kart() {
+        use crate::entity::ControllerKind;
+        use crate::math::POS_SHIFT;
+        use crate::track::TrackId;
+
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let mut karts = [
+            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
+            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
+        ];
+        // Move rival 1 to 6 texels directly behind player 0 (between camera and player).
+        let ang = karts[0].angle_q8();
+        let cos_a = cos_q10_fine(ang);
+        let sin_a = sin_q10_fine(ang);
+        let back_x = karts[0].x_texel() - ((cos_a * 6) >> TRIG_SHIFT);
+        let back_y = karts[0].y_texel() - ((sin_a * 6) >> TRIG_SHIFT);
+        karts[1].apply_bump(
+            (back_x - karts[1].x_texel()) << POS_SHIFT,
+            (back_y - karts[1].y_texel()) << POS_SHIFT,
+        );
+
+        let hazards = [None; MAX_HAZARDS];
+        let cds = [0u16; MAX_ITEM_BOXES];
+        let scene = RaceScene::new(&track, &karts, [1, 2, 3, 4], &hazards, &cds, 0, 0, 1);
+
+        // At row y=150 (lower center where both karts overlap), rival 1 (blue) is closer to
+        // camera than player 0 (red), so rival 1's body color must occlude player 0's body.
+        let (p0_body, _) = racer_kart_colors(0);
+        let (p1_body, _) = racer_kart_colors(1);
+        let mut row = [Color::rgb(0, 0, 0); SURFACE_WIDTH as usize];
+        scene.sample_row(0, 150, &mut row);
+        let center_slice = &row[145..175];
+        assert!(
+            center_slice.contains(&p1_body),
+            "closer rival kart behind player must be visible in front of player"
+        );
+        assert!(
+            !center_slice.contains(&p0_body),
+            "player kart must not be drawn on top of a closer rival kart behind it"
+        );
     }
 }

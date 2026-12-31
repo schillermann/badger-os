@@ -168,9 +168,6 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
             if let Some(c) = draw_label(x, y, 258, 40, "R1: DRIFT", LINE_PRIMARY) {
                 return Some(c);
             }
-            if let Some(c) = draw_label(x, y, 260, 51, "B1: GAS", LINE_PRIMARY) {
-                return Some(c);
-            }
             if let Some(c) = draw_label(x, y, 260, 64, "B2: DRIFT", LINE_PRIMARY) {
                 return Some(c);
             }
@@ -306,11 +303,10 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
     let (b1_col, b2_col, b3_col, b4_col) = match ctx {
         ControllerHelpContext::Launcher => (LINE_SOFT, LINE_SOFT, LINE_PRIMARY, LINE_SOFT),
         ControllerHelpContext::BadgerMaze => (LINE_SOFT, LINE_SOFT, LINE_SOFT, LINE_PRIMARY),
-        ControllerHelpContext::BomberBadger
-        | ControllerHelpContext::BadgerFall
-        | ControllerHelpContext::BadgerKart => {
+        ControllerHelpContext::BomberBadger | ControllerHelpContext::BadgerFall => {
             (LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY)
         }
+        ControllerHelpContext::BadgerKart => (LINE_SOFT, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY),
     };
     if on_circle_ring(x, y, 226, 54, 6) {
         return Some(b1_col);
@@ -433,4 +429,32 @@ const fn dist2(x: i32, y: i32, cx: i32, cy: i32) -> i32 {
     let dx = x - cx;
     let dy = y - cy;
     dx * dx + dy * dy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badger_kart_guide_shows_r2_gas_and_omits_b1_label() {
+        let art = ControllerHelpArt::new(ControllerHelpContext::BadgerKart);
+
+        // R2: GAS label area (x = 258..300, y = 30..37) must contain primary-lit pixels.
+        let r2_lit = (30..37).any(|y| {
+            (258..300).any(|x| art.sample(CONTROLLER_HELP_SURFACE_ID, x, y) == LINE_PRIMARY)
+        });
+        assert!(r2_lit, "Badger Kart guide must render R2: GAS label");
+
+        // Former B1: GAS label area (x = 260..302, y = 51..58) must be empty background.
+        let b1_lit = (51..58)
+            .any(|y| (260..302).any(|x| art.sample(CONTROLLER_HELP_SURFACE_ID, x, y) != MODAL_BG));
+        assert!(!b1_lit, "Badger Kart guide must not render any B1 label");
+
+        // Face button 1 ring (226, 48) should be dimmed (LINE_SOFT) since B1 is unmapped.
+        assert_eq!(
+            art.sample(CONTROLLER_HELP_SURFACE_ID, 226, 48),
+            LINE_SOFT,
+            "Face button 1 should be dimmed when unmapped"
+        );
+    }
 }

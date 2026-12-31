@@ -8,7 +8,7 @@
 use core::fmt::{self, Write};
 
 use crate::font::{Font, RoundedBox, RoundedOutline, SystemFont};
-use crate::modal::{ModalButtonFrame, ModalCard, ModalMetrics, ModalTitle};
+use crate::modal::{ModalButtonFrame, ModalCard, ModalMetrics, ModalTitle, MODAL_TEXT_PRIMARY};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 
 /// Maximum UTF-8 byte length of one declarative HUD label or value string.
@@ -561,11 +561,13 @@ impl HudSetupOption {
     }
 }
 
-/// Cohesive value object describing a pre-match setup modal (e.g. track/stage + class/max wins).
+/// Cohesive value object describing a pre-match setup modal (e.g. track/stage + class/max wins)
+/// with an optional third action button (e.g. `ITEMS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HudMatchSetup {
     title: HudText,
     options: [HudSetupOption; 2],
+    action_button: Option<HudText>,
     hint: HudText,
     focused_row: u8,
 }
@@ -582,9 +584,17 @@ impl HudMatchSetup {
         Self {
             title,
             options,
+            action_button: None,
             hint,
             focused_row,
         }
+    }
+
+    /// Returns a copy adding a centered third action button row below the two selectors.
+    #[must_use]
+    pub const fn with_action_button(mut self, label: HudText) -> Self {
+        self.action_button = Some(label);
+        self
     }
 
     /// Borrowed modal title.
@@ -593,16 +603,111 @@ impl HudMatchSetup {
         self.title.as_str()
     }
 
-    /// Selectable option rows (0 = level design, 1 = max wins).
+    /// Selectable option rows (0 = level design / track, 1 = max wins / class).
     #[must_use]
     pub const fn options(&self) -> &[HudSetupOption; 2] {
         &self.options
     }
 
-    /// Active focused row (`0` or `1`).
+    /// Optional centered third action button label (row `2`).
+    #[must_use]
+    pub fn action_button(&self) -> Option<&str> {
+        self.action_button.as_ref().map(HudText::as_str)
+    }
+
+    /// Active focused row (`0`, `1`, or `2` when an action button is present).
     #[must_use]
     pub const fn focused_row(&self) -> u8 {
         self.focused_row
+    }
+}
+
+/// One titled entry with a concise description inside [`HudInfoList`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudInfoEntry {
+    name: &'static str,
+    description: &'static str,
+    accent: Color,
+}
+
+impl HudInfoEntry {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(name: &'static str, description: &'static str, accent: Color) -> Self {
+        Self {
+            name,
+            description,
+            accent,
+        }
+    }
+
+    /// Entry title (e.g. item name).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Short description of what the entry does.
+    #[must_use]
+    pub const fn description(&self) -> &'static str {
+        self.description
+    }
+
+    /// Accent color used for the title and left indicator bar.
+    #[must_use]
+    pub const fn accent(&self) -> Color {
+        self.accent
+    }
+}
+
+/// Cohesive value object describing a read-only reference modal (e.g. Badger Kart Items guide).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudInfoList {
+    title: &'static str,
+    close_label: &'static str,
+    footer: &'static str,
+    entries: &'static [HudInfoEntry],
+}
+
+impl HudInfoList {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(
+        title: &'static str,
+        close_label: &'static str,
+        footer: &'static str,
+        entries: &'static [HudInfoEntry],
+    ) -> Self {
+        Self {
+            title,
+            close_label,
+            footer,
+            entries,
+        }
+    }
+
+    /// Modal title shown at the top-left.
+    #[must_use]
+    pub const fn title(&self) -> &'static str {
+        self.title
+    }
+
+    /// Close/back hint shown at the top-right.
+    #[must_use]
+    pub const fn close_label(&self) -> &'static str {
+        self.close_label
+    }
+
+    /// Footer hint shown centered at the bottom.
+    #[must_use]
+    pub const fn footer(&self) -> &'static str {
+        self.footer
+    }
+
+    /// Ordered reference entries listed in the modal body.
+    #[must_use]
+    pub const fn entries(&self) -> &'static [HudInfoEntry] {
+        self.entries
     }
 }
 
@@ -879,8 +984,10 @@ pub enum HudOverlay {
     NameEntry(HudNameEntry),
     /// Game-over Hall of Fame leaderboard.
     Leaderboard(HudLeaderboard),
-    /// Interactive pre-match setup modal (level design + max wins).
+    /// Interactive pre-match setup modal (level design + max wins + optional action button).
     MatchSetup(HudMatchSetup),
+    /// Read-only reference modal listing titled entries with descriptions (e.g. Items guide).
+    InfoList(HudInfoList),
     /// Top & bottom champion banner leaving the center unobstructed for the winner animation.
     Champion(HudChampionBanner),
 }
@@ -1485,6 +1592,7 @@ impl GameHudPainter {
             HudOverlay::NameEntry(entry) => self.paint_name_entry(fb, entry),
             HudOverlay::Leaderboard(board) => self.paint_leaderboard(fb, board),
             HudOverlay::MatchSetup(setup) => self.paint_match_setup(fb, setup),
+            HudOverlay::InfoList(list) => self.paint_info_list(fb, list),
             HudOverlay::Champion(_) => {}
         }
     }
@@ -1505,8 +1613,12 @@ impl GameHudPainter {
                 + font.measure_width(bracketed.as_str());
             content_w = content_w.max(row_content_w + btn_pad_x * 2);
         }
+        if let Some(action) = setup.action_button {
+            content_w = content_w.max(font.measure_width(action.as_str()) + btn_pad_x * 2);
+        }
 
-        let metrics = ModalMetrics::for_rows(play, content_w, setup.options.len() as u32, s);
+        let row_count = setup.options.len() as u32 + u32::from(setup.action_button.is_some());
+        let metrics = ModalMetrics::for_rows(play, content_w, row_count, s);
         ModalCard::new(
             metrics,
             ModalTitle::Centered(setup.title.as_str()),
@@ -1538,6 +1650,102 @@ impl GameHudPainter {
             let val_w = font.measure_width(val_text.as_str());
             let vx = row_rect.right().saturating_sub(val_w + btn_pad_x);
             font.paint_text(fb, vx, ty, val_text.as_str(), frame.text_color());
+        }
+
+        if let Some(action) = setup.action_button {
+            let idx = setup.options.len();
+            let is_focused = usize::from(setup.focused_row) == idx;
+            let row_rect = metrics.row_rect(idx as u32, s);
+            let frame = ModalButtonFrame::standard(row_rect, is_focused);
+            frame.draw(fb);
+
+            let label = action.as_str();
+            let lw = font.measure_width(label);
+            let lx = row_rect.x() + row_rect.width().saturating_sub(lw) / 2;
+            let ly = row_rect.y() + row_rect.height().saturating_sub(font.line_height()) / 2;
+            font.paint_text(fb, lx, ly, label, frame.text_color());
+        }
+    }
+
+    fn paint_info_list<F: Framebuffer>(&self, fb: &mut F, list: &HudInfoList) {
+        let play = self.layout.play_rect();
+        let s = self.layout.text_scale();
+        let font = SystemFont::scaled(s);
+        let line_h = font.line_height();
+        let pad_x = 16 * s;
+        let pad_y = 12 * s;
+        let header_h = line_h + 10 * s;
+        let footer_h = line_h + 10 * s;
+        let bar_w = 3 * s;
+        let bar_gap = 8 * s;
+        let text_indent = bar_w + bar_gap;
+        let entry_line_gap = 3 * s;
+        let entry_text_h = line_h * 2 + entry_line_gap;
+        let entry_gap = 10 * s;
+
+        let header_w = font.measure_width(list.title) + 16 * s + font.measure_width(list.close_label);
+        let mut content_w = header_w.max(font.measure_width(list.footer));
+        for entry in list.entries {
+            let row_w = text_indent
+                + font
+                    .measure_width(entry.name)
+                    .max(font.measure_width(entry.description));
+            content_w = content_w.max(row_w);
+        }
+
+        let count = list.entries.len() as u32;
+        let body_h = count * entry_text_h + count.saturating_sub(1) * entry_gap + 16 * s;
+        let modal_w = (content_w + pad_x * 2).min(play.width().saturating_sub(16 * s));
+        let modal_h = (pad_y * 2 + header_h + body_h + footer_h)
+            .min(play.height().saturating_sub(16 * s));
+        let modal_x = play.x() + play.width().saturating_sub(modal_w) / 2;
+        let modal_y = play.y() + play.height().saturating_sub(modal_h) / 2;
+        let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+        let metrics = ModalMetrics::new(
+            modal,
+            pad_x,
+            pad_y,
+            modal.y() + pad_y + header_h,
+            modal.bottom().saturating_sub(footer_h + pad_y / 2),
+        );
+        ModalCard::new(
+            metrics,
+            ModalTitle::LeftWithClose {
+                title: list.title,
+                close: list.close_label,
+            },
+            list.footer,
+            s,
+        )
+        .draw(fb);
+
+        let body_clip = Rect::new(
+            modal.x() + pad_x,
+            metrics.header_div_y() + 1,
+            modal.width().saturating_sub(pad_x * 2),
+            metrics
+                .footer_div_y()
+                .saturating_sub(metrics.header_div_y() + 1),
+        );
+        let mut clipped = ClippedFramebuffer::new(fb, body_clip);
+        let mut y = metrics.header_div_y() + 9 * s;
+        let x0 = modal.x() + pad_x;
+        let text_x = x0 + text_indent;
+        for entry in list.entries {
+            if y >= metrics.footer_div_y() {
+                break;
+            }
+            clipped.fill_rect(Rect::new(x0, y, bar_w, entry_text_h), entry.accent);
+            font.paint_text(&mut clipped, text_x, y, entry.name, entry.accent);
+            font.paint_text(
+                &mut clipped,
+                text_x,
+                y + line_h + entry_line_gap,
+                entry.description,
+                MODAL_TEXT_PRIMARY,
+            );
+            y = y.saturating_add(entry_text_h + entry_gap);
         }
     }
 
@@ -2870,6 +3078,99 @@ mod tests {
         assert!(
             focus_y(&fb1) > focus_y(&fb0),
             "focused_row=1 must highlight lower button row than focused_row=0"
+        );
+    }
+
+    #[test]
+    fn match_setup_with_action_button_and_info_list_render_modal_chrome() {
+        use crate::modal::{MODAL_ACCENT, MODAL_ACCENT_SOFT, MODAL_ACTIVE_RING, MODAL_BG};
+
+        let make_setup = |focus| {
+            GameHud::empty().with_overlay(HudOverlay::MatchSetup(
+                HudMatchSetup::new(
+                    HudText::from_str_lossy("BADGER KART"),
+                    [
+                        HudSetupOption::new(
+                            HudText::from_str_lossy("TRACK"),
+                            HudText::from_str_lossy("Badger Circuit"),
+                        ),
+                        HudSetupOption::new(
+                            HudText::from_str_lossy("CLASS"),
+                            HudText::from_str_lossy("100CC"),
+                        ),
+                    ],
+                    HudText::from_str_lossy("ENTER/B3 RACE  ARROWS SELECT"),
+                    focus,
+                )
+                .with_action_button(HudText::from_str_lossy("ITEMS")),
+            ))
+        };
+
+        let layout =
+            GameHudLayout::compute_for_hud(Rect::new(0, 0, 640, 360), 320, 180, &make_setup(0));
+        let mut fb1 = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
+        let mut fb2 = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
+        GameHudPainter::new(layout).paint(&mut fb1, &make_setup(1));
+        GameHudPainter::new(layout).paint(&mut fb2, &make_setup(2));
+
+        let focus_y = |fb: &FakeFramebuffer<{ 640 * 360 }>| {
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in 0..360 {
+                for x in 0..640 {
+                    let c = fb.get_pixel(x, y);
+                    if c == MODAL_ACCENT_SOFT || c == MODAL_ACTIVE_RING {
+                        sum += u64::from(y);
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count > 0);
+            sum / count
+        };
+        assert!(
+            focus_y(&fb2) > focus_y(&fb1),
+            "focused_row=2 (action button) must highlight below focused_row=1"
+        );
+
+        const ENTRIES: &[HudInfoEntry] = &[
+            HudInfoEntry::new(
+                "TURBO BERRY",
+                "Instant speed boost, ignores off-road",
+                Color::rgb(255, 86, 92),
+            ),
+            HudInfoEntry::new(
+                "BANANA",
+                "Drop behind to spin out rivals",
+                Color::rgb(255, 224, 38),
+            ),
+        ];
+        let info_hud = GameHud::empty().with_overlay(HudOverlay::InfoList(HudInfoList::new(
+            "ITEMS",
+            "B2: BACK",
+            "B2 / ENTER: BACK",
+            ENTRIES,
+        )));
+        let mut fb_info = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
+        GameHudPainter::new(layout).paint(&mut fb_info, &info_hud);
+
+        let mut saw_bg = false;
+        let mut saw_accent = false;
+        let mut saw_berry = false;
+        let mut saw_banana = false;
+        for y in 0..360 {
+            for x in 0..640 {
+                let c = fb_info.get_pixel(x, y);
+                saw_bg |= c == MODAL_BG;
+                saw_accent |= c == MODAL_ACCENT;
+                saw_berry |= c == Color::rgb(255, 86, 92);
+                saw_banana |= c == Color::rgb(255, 224, 38);
+            }
+        }
+        assert!(saw_bg && saw_accent, "info list must paint modal card");
+        assert!(
+            saw_berry && saw_banana,
+            "info list must paint each entry's accent bar and title"
         );
     }
 }
