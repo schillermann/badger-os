@@ -1220,8 +1220,9 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
         }
     }
 
-    /// Draws the gorilla rising behind the rooftop terrace so the floor and back balustrade
-    /// (`y = 96..104`) occlude its body while its face peeks upward over the railing up to its nose.
+    /// Draws a massive King-Kong-scale gorilla rising behind the rooftop terrace so the floor and
+    /// back balustrade (`y = 96..104`) occlude its body while its giant face peeks upward over the
+    /// railing up to its nose.
     fn draw_parapet_gorilla_behind(&mut self, peek: ParapetGorilla) {
         let rise = peek.rise();
         if rise <= 0 {
@@ -1232,61 +1233,103 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
         let parapet_y = 96;
         let hy = parapet_y - rise;
 
+        let fur_deep = Color::rgb(0x0B, 0x0C, 0x12);
         let fur_dark = Color::rgb(0x16, 0x17, 0x20);
         let fur_mid = Color::rgb(0x28, 0x2B, 0x36);
+        let fur_hi = Color::rgb(0x3C, 0x40, 0x50);
         let silverback = Color::rgb(0x88, 0x90, 0xA4);
         let face_skin = Color::rgb(0x3E, 0x3A, 0x42);
-        let eye_white = Color::rgb(0xF2, 0xEC, 0xDC);
+        let face_hi = Color::rgb(0x54, 0x4E, 0x5A);
+        let eye_white = Color::rgb(0xF4, 0xEE, 0xDC);
+        let eye_amber = Color::rgb(0xD8, 0x92, 0x2C);
 
-        // Dark shoulders behind the balustrade openings (occluded by the terrace & stone rail).
-        self.canvas.rect(cx - 10, parapet_y, 20, 8, fur_dark);
-        self.canvas.rect(cx - 8, parapet_y + 1, 16, 2, silverback);
-
-        // Domed gorilla skull, crest, ears & heavy brow ridge peeking over the back balustrade.
-        self.canvas.rect(cx - 3, hy - 2, 6, 2, fur_dark); // Sagittal crest
-        self.canvas.rect(cx - 6, hy, 12, 11, fur_dark); // Head (occluded below parapet_y)
-        self.canvas.rect(cx - 7, hy + 2, 2, 3, face_skin); // Left ear
-        self.canvas.rect(cx + 5, hy + 2, 2, 3, face_skin); // Right ear
-        self.canvas.rect(cx - 5, hy + 1, 10, 2, fur_mid); // Heavy brow ridge
-
-        // Wide curious eyes glancing across the rooftop party (with occasional blink).
-        let blinking = (frame % 43) < 2;
-        if blinking {
-            self.canvas.rect(cx - 4, hy + 3, 3, 1, fur_mid);
-            self.canvas.rect(cx + 1, hy + 3, 3, 1, fur_mid);
-        } else {
-            let look = if ((frame / 18) % 2) == 0 { 0 } else { 1 };
-            self.canvas.rect(cx - 4, hy + 3, 2, 2, eye_white);
-            self.canvas.rect(cx + 2, hy + 3, 2, 2, eye_white);
-            self.canvas.px(cx - 4 + look, hy + 4, fur_dark);
-            self.canvas.px(cx + 2 + look, hy + 4, fur_dark);
+        // Massive looming shoulders behind the balustrade (occluded below y = 96 by terrace).
+        if rise >= 14 {
+            let sy = parapet_y - (rise - 14) / 3;
+            self.canvas.rect(cx - 34, sy, 68, 16, fur_dark);
+            self.canvas.rect(cx - 30, sy, 60, 4, silverback);
         }
 
-        // Broad gorilla nose & nostrils resting right above the stone balustrade (mouth stays hidden).
-        self.canvas.rect(cx - 4, hy + 6, 8, 4, face_skin);
-        self.canvas.px(cx - 2, hy + 8, fur_dark);
-        self.canvas.px(cx + 1, hy + 8, fur_dark);
+        // Giant domed gorilla skull, sagittal crest, furry cheeks & ears.
+        self.canvas.rect(cx - 6, hy - 6, 12, 2, fur_dark); // Top crest tuft
+        self.canvas.rect(cx - 11, hy - 4, 22, 4, fur_dark); // Sagittal crest
+        self.canvas.rect(cx - 8, hy - 3, 16, 2, fur_mid);
+        self.canvas.rect(cx - 18, hy, 36, 36, fur_dark); // Huge head (clipped at parapet_y)
+        self.canvas.rect(cx - 21, hy + 6, 42, 24, fur_dark); // Broad furry cheeks
+        self.canvas.rect(cx - 22, hy + 12, 44, 16, fur_mid); // Cheek fur texture
+        self.canvas.rect(cx - 17, hy + 1, 34, 3, fur_mid); // Crown sheen
+
+        // Big gorilla ears on both sides of the head.
+        self.canvas.rect(cx - 24, hy + 10, 4, 8, face_skin);
+        self.canvas.rect(cx - 23, hy + 12, 2, 4, fur_deep);
+        self.canvas.rect(cx + 20, hy + 10, 4, 8, face_skin);
+        self.canvas.rect(cx + 21, hy + 12, 2, 4, fur_deep);
+
+        // Heavy overhanging Kong brow ridge.
+        self.canvas.rect(cx - 16, hy + 6, 32, 5, fur_mid);
+        self.canvas.rect(cx - 14, hy + 6, 28, 1, fur_hi);
+        self.canvas.rect(cx - 15, hy + 11, 30, 2, fur_deep);
+
+        // Huge expressive Kong eyes glancing across the rooftop party (with occasional blink).
+        self.canvas.rect(cx - 13, hy + 12, 10, 6, fur_deep);
+        self.canvas.rect(cx + 3, hy + 12, 10, 6, fur_deep);
+        let blinking = (frame % 43) < 2;
+        if blinking {
+            self.canvas.rect(cx - 12, hy + 15, 8, 1, fur_mid);
+            self.canvas.rect(cx + 4, hy + 15, 8, 1, fur_mid);
+        } else {
+            let look = match (frame / 16) % 4 {
+                0 => -1,
+                2 => 1,
+                _ => 0,
+            };
+            self.canvas.rect(cx - 11, hy + 13, 6, 4, eye_white);
+            self.canvas.rect(cx + 5, hy + 13, 6, 4, eye_white);
+            // Intense amber iris + dark pupil + tiny glint.
+            self.canvas.rect(cx - 9 + look, hy + 13, 3, 4, eye_amber);
+            self.canvas.rect(cx + 7 + look, hy + 13, 3, 4, eye_amber);
+            self.canvas.rect(cx - 9 + look, hy + 14, 2, 2, fur_deep);
+            self.canvas.rect(cx + 7 + look, hy + 14, 2, 2, fur_deep);
+            self.canvas.px(cx - 10 + look, hy + 13, eye_white);
+            self.canvas.px(cx + 6 + look, hy + 13, eye_white);
+        }
+
+        // Massive broad gorilla nose & flared nostrils resting right above the stone balustrade.
+        self.canvas.rect(cx - 5, hy + 17, 10, 6, face_skin); // Nose bridge
+        self.canvas.rect(cx - 13, hy + 22, 26, 14, face_skin); // Broad flared nose & upper muzzle
+        self.canvas.rect(cx - 10, hy + 22, 20, 2, face_hi); // Nose ridge highlight
+        self.canvas.rect(cx - 8, hy + 26, 4, 3, fur_deep); // Left huge nostril
+        self.canvas.rect(cx + 4, hy + 26, 4, 3, fur_deep); // Right huge nostril
+        self.canvas.rect(cx - 1, hy + 25, 2, 6, fur_mid); // Nasal septum
     }
 
-    /// Draws the gorilla's furry knuckles gripping the top stone edge of the back balustrade.
+    /// Draws the giant gorilla's massive furry hands gripping the top of the back balustrade.
     fn draw_parapet_gorilla_hands(&mut self, peek: ParapetGorilla) {
-        if peek.rise() < 3 {
+        if peek.rise() < 8 {
             return;
         }
         let cx = peek.x();
         let rail_y = 96;
+        let fur_deep = Color::rgb(0x0B, 0x0C, 0x12);
         let fur_dark = Color::rgb(0x16, 0x17, 0x20);
+        let fur_mid = Color::rgb(0x28, 0x2B, 0x36);
         let face_skin = Color::rgb(0x3E, 0x3A, 0x42);
 
-        // Left & right furry hands hooked over the top of the stone balustrade.
-        self.canvas.rect(cx - 11, rail_y - 1, 4, 3, fur_dark);
-        self.canvas.rect(cx - 10, rail_y + 1, 3, 2, face_skin);
-        self.canvas.rect(cx + 7, rail_y - 1, 4, 3, fur_dark);
-        self.canvas.rect(cx + 7, rail_y + 1, 3, 2, face_skin);
+        // Massive left & right Kong paws hooked over the stone & gold balustrade rail.
+        for &hx in &[cx - 34, cx + 20] {
+            self.canvas.rect(hx, rail_y - 2, 14, 5, fur_dark);
+            self.canvas.rect(hx + 2, rail_y - 2, 10, 2, fur_mid);
+            // Four thick curled gorilla fingers gripping down over the front of the parapet.
+            for f in 0..4 {
+                let fx = hx + 1 + f * 3;
+                self.canvas.rect(fx, rail_y + 2, 2, 4, face_skin);
+                self.canvas.px(fx + 2, rail_y + 3, fur_deep);
+            }
+        }
     }
 
-    /// Draws the gorilla's head rising from behind Tower 8 (`x = 178..198, top_y = 48`) up to its
-    /// nose; Tower 8 is rendered immediately afterward to occlude everything below the nostrils.
+    /// Draws a giant King-Kong-scale gorilla head rising from behind Tower 8
+    /// (`x = 178..198, top_y = 48`) up to its nose; Tower 8 occludes everything below the nostrils.
     fn draw_skyscraper_gorilla_behind(&mut self, climb: SkyscraperGorilla) {
         let SkyscraperGorillaPose::Peeking { rise } = climb.pose() else {
             return;
@@ -1295,75 +1338,83 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
             return;
         }
         let frame = self.frame();
-        let cx = 187;
+        let cx = 188;
         let roof_y = 48;
         let hy = roof_y - rise;
 
+        let fur_deep = Color::rgb(0x0B, 0x0C, 0x12);
         let fur_dark = Color::rgb(0x16, 0x17, 0x20);
         let fur_mid = Color::rgb(0x28, 0x2B, 0x36);
         let face_skin = Color::rgb(0x3E, 0x3A, 0x42);
-        let eye_white = Color::rgb(0xF2, 0xEC, 0xDC);
+        let face_hi = Color::rgb(0x54, 0x4E, 0x5A);
+        let eye_white = Color::rgb(0xF4, 0xEE, 0xDC);
+        let eye_amber = Color::rgb(0xD8, 0x92, 0x2C);
 
-        // Domed skull, crest, ears & heavy brow ridge peeking over the skyscraper roof.
-        self.canvas.rect(cx - 3, hy - 1, 6, 1, fur_dark); // Sagittal crest
-        self.canvas.rect(cx - 5, hy, 10, 8, fur_dark); // Head (occluded below roof_y)
-        self.canvas.rect(cx - 6, hy + 2, 1, 2, face_skin); // Left ear
-        self.canvas.rect(cx + 5, hy + 2, 1, 2, face_skin); // Right ear
-        self.canvas.rect(cx - 4, hy + 1, 8, 2, fur_mid); // Heavy brow ridge
+        // Huge domed Kong skull, crest, ears & heavy brow ridge looming over the skyscraper roof.
+        self.canvas.rect(cx - 6, hy - 3, 12, 3, fur_dark); // Sagittal crest
+        self.canvas.rect(cx - 11, hy, 22, 20, fur_dark); // Giant head (occluded below roof_y)
+        self.canvas.rect(cx - 13, hy + 4, 26, 12, fur_dark); // Broad furry cheeks
+        self.canvas.rect(cx - 15, hy + 5, 2, 5, face_skin); // Left ear
+        self.canvas.rect(cx + 13, hy + 5, 2, 5, face_skin); // Right ear
+        self.canvas.rect(cx - 10, hy + 3, 20, 3, fur_mid); // Heavy brow ridge
+        self.canvas.rect(cx - 9, hy + 6, 18, 1, fur_deep);
 
         // Expressive eyes glancing left/right over the Manhattan skyline (with occasional blink).
         let blinking = (frame % 47) < 2;
         if blinking {
-            self.canvas.rect(cx - 3, hy + 3, 2, 1, fur_mid);
-            self.canvas.rect(cx + 1, hy + 3, 2, 1, fur_mid);
+            self.canvas.rect(cx - 7, hy + 8, 5, 1, fur_mid);
+            self.canvas.rect(cx + 2, hy + 8, 5, 1, fur_mid);
         } else {
             let look = if ((frame / 16) % 2) == 0 { 0 } else { 1 };
-            self.canvas.rect(cx - 3, hy + 3, 2, 1, eye_white);
-            self.canvas.rect(cx + 1, hy + 3, 2, 1, eye_white);
-            self.canvas.px(cx - 3 + look, hy + 3, fur_dark);
-            self.canvas.px(cx + 1 + look, hy + 3, fur_dark);
+            self.canvas.rect(cx - 7, hy + 7, 4, 3, eye_white);
+            self.canvas.rect(cx + 3, hy + 7, 4, 3, eye_white);
+            self.canvas.rect(cx - 6 + look, hy + 7, 2, 3, eye_amber);
+            self.canvas.rect(cx + 4 + look, hy + 7, 2, 3, eye_amber);
+            self.canvas.px(cx - 6 + look, hy + 8, fur_deep);
+            self.canvas.px(cx + 4 + look, hy + 8, fur_deep);
         }
 
         // Broad gorilla nose & nostrils resting right at the roofline (mouth stays hidden behind).
-        self.canvas.rect(cx - 3, hy + 5, 6, 3, face_skin);
-        self.canvas.px(cx - 2, hy + 6, fur_dark);
-        self.canvas.px(cx + 1, hy + 6, fur_dark);
+        self.canvas.rect(cx - 7, hy + 11, 14, 8, face_skin);
+        self.canvas.rect(cx - 5, hy + 11, 10, 1, face_hi);
+        self.canvas.rect(cx - 5, hy + 14, 3, 2, fur_deep);
+        self.canvas.rect(cx + 2, hy + 14, 3, 2, fur_deep);
     }
 
-    /// Draws the gorilla climbing up/down Tower 8's left wall (`x = 178`), or its knuckles
-    /// gripping the top roofline (`y = 48`) while peeking from behind the skyscraper.
+    /// Draws the giant King Kong gorilla climbing up/down Tower 8's left wall (`x = 178`), or its
+    /// massive paws gripping both edges of the skyscraper roofline (`y = 48`) while peeking over.
     fn draw_skyscraper_gorilla_front(&mut self, climb: SkyscraperGorilla) {
         let fur_dark = Color::rgb(0x16, 0x17, 0x20);
         let fur_mid = Color::rgb(0x28, 0x2B, 0x36);
         let silverback = Color::rgb(0x88, 0x90, 0xA4);
         let face_skin = Color::rgb(0x3E, 0x3A, 0x42);
-        let eye_white = Color::rgb(0xF2, 0xEC, 0xDC);
+        let eye_white = Color::rgb(0xF4, 0xEE, 0xDC);
 
         match climb.pose() {
             SkyscraperGorillaPose::Climbing { y } => {
                 let wall_x = 178;
-                let step = if ((self.frame() / 4) % 2) == 0 { 0 } else { 2 };
+                let step = if ((self.frame() / 4) % 2) == 0 { 0 } else { 3 };
 
-                // Compact distant gorilla climbing hand-over-hand up the skyscraper facade.
-                self.canvas.rect(wall_x - 6, y, 6, 7, fur_dark); // Torso
-                self.canvas.rect(wall_x - 6, y + 1, 3, 4, silverback); // Silverback patch
-                self.canvas.rect(wall_x - 5, y - 4, 4, 4, fur_dark); // Head
-                self.canvas.rect(wall_x - 3, y - 3, 2, 2, face_skin); // Muzzle facing wall
-                self.canvas.px(wall_x - 2, y - 3, eye_white); // Eye
-                                                              // Alternating clinging arms & legs gripping the skyscraper edge.
-                self.canvas.rect(wall_x - 3, y - 2 + step, 4, 2, fur_mid); // Upper arm
-                self.canvas.px(wall_x, y - 2 + step, face_skin); // Upper hand
-                self.canvas.rect(wall_x - 4, y + 5 - step, 4, 2, fur_mid); // Lower leg
-                self.canvas.px(wall_x - 1, y + 5 - step, face_skin); // Foot
+                // Giant King Kong climbing hand-over-hand up the skyscraper facade.
+                self.canvas.rect(wall_x - 13, y, 13, 15, fur_dark); // Massive torso
+                self.canvas.rect(wall_x - 13, y + 2, 7, 9, silverback); // Silverback mantle
+                self.canvas.rect(wall_x - 11, y - 8, 9, 8, fur_dark); // Giant domed head
+                self.canvas.rect(wall_x - 9, y - 10, 5, 2, fur_dark); // Sagittal crest
+                self.canvas.rect(wall_x - 6, y - 6, 5, 4, face_skin); // Broad muzzle
+                self.canvas.rect(wall_x - 5, y - 6, 2, 1, eye_white); // Eye
+                                                                      // Massive alternating arms & legs gripping onto the skyscraper facade.
+                self.canvas.rect(wall_x - 6, y - 4 + step, 9, 4, fur_mid); // Upper arm
+                self.canvas.rect(wall_x + 1, y - 4 + step, 3, 4, face_skin); // Upper fist
+                self.canvas.rect(wall_x - 8, y + 11 - step, 9, 4, fur_mid); // Lower leg
+                self.canvas.rect(wall_x - 1, y + 11 - step, 3, 4, face_skin); // Foot
             }
-            SkyscraperGorillaPose::Peeking { rise } if rise >= 3 => {
-                // Furry gorilla paws gripping the skyscraper roofline while peeking over.
-                let cx = 187;
+            SkyscraperGorillaPose::Peeking { rise } if rise >= 5 => {
+                // Huge furry Kong paws gripping both corners of Tower 8's roofline.
                 let roof_y = 48;
-                self.canvas.rect(cx - 7, roof_y, 3, 2, fur_dark);
-                self.canvas.rect(cx - 6, roof_y + 1, 2, 1, face_skin);
-                self.canvas.rect(cx + 4, roof_y, 3, 2, fur_dark);
-                self.canvas.rect(cx + 4, roof_y + 1, 2, 1, face_skin);
+                self.canvas.rect(175, roof_y - 1, 7, 4, fur_dark);
+                self.canvas.rect(177, roof_y + 2, 5, 2, face_skin);
+                self.canvas.rect(194, roof_y - 1, 7, 4, fur_dark);
+                self.canvas.rect(194, roof_y + 2, 5, 2, face_skin);
             }
             SkyscraperGorillaPose::Peeking { .. } => {}
         }
@@ -1444,12 +1495,12 @@ mod tests {
             "dancing couples must visibly animate on the rooftop dance floor (diff={dance_diff})"
         );
 
-        // Advance until the gorilla peeks over the back balustrade up to its nose.
+        // Advance until the giant gorilla peeks over the back balustrade up to its nose.
         let mut parapet_x = None;
         for _ in 0..400 {
             scene.step();
             if let Some(peek) = scene.parapet_gorilla() {
-                if peek.rise() == 10 {
+                if peek.rise() == 32 {
                     parapet_x = Some(peek.x());
                     break;
                 }
@@ -1463,21 +1514,21 @@ mod tests {
             MidnightRenderer::new(&mut canvas, &scene).draw();
         }
 
-        // Gorilla nose pixels must appear right above the balustrade (y=92..96) while the stone
-        // parapet (y=96..98) stays cleanly in front of the gorilla's lower face.
+        // Giant gorilla nose pixels must appear right above the balustrade (y=86..96) while the
+        // stone parapet (y=96..98) stays cleanly in front of the gorilla's lower face.
         let face_skin = Color::rgb(0x3E, 0x3A, 0x42);
         let stone_top = Color::rgb(0x6E, 0x72, 0x8A);
         let mut parapet_nose_pixels = 0u32;
-        for y in 92..96 {
-            for x in (px - 4) as u32..(px + 4) as u32 {
+        for y in 86..96 {
+            for x in (px - 13) as u32..(px + 13) as u32 {
                 if fb_parapet.get_pixel(x, y) == face_skin {
                     parapet_nose_pixels += 1;
                 }
             }
         }
         assert!(
-            parapet_nose_pixels >= 12,
-            "peeking gorilla nose must appear right above the back balustrade (pixels={parapet_nose_pixels})"
+            parapet_nose_pixels >= 100,
+            "giant peeking gorilla nose must appear right above the back balustrade (pixels={parapet_nose_pixels})"
         );
         assert_eq!(
             fb_parapet.get_pixel(px as u32, 96),
@@ -1490,7 +1541,7 @@ mod tests {
         for _ in 0..900 {
             scene.step();
             if let Some(climb) = scene.skyscraper_gorilla() {
-                if climb.pose() == (SkyscraperGorillaPose::Peeking { rise: 8 }) {
+                if climb.pose() == (SkyscraperGorillaPose::Peeking { rise: 18 }) {
                     saw_skyscraper_peek = true;
                     break;
                 }
@@ -1506,18 +1557,17 @@ mod tests {
             let mut canvas = PixelCanvas::new(&mut fb_peek);
             MidnightRenderer::new(&mut canvas, &scene).draw();
         }
-        let face_skin = Color::rgb(0x3E, 0x3A, 0x42);
         let mut nose_pixels = 0u32;
-        for y in 44..48 {
-            for x in 182..192 {
+        for y in 41..48 {
+            for x in 181..195 {
                 if fb_peek.get_pixel(x, y) == face_skin {
                     nose_pixels += 1;
                 }
             }
         }
         assert!(
-            nose_pixels >= 8,
-            "peeking gorilla nose must appear right above Tower 8's roofline (nose_pixels={nose_pixels})"
+            nose_pixels >= 40,
+            "giant peeking gorilla nose must appear right above Tower 8's roofline (nose_pixels={nose_pixels})"
         );
     }
 }

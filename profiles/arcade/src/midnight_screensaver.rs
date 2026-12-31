@@ -17,12 +17,12 @@ const MIDNIGHT_INITIAL_SEED: u32 = 0x1929_A7C0;
 /// the 4-second stereo siren audio sweep.
 const EMERGENCY_PASS_FRAMES: u16 = 80;
 
-/// Parapet gorilla peek timeline at 20 FPS (6.4 s total):
-/// rise behind balustrade (1.2 s), peek over rail up to nose (4.0 s), duck back down (1.2 s).
-const PARAPET_RISE_END: u16 = 24;
-const PARAPET_HOLD_END: u16 = 104;
-const PARAPET_GORILLA_TOTAL_FRAMES: u16 = 128;
-const PARAPET_PEEK_MAX_RISE: i32 = 10;
+/// Parapet gorilla peek timeline at 20 FPS (7.4 s total):
+/// rise behind balustrade (1.6 s), peek over rail up to nose (4.2 s), duck back down (1.6 s).
+const PARAPET_RISE_END: u16 = 32;
+const PARAPET_HOLD_END: u16 = 116;
+const PARAPET_GORILLA_TOTAL_FRAMES: u16 = 148;
+const PARAPET_PEEK_MAX_RISE: i32 = 32;
 
 /// Active gorilla cameo hidden behind the rooftop terrace, peeking its face over the back
 /// balustrade (`y = 96`) up to its nose while gripping the stone rail.
@@ -72,12 +72,13 @@ impl ParapetGorilla {
 }
 
 /// Skyscraper gorilla climb-and-peek timeline at 20 FPS (9.0 s total):
-/// climb up (2.4 s), rise behind roof (0.7 s), peek up to nose (3.0 s), duck (0.7 s), climb down (2.2 s).
+/// climb up (2.4 s), rise behind roof (0.9 s), peek up to nose (2.8 s), duck (0.9 s), climb down (2.0 s).
 const SKYSCRAPER_CLIMB_UP_END: u16 = 48;
-const SKYSCRAPER_PEEK_RISE_END: u16 = 62;
+const SKYSCRAPER_PEEK_RISE_END: u16 = 66;
 const SKYSCRAPER_PEEK_HOLD_END: u16 = 122;
-const SKYSCRAPER_PEEK_DUCK_END: u16 = 136;
+const SKYSCRAPER_PEEK_DUCK_END: u16 = 140;
 const SKYSCRAPER_GORILLA_TOTAL_FRAMES: u16 = 180;
+const SKYSCRAPER_PEEK_MAX_RISE: i32 = 18;
 
 /// Current animation stage of the gorilla climbing & peeking behind the Manhattan skyscraper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,15 +110,17 @@ impl SkyscraperGorilla {
             let dt = (self.age - SKYSCRAPER_CLIMB_UP_END) as i32;
             let span = (SKYSCRAPER_PEEK_RISE_END - SKYSCRAPER_CLIMB_UP_END) as i32;
             SkyscraperGorillaPose::Peeking {
-                rise: (dt * 8) / span,
+                rise: (dt * SKYSCRAPER_PEEK_MAX_RISE) / span,
             }
         } else if self.age < SKYSCRAPER_PEEK_HOLD_END {
-            SkyscraperGorillaPose::Peeking { rise: 8 }
+            SkyscraperGorillaPose::Peeking {
+                rise: SKYSCRAPER_PEEK_MAX_RISE,
+            }
         } else if self.age < SKYSCRAPER_PEEK_DUCK_END {
             let dt = (self.age - SKYSCRAPER_PEEK_HOLD_END) as i32;
             let span = (SKYSCRAPER_PEEK_DUCK_END - SKYSCRAPER_PEEK_HOLD_END) as i32;
             SkyscraperGorillaPose::Peeking {
-                rise: 8 - (dt * 8) / span,
+                rise: SKYSCRAPER_PEEK_MAX_RISE - (dt * SKYSCRAPER_PEEK_MAX_RISE) / span,
             }
         } else {
             let dt = (self.age - SKYSCRAPER_PEEK_DUCK_END) as i32;
@@ -312,8 +315,8 @@ impl MidnightScene {
                 if climb {
                     self.gorilla = GorillaPhase::Skyscraper(SkyscraperGorilla::start());
                 } else {
-                    // Pick a clear center spot along the back balustrade between pillars (x=140..=180).
-                    let x = self.rng.range_u32(140, 180) as i32;
+                    // Pick a clear center spot along the back balustrade between pillars (x=154..=166).
+                    let x = self.rng.range_u32(154, 166) as i32;
                     self.gorilla = GorillaPhase::Parapet(ParapetGorilla::start(x));
                 }
             }
@@ -403,7 +406,7 @@ mod tests {
                     was_parapet = true;
                 }
                 assert!(
-                    (140..=180).contains(&peek.x()),
+                    (154..=166).contains(&peek.x()),
                     "parapet gorilla must peek in the open center balustrade stretch"
                 );
                 if peek.rise() == PARAPET_PEEK_MAX_RISE {
@@ -420,7 +423,9 @@ mod tests {
                 }
                 match climb.pose() {
                     SkyscraperGorillaPose::Climbing { .. } => saw_sky_climb = true,
-                    SkyscraperGorillaPose::Peeking { rise: 8 } => saw_sky_peek = true,
+                    SkyscraperGorillaPose::Peeking {
+                        rise: SKYSCRAPER_PEEK_MAX_RISE,
+                    } => saw_sky_peek = true,
                     SkyscraperGorillaPose::Peeking { .. } => {}
                 }
             } else {
