@@ -30,7 +30,7 @@ use badger_store::{
 };
 use badger_usb_dwc2::{
     Dwc2Clock, Dwc2DmaBuffer, Dwc2Fault, Dwc2GamepadDriver, Dwc2Host, Dwc2Speed, BCM2835_USB_BASE,
-    DWC2_MMIO_SPAN,
+    DWC2_MMIO_SPAN, MAX_DWC2_GAMEPADS,
 };
 
 /// Build version stamped at compile time by `cargo xtask build-rpi-zero` (e.g. `V0.1.0-84E107E`).
@@ -1324,10 +1324,11 @@ pub extern "C" fn kmain() -> ! {
         Dwc2GamepadDriver::new(Dwc2Host::new(usb_bus, Bcm2835DelayClock, usb_dma, 50_000));
     match gamepad.init_and_probe() {
         Ok(snpsid) => {
-            session.set_connected_gamepads(0b0001);
+            let mask = gamepad.connected_mask();
+            session.set_connected_gamepads(mask);
             let _ = writeln!(
                 uart,
-                "[badger-rpi-zero] USB HID gamepad ready (DWC2 GSNPSID={snpsid:#010x})"
+                "[badger-rpi-zero] USB HID gamepad ready (mask={mask:#06b}, DWC2 GSNPSID={snpsid:#010x})"
             );
         }
         Err(err) => {
@@ -1396,45 +1397,55 @@ pub extern "C" fn kmain() -> ! {
                 usb_last_raw = [0; 8];
                 usb_last_raw_len = 0;
                 status_dirty = true;
-                if gamepad.is_connected() {
-                    session.set_connected_gamepads(0b0001);
-                    let _ = writeln!(uart, "[badger-rpi-zero] USB HID gamepad hot-plugged");
+                let mask = gamepad.connected_mask();
+                session.set_connected_gamepads(mask);
+                if mask != 0 {
+                    let _ = writeln!(
+                        uart,
+                        "[badger-rpi-zero] USB HID gamepad hot-plugged (mask={mask:#06b})"
+                    );
                 } else {
-                    session.set_connected_gamepads(0);
                     let _ = writeln!(uart, "[badger-rpi-zero] USB HID gamepad disconnected");
                 }
             }
         }
 
-        // Poll USB Interrupt-IN at ~62.5 Hz (16 ms) — faster than the 40 Hz game tick while
-        // halving ARMv6 busy-wait time spent waiting for USB SOF/NAK frames.
+        // Poll USB Interrupt-IN at ~62.5 Hz (16 ms) across all connected gamepad slots.
         if gamepad.is_connected() && now_ms.saturating_sub(last_usb_poll_ms) >= 16 {
             last_usb_poll_ms = now_ms;
-            match gamepad.poll_gamepad_sample() {
-                Ok(Some(sample)) => {
-                    let first_ok = usb_ok == 0;
-                    usb_ok = usb_ok.saturating_add(1);
-                    if sample.raw_bytes() != usb_last_raw || sample.raw_len() != usb_last_raw_len {
-                        usb_last_raw = sample.raw_bytes();
-                        usb_last_raw_len = sample.raw_len();
-                        status_dirty = true;
-                    } else if first_ok {
-                        status_dirty = true;
-                    }
-                    if let Some(pad_state) = sample.state() {
-                        let _ = session.handle_input(ConsoleInput::Gamepad(pad_state));
-                    }
+            let mask = gamepad.connected_mask();
+            for slot in 0..MAX_DWC2_GAMEPADS {
+                if (mask & (1u8 << slot)) == 0 {
+                    continue;
                 }
-                Ok(None) => {
-                    usb_nak = usb_nak.saturating_add(1);
-                }
-                Err(fault) => {
-                    let code = encode_usb_fault(fault);
-                    if usb_err == 0 || usb_last_err != code {
-                        status_dirty = true;
+                match gamepad.poll_gamepad_sample_at(slot) {
+                    Ok(Some(sample)) => {
+                        let first_ok = usb_ok == 0;
+                        usb_ok = usb_ok.saturating_add(1);
+                        if sample.raw_bytes() != usb_last_raw
+                            || sample.raw_len() != usb_last_raw_len
+                        {
+                            usb_last_raw = sample.raw_bytes();
+                            usb_last_raw_len = sample.raw_len();
+                            status_dirty = true;
+                        } else if first_ok {
+                            status_dirty = true;
+                        }
+                        if let Some(pad_state) = sample.state() {
+                            let _ = session.handle_input(ConsoleInput::Gamepad(pad_state));
+                        }
                     }
-                    usb_err = usb_err.saturating_add(1);
-                    usb_last_err = code;
+                    Ok(None) => {
+                        usb_nak = usb_nak.saturating_add(1);
+                    }
+                    Err(fault) => {
+                        let code = encode_usb_fault(fault);
+                        if usb_err == 0 || usb_last_err != code {
+                            status_dirty = true;
+                        }
+                        usb_err = usb_err.saturating_add(1);
+                        usb_last_err = code;
+                    }
                 }
             }
         }

@@ -7,8 +7,8 @@ use badger_rpi::RpiMmioBus;
 use badger_usb_hid::UsbSetupPacket;
 
 use crate::regs::{
-    bits, reg, Dwc2EpType, Dwc2Pid, Dwc2PortStatus, Dwc2Speed, DWC2_SNPSID_PREFIX,
-    DWC2_SNPSID_PREFIX_MASK,
+    bits, reg, Dwc2Endpoint, Dwc2EpType, Dwc2Pid, Dwc2PortStatus, Dwc2Speed, Dwc2SplitRoute,
+    DWC2_SNPSID_PREFIX, DWC2_SNPSID_PREFIX_MASK,
 };
 
 /// Monotonic microsecond delay contract for DWC2 reset & USB port-reset timing.
@@ -95,46 +95,51 @@ impl fmt::Display for Dwc2Fault {
     }
 }
 
+/// Maximum `CSPLIT` retries on `NYET` for Control (non-periodic) Split Transactions.
+const CSPLIT_CONTROL_RETRIES: u32 = 64;
+/// Maximum `CSPLIT` retries on `NYET` for Interrupt (periodic) Split Transactions.
+const CSPLIT_INTERRUPT_RETRIES: u32 = 8;
+/// Microframe wait between `NYET` retries on Complete-Split (`125 µs` = 1 High-Speed microframe).
+const HS_MICROFRAME_US: u32 = 125;
+
 /// Channel-transfer outcome for one USB packet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PacketResult {
     /// Transfer completed (`bytes` received for IN, or `0` for OUT/SETUP).
     Completed(usize),
+    /// Non-periodic Start-Split (`SSPLIT`) was acknowledged (`HCINT_ACK`) by the Hub TT.
+    Ack,
+    /// Channel halted cleanly (`HCINT_CHHLTD` alone with no error/NAK/NYET) — normal completion
+    /// for USB 2.0 §11.14.2 Periodic Interrupt `SSPLIT`, which has no bus handshake.
+    HaltedClean,
     /// Device responded with NAK (retry later on interrupt endpoints).
     Nak,
+    /// High-Speed Hub TT responded with NYET (downstream LS/FS transaction still in flight).
+    Nyet,
 }
 
-/// Immutable DWC2 host-channel endpoint address tuple for PIO transfers.
+/// Immutable DWC2 host-channel binding pairing a channel index with its [`Dwc2Endpoint`].
 #[derive(Clone, Copy)]
 struct ChannelTarget {
     ch: usize,
-    dev_addr: u8,
-    speed: Dwc2Speed,
-    ep_num: u8,
+    ep: Dwc2Endpoint,
     ep_type: Dwc2EpType,
-    mps: u16,
 }
 
 impl ChannelTarget {
-    const fn control(dev_addr: u8, speed: Dwc2Speed, mps: u16) -> Self {
+    const fn control(ep: Dwc2Endpoint) -> Self {
         Self {
             ch: 0,
-            dev_addr,
-            speed,
-            ep_num: 0,
+            ep,
             ep_type: Dwc2EpType::Control,
-            mps,
         }
     }
 
-    const fn interrupt(dev_addr: u8, speed: Dwc2Speed, ep_num: u8, mps: u16) -> Self {
+    const fn interrupt(ep: Dwc2Endpoint) -> Self {
         Self {
             ch: 1,
-            dev_addr,
-            speed,
-            ep_num,
+            ep,
             ep_type: Dwc2EpType::Interrupt,
-            mps,
         }
     }
 }
@@ -214,38 +219,29 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
         self.clock.delay_us(25_000);
     }
 
-    /// Assigns USB address `dev_addr` to the newly reset device at address `0` and waits the
+    /// Blocks for at least `us` microseconds via the bound [`Dwc2Clock`].
+    pub fn delay_us(&mut self, us: u32) {
+        self.clock.delay_us(us);
+    }
+
+    /// Assigns USB address `new_addr` to a newly reset device at `ep` (address `0`) and waits the
     /// USB 2.0 §9.2.6.3 recovery interval (`10 ms`).
-    pub fn set_address(
-        &mut self,
-        speed: Dwc2Speed,
-        mps: u16,
-        dev_addr: u8,
-    ) -> Result<(), Dwc2Fault> {
+    pub fn set_address(&mut self, ep: Dwc2Endpoint, new_addr: u8) -> Result<(), Dwc2Fault> {
         self.control_no_data(
-            0,
-            speed,
-            mps,
-            UsbSetupPacket::new(0x00, 0x05, u16::from(dev_addr), 0, 0),
+            ep,
+            UsbSetupPacket::new(0x00, 0x05, u16::from(new_addr), 0, 0),
         )?;
         self.clock.delay_us(10_000);
         Ok(())
     }
 
-    /// Activates USB configuration `config_value` on `dev_addr` and allows `5 ms` settle time.
+    /// Activates USB configuration `config_value` on `ep` and allows `5 ms` settle time.
     pub fn set_configuration(
         &mut self,
-        dev_addr: u8,
-        speed: Dwc2Speed,
-        mps: u16,
+        ep: Dwc2Endpoint,
         config_value: u8,
     ) -> Result<(), Dwc2Fault> {
-        self.control_no_data(
-            dev_addr,
-            speed,
-            mps,
-            UsbSetupPacket::set_configuration(config_value),
-        )?;
+        self.control_no_data(ep, UsbSetupPacket::set_configuration(config_value))?;
         self.clock.delay_us(5_000);
         Ok(())
     }
@@ -290,19 +286,17 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
     /// Executes a full 3-stage USB Control-IN transfer (`SETUP` → `DATA IN` → `STATUS OUT`).
     pub fn control_in(
         &mut self,
-        dev_addr: u8,
-        speed: Dwc2Speed,
-        mps: u16,
+        ep: Dwc2Endpoint,
         setup: UsbSetupPacket,
         out_buf: &mut [u8],
     ) -> Result<usize, Dwc2Fault> {
-        let target = ChannelTarget::control(dev_addr, speed, mps);
+        let target = ChannelTarget::control(ep);
         let setup_bytes = setup.as_u64_le().to_le_bytes();
         self.transfer_out_retry(target, Dwc2Pid::Setup, &setup_bytes)?;
 
         let mut received = 0usize;
         let mut pid = Dwc2Pid::Data1;
-        let max_pkt = usize::from(mps.max(8));
+        let max_pkt = usize::from(ep.mps().max(8));
         while received < out_buf.len() {
             let chunk_len = (out_buf.len() - received).min(max_pkt);
             let got =
@@ -322,12 +316,10 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
     /// Executes a 2-stage USB Control-OUT transfer with no data phase (`SETUP` → `STATUS IN`).
     pub fn control_no_data(
         &mut self,
-        dev_addr: u8,
-        speed: Dwc2Speed,
-        mps: u16,
+        ep: Dwc2Endpoint,
         setup: UsbSetupPacket,
     ) -> Result<(), Dwc2Fault> {
-        let target = ChannelTarget::control(dev_addr, speed, mps);
+        let target = ChannelTarget::control(ep);
         let setup_bytes = setup.as_u64_le().to_le_bytes();
         self.transfer_out_retry(target, Dwc2Pid::Setup, &setup_bytes)?;
         let mut status_buf = [0u8; 0];
@@ -342,28 +334,23 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
     /// USB 2.0 §8.6.2 toggle resynchronization).
     pub fn interrupt_in(
         &mut self,
-        dev_addr: u8,
-        speed: Dwc2Speed,
-        ep_num: u8,
-        mps: u16,
+        ep: Dwc2Endpoint,
         pid: &mut Dwc2Pid,
         out_buf: &mut [u8],
     ) -> Result<Option<usize>, Dwc2Fault> {
-        let target = ChannelTarget::interrupt(dev_addr, speed, ep_num, mps);
+        let target = ChannelTarget::interrupt(ep);
         match self.transfer_in_once(target, *pid, out_buf) {
             Ok(PacketResult::Completed(n)) => {
                 *pid = pid.toggle();
                 Ok(Some(n))
             }
-            Ok(PacketResult::Nak) => Ok(None),
-            Err(Dwc2Fault::TransactionError(hcint))
-                if (hcint & bits::HCINT_FRMOVRUN) != 0
-                    && (hcint
-                        & (bits::HCINT_XACTERR | bits::HCINT_BBLERR | bits::HCINT_DATATGLERR))
-                        == 0 =>
-            {
-                Ok(None)
-            }
+            Ok(
+                PacketResult::Ack
+                | PacketResult::HaltedClean
+                | PacketResult::Nak
+                | PacketResult::Nyet,
+            ) => Ok(None),
+            Err(Dwc2Fault::TransactionError(hcint)) if is_pure_frmovrun(hcint) => Ok(None),
             Err(err) => Err(err),
         }
     }
@@ -420,7 +407,12 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
         for _ in 0..64 {
             match self.transfer_out_once(target, pid, data)? {
                 PacketResult::Completed(_) => return Ok(()),
-                PacketResult::Nak => self.clock.delay_us(1_000),
+                PacketResult::Ack
+                | PacketResult::HaltedClean
+                | PacketResult::Nak
+                | PacketResult::Nyet => {
+                    self.clock.delay_us(1_000);
+                }
             }
         }
         Err(Dwc2Fault::TransferTimeout)
@@ -435,7 +427,12 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
         for _ in 0..64 {
             match self.transfer_in_once(target, pid, out_buf)? {
                 PacketResult::Completed(n) => return Ok(n),
-                PacketResult::Nak => self.clock.delay_us(1_000),
+                PacketResult::Ack
+                | PacketResult::HaltedClean
+                | PacketResult::Nak
+                | PacketResult::Nyet => {
+                    self.clock.delay_us(1_000);
+                }
             }
         }
         Err(Dwc2Fault::TransferTimeout)
@@ -451,12 +448,51 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
         if send_len > 0 {
             self.dma.write_from(&data[..send_len]);
         }
+        if let Some(split) = target.ep.split() {
+            return self.transfer_out_split(target, split, pid, send_len);
+        }
+        self.launch_channel_out(target, 0, pid, send_len as u32)
+    }
 
+    fn transfer_out_split(
+        &mut self,
+        target: ChannelTarget,
+        split: Dwc2SplitRoute,
+        pid: Dwc2Pid,
+        send_len: usize,
+    ) -> Result<PacketResult, Dwc2Fault> {
+        // Phase 1: Start-Split (SSPLIT) sends the OUT/SETUP token + payload to the Hub TT.
+        match self.launch_channel_out(target, split.encode_hcsplt(false), pid, send_len as u32)? {
+            PacketResult::Ack | PacketResult::Completed(_) | PacketResult::HaltedClean => {}
+            PacketResult::Nak | PacketResult::Nyet => return Ok(PacketResult::Nak),
+        }
+
+        // Phase 2: Complete-Split (CSPLIT) polls the Hub TT for downstream handshake (`XferSize = 0`).
+        let csplit_reg = split.encode_hcsplt(true);
+        for _ in 0..CSPLIT_CONTROL_RETRIES {
+            match self.launch_channel_out(target, csplit_reg, pid, 0)? {
+                PacketResult::Completed(_) | PacketResult::Ack => {
+                    return Ok(PacketResult::Completed(0));
+                }
+                PacketResult::Nyet => self.clock.delay_us(HS_MICROFRAME_US),
+                PacketResult::Nak | PacketResult::HaltedClean => return Ok(PacketResult::Nak),
+            }
+        }
+        Ok(PacketResult::Nak)
+    }
+
+    fn launch_channel_out(
+        &mut self,
+        target: ChannelTarget,
+        hcsplt: u32,
+        pid: Dwc2Pid,
+        xfer_size: u32,
+    ) -> Result<PacketResult, Dwc2Fault> {
         self.bus
             .write_u32(reg::hc(target.ch, reg::HCINT), bits::HCINT_ALL);
-        self.bus.write_u32(reg::hc(target.ch, reg::HCSPLT), 0);
+        self.bus.write_u32(reg::hc(target.ch, reg::HCSPLT), hcsplt);
 
-        let hctsiz = (send_len as u32 & bits::HCTSIZ_XFERSIZE_MASK)
+        let hctsiz = (xfer_size & bits::HCTSIZ_XFERSIZE_MASK)
             | (1u32 << bits::HCTSIZ_PKTCNT_SHIFT)
             | ((pid as u32) << bits::HCTSIZ_PID_SHIFT);
         self.bus.write_u32(reg::hc(target.ch, reg::HCTSIZ), hctsiz);
@@ -475,16 +511,86 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
         pid: Dwc2Pid,
         out_buf: &mut [u8],
     ) -> Result<PacketResult, Dwc2Fault> {
-        self.bus
-            .write_u32(reg::hc(target.ch, reg::HCINT), bits::HCINT_ALL);
-        self.bus.write_u32(reg::hc(target.ch, reg::HCSPLT), 0);
-
         // Synopsys DWC2 requires IN HCTSIZ.XferSize to be an integer multiple of MPS (or 0 for ZLP).
         let xfer_size = if out_buf.is_empty() {
             0u32
         } else {
-            u32::from(target.mps.max(8)).min(self.dma.capacity() as u32)
+            u32::from(target.ep.mps().max(8)).min(self.dma.capacity() as u32)
         };
+        if let Some(split) = target.ep.split() {
+            return self.transfer_in_split(target, split, pid, xfer_size, out_buf);
+        }
+        self.launch_channel_in(target, 0, pid, xfer_size, Some(out_buf))
+    }
+
+    fn transfer_in_split(
+        &mut self,
+        target: ChannelTarget,
+        split: Dwc2SplitRoute,
+        pid: Dwc2Pid,
+        xfer_size: u32,
+        out_buf: &mut [u8],
+    ) -> Result<PacketResult, Dwc2Fault> {
+        let is_periodic = target.ep_type == Dwc2EpType::Interrupt;
+        if is_periodic {
+            self.wait_safe_periodic_microframe();
+        }
+
+        // Phase 1: Start-Split (SSPLIT) schedules the downstream IN transaction on the Hub TT.
+        // USB 2.0 §11.14.2: Control SSPLIT receives ACK; Periodic Interrupt SSPLIT has NO bus
+        // handshake so BCM2835 DWC2 halts cleanly with `HCINT_CHHLTD` alone (`HaltedClean`).
+        match self.launch_channel_in(target, split.encode_hcsplt(false), pid, xfer_size, None) {
+            Ok(PacketResult::Ack | PacketResult::Completed(_) | PacketResult::HaltedClean) => {}
+            Ok(PacketResult::Nak | PacketResult::Nyet) => return Ok(PacketResult::Nak),
+            Err(Dwc2Fault::TransactionError(hcint)) if is_periodic && is_pure_frmovrun(hcint) => {
+                return Ok(PacketResult::Nak);
+            }
+            Err(err) => return Err(err),
+        }
+
+        // USB 2.0 §11.18.4: schedule the first Periodic Interrupt CSPLIT two microframes after
+        // SSPLIT (`u + 2`): wait 1 microframe here, then `ODDFRM` targets the following microframe.
+        if is_periodic {
+            self.clock.delay_us(HS_MICROFRAME_US);
+        }
+
+        // Phase 2: Complete-Split (CSPLIT) fetches the downstream IN payload from the Hub TT.
+        let csplit_reg = split.encode_hcsplt(true);
+        let max_retries = if is_periodic {
+            CSPLIT_INTERRUPT_RETRIES
+        } else {
+            CSPLIT_CONTROL_RETRIES
+        };
+        for _ in 0..max_retries {
+            match self.launch_channel_in(target, csplit_reg, pid, xfer_size, Some(out_buf)) {
+                Ok(PacketResult::Completed(n)) => return Ok(PacketResult::Completed(n)),
+                Ok(PacketResult::Nyet) => self.clock.delay_us(HS_MICROFRAME_US),
+                Ok(PacketResult::Nak | PacketResult::Ack | PacketResult::HaltedClean) => {
+                    return Ok(PacketResult::Nak);
+                }
+                Err(Dwc2Fault::TransactionError(hcint))
+                    if is_periodic && is_pure_frmovrun(hcint) =>
+                {
+                    return Ok(PacketResult::Nak);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(PacketResult::Nak)
+    }
+
+    fn launch_channel_in(
+        &mut self,
+        target: ChannelTarget,
+        hcsplt: u32,
+        pid: Dwc2Pid,
+        xfer_size: u32,
+        rx_buf: Option<&mut [u8]>,
+    ) -> Result<PacketResult, Dwc2Fault> {
+        self.bus
+            .write_u32(reg::hc(target.ch, reg::HCINT), bits::HCINT_ALL);
+        self.bus.write_u32(reg::hc(target.ch, reg::HCSPLT), hcsplt);
+
         let hctsiz = (xfer_size & bits::HCTSIZ_XFERSIZE_MASK)
             | (1u32 << bits::HCTSIZ_PKTCNT_SHIFT)
             | ((pid as u32) << bits::HCTSIZ_PID_SHIFT);
@@ -499,21 +605,38 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
             target.ch,
             target.ep_type == Dwc2EpType::Interrupt,
             xfer_size,
-            Some(out_buf),
+            rx_buf,
         )
     }
 
+    /// USB 2.0 §11.18.4: ensure a periodic `SSPLIT` starts in microframe `0..=4` (`HFNUM & 7 <= 3`,
+    /// scheduled via `ODDFRM` in the next microframe) so `CSPLIT` at `u + 2` and `NYET` retries
+    /// stay within the same 1 ms full-speed frame.
+    fn wait_safe_periodic_microframe(&mut self) {
+        let initial = self.bus.read_u32(reg::HFNUM);
+        if (initial & 0x7) <= 3 {
+            return;
+        }
+        for _ in 0..6 {
+            self.clock.delay_us(HS_MICROFRAME_US);
+            let cur = self.bus.read_u32(reg::HFNUM);
+            if cur == initial || (cur & 0x7) <= 3 {
+                break;
+            }
+        }
+    }
+
     fn encode_hcchar(&self, target: ChannelTarget, is_in: bool) -> u32 {
-        let mut v = (u32::from(target.mps) & bits::HCCHAR_MPS_MASK)
-            | ((u32::from(target.ep_num) & 0x0F) << bits::HCCHAR_EPNUM_SHIFT)
+        let mut v = (u32::from(target.ep.mps()) & bits::HCCHAR_MPS_MASK)
+            | ((u32::from(target.ep.ep_num()) & 0x0F) << bits::HCCHAR_EPNUM_SHIFT)
             | ((target.ep_type as u32) << bits::HCCHAR_EPTYPE_SHIFT)
             | bits::HCCHAR_MC_ONE
-            | ((u32::from(target.dev_addr) & 0x7F) << bits::HCCHAR_DEVADDR_SHIFT)
+            | ((u32::from(target.ep.dev_addr()) & 0x7F) << bits::HCCHAR_DEVADDR_SHIFT)
             | bits::HCCHAR_CHENA;
         if is_in {
             v |= bits::HCCHAR_EPDIR_IN;
         }
-        if target.speed == Dwc2Speed::Low {
+        if target.ep.speed() == Dwc2Speed::Low {
             v |= bits::HCCHAR_LSPDDEV;
         }
         if target.ep_type == Dwc2EpType::Interrupt {
@@ -526,7 +649,7 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
     }
 
     /// Explicitly halts channel `ch` if `HCCHAR.CHENA` is still set (used on timeout or when a
-    /// periodic NAK arrives before auto-halt).
+    /// periodic NAK/NYET arrives before auto-halt).
     fn halt_channel(&mut self, ch: usize, is_periodic: bool) {
         let hcint = self.bus.read_u32(reg::hc(ch, reg::HCINT));
         if (hcint & bits::HCINT_CHHLTD) == 0 {
@@ -556,7 +679,7 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
     }
 
     /// Polls `HCINT` in DWC2 Internal DMA mode until `CHHLTD` asserts atomically (or periodic
-    /// `NAK` requires an explicit halt), then reads back received DMA bytes via [`Dwc2DmaBuffer`].
+    /// `NAK`/`NYET` requires an explicit halt), then reads back received DMA bytes via [`Dwc2DmaBuffer`].
     fn wait_dma_halt(
         &mut self,
         ch: usize,
@@ -572,8 +695,8 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
         for _ in 0..self.poll_budget {
             let hcint = self.bus.read_u32(reg::hc(ch, reg::HCINT));
             let halted = (hcint & bits::HCINT_CHHLTD) != 0;
-            let periodic_nak = is_periodic && (hcint & bits::HCINT_NAK) != 0;
-            if halted || periodic_nak {
+            let periodic_wait = is_periodic && (hcint & (bits::HCINT_NAK | bits::HCINT_NYET)) != 0;
+            if halted || periodic_wait {
                 if !halted {
                     self.halt_channel(ch, is_periodic);
                 } else {
@@ -599,10 +722,16 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
                     }
                     return Ok(PacketResult::Completed(0));
                 }
+                if (hcint & bits::HCINT_NYET) != 0 {
+                    return Ok(PacketResult::Nyet);
+                }
                 if (hcint & bits::HCINT_NAK) != 0 {
                     return Ok(PacketResult::Nak);
                 }
-                return Ok(PacketResult::Nak);
+                if (hcint & bits::HCINT_ACK) != 0 {
+                    return Ok(PacketResult::Ack);
+                }
+                return Ok(PacketResult::HaltedClean);
             }
 
             self.clock.delay_us(1);
@@ -611,4 +740,11 @@ impl<B: RpiMmioBus, C: Dwc2Clock, D: Dwc2DmaBuffer> Dwc2Host<B, C, D> {
         self.halt_channel(ch, is_periodic);
         Err(Dwc2Fault::TransferTimeout)
     }
+}
+
+/// Returns `true` when `hcint` reports only a transient periodic frame overrun (`FRMOVRUN`)
+/// without hard CRC, babble, or data-toggle errors.
+const fn is_pure_frmovrun(hcint: u32) -> bool {
+    (hcint & bits::HCINT_FRMOVRUN) != 0
+        && (hcint & (bits::HCINT_XACTERR | bits::HCINT_BBLERR | bits::HCINT_DATATGLERR)) == 0
 }

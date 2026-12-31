@@ -126,6 +126,14 @@ pub mod bits {
     pub const HCCHAR_CHDIS: u32 = 1 << 30;
     pub const HCCHAR_CHENA: u32 = 1 << 31;
 
+    // HCSPLT (USB 2.0 High-Speed Hub Transaction Translator Split Control)
+    pub const HCSPLT_PRTADDR_MASK: u32 = 0x7F;
+    pub const HCSPLT_HUBADDR_SHIFT: u32 = 7;
+    pub const HCSPLT_HUBADDR_MASK: u32 = 0x7F;
+    pub const HCSPLT_XACTPOS_ALL: u32 = 0b11 << 14;
+    pub const HCSPLT_COMPSPLT: u32 = 1 << 16;
+    pub const HCSPLT_SPLTENA: u32 = 1 << 31;
+
     // HCINT
     pub const HCINT_XFERCOMPL: u32 = 1 << 0;
     pub const HCINT_CHHLTD: u32 = 1 << 1;
@@ -250,5 +258,124 @@ impl Dwc2PortStatus {
     #[must_use]
     pub const fn rmw_base(self) -> u32 {
         self.0 & !bits::HPRT_W1C_MASK
+    }
+}
+
+/// Immutable USB 2.0 Transaction Translator (TT) route for DWC2 Split Transactions (`HCSPLT`)
+/// targeting a Low-Speed or Full-Speed device behind a High-Speed USB 2.0 hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dwc2SplitRoute {
+    hub_addr: u8,
+    port_num: u8,
+}
+
+impl Dwc2SplitRoute {
+    /// Code-free primary constructor binding parent High-Speed hub USB address (`1..=127`) and
+    /// 1-based downstream port number (`1..=127`).
+    #[must_use]
+    pub const fn new(hub_addr: u8, port_num: u8) -> Self {
+        Self { hub_addr, port_num }
+    }
+
+    /// USB device address of the parent High-Speed Transaction Translator hub.
+    #[must_use]
+    pub const fn hub_addr(self) -> u8 {
+        self.hub_addr
+    }
+
+    /// 1-based downstream port number on the parent hub.
+    #[must_use]
+    pub const fn port_num(self) -> u8 {
+        self.port_num
+    }
+
+    /// Encodes `HCSPLT` for either Start-Split (`complete = false`) or Complete-Split (`true`).
+    #[must_use]
+    pub const fn encode_hcsplt(self, complete: bool) -> u32 {
+        let mut v = bits::HCSPLT_SPLTENA
+            | ((self.hub_addr as u32 & bits::HCSPLT_HUBADDR_MASK) << bits::HCSPLT_HUBADDR_SHIFT)
+            | (self.port_num as u32 & bits::HCSPLT_PRTADDR_MASK)
+            | bits::HCSPLT_XACTPOS_ALL;
+        if complete {
+            v |= bits::HCSPLT_COMPSPLT;
+        }
+        v
+    }
+}
+
+/// Immutable USB endpoint address identity for [`crate::Dwc2Host`] transfers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Dwc2Endpoint {
+    dev_addr: u8,
+    speed: Dwc2Speed,
+    ep_num: u8,
+    mps: u16,
+    split: Option<Dwc2SplitRoute>,
+}
+
+impl Dwc2Endpoint {
+    /// Code-free primary constructor for a Control EP0 endpoint.
+    #[must_use]
+    pub const fn control(
+        dev_addr: u8,
+        speed: Dwc2Speed,
+        mps: u16,
+        split: Option<Dwc2SplitRoute>,
+    ) -> Self {
+        Self {
+            dev_addr,
+            speed,
+            ep_num: 0,
+            mps,
+            split,
+        }
+    }
+
+    /// Code-free primary constructor for an Interrupt endpoint (`ep_num` in `1..=15`).
+    #[must_use]
+    pub const fn interrupt(
+        dev_addr: u8,
+        speed: Dwc2Speed,
+        ep_num: u8,
+        mps: u16,
+        split: Option<Dwc2SplitRoute>,
+    ) -> Self {
+        Self {
+            dev_addr,
+            speed,
+            ep_num,
+            mps,
+            split,
+        }
+    }
+
+    /// USB device address (`0..=127`).
+    #[must_use]
+    pub const fn dev_addr(self) -> u8 {
+        self.dev_addr
+    }
+
+    /// Negotiated USB speed (`Low`, `Full`, or `High`).
+    #[must_use]
+    pub const fn speed(self) -> Dwc2Speed {
+        self.speed
+    }
+
+    /// Endpoint number (`0..=15`).
+    #[must_use]
+    pub const fn ep_num(self) -> u8 {
+        self.ep_num
+    }
+
+    /// Maximum packet size in bytes.
+    #[must_use]
+    pub const fn mps(self) -> u16 {
+        self.mps
+    }
+
+    /// Optional High-Speed Hub Transaction Translator split route.
+    #[must_use]
+    pub const fn split(self) -> Option<Dwc2SplitRoute> {
+        self.split
     }
 }
