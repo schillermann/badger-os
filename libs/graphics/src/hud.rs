@@ -8,6 +8,7 @@
 use core::fmt::{self, Write};
 
 use crate::font::{Font, RoundedBox, RoundedOutline, SystemFont};
+use crate::modal::{ModalButtonFrame, ModalCard, ModalMetrics, ModalTitle};
 use crate::surface::{ClippedFramebuffer, Color, Drawable, Framebuffer, Rect};
 
 /// Maximum UTF-8 byte length of one declarative HUD label or value string.
@@ -44,6 +45,9 @@ const OVERLAY_DIVIDER: Color = Color::rgb(42, 64, 118);
 const BASE_HUD_BAR_HEIGHT: u32 = 24;
 /// Logical baseline width at which `text_scale = 1` fits a 4-column HUD comfortably.
 const BASE_HUD_WIDTH: u32 = 304;
+/// Logical baseline playfield height at which `text_scale = 1` (`360p` minus [`BASE_HUD_BAR_HEIGHT`]),
+/// decoupling HUD/overlay scaling from a game's internal render surface resolution.
+const BASE_HUD_PLAY_HEIGHT: u32 = 336;
 
 /// Immutable stack-allocated bounded UTF-8 text carried by declarative HUD nodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1067,10 +1071,11 @@ impl GameHudLayout {
             let fills_w = int_w.saturating_mul(10) >= bounds.width().saturating_mul(9);
             let fills_h = int_total_h.saturating_mul(10) >= bounds.height().saturating_mul(9);
             if fills_w || fills_h {
+                let desired = viewport_text_scale(int_w, int_play_h);
                 let text_scale = if has_top_bar {
-                    clamp_text_scale(k, int_w, int_hud_h)
+                    clamp_text_scale(desired, int_w, int_hud_h)
                 } else {
-                    k.min((int_w / BASE_HUD_WIDTH).max(1)).max(1)
+                    desired
                 };
                 return Self::placed(bounds, int_w, int_hud_h, int_play_h, text_scale, align);
             }
@@ -1079,14 +1084,14 @@ impl GameHudLayout {
         if !has_top_bar {
             let (play_dst_w, play_dst_h) =
                 fit_aspect_size(bounds.width(), bounds.height(), play_w, play_h);
-            let text_scale = (play_dst_w / BASE_HUD_WIDTH).max(1);
+            let text_scale = viewport_text_scale(play_dst_w, play_dst_h);
             return Self::placed(bounds, play_dst_w, 0, play_dst_h, text_scale, align);
         }
 
         // Single-pass fractional fit: choose crisp integer HUD scale, then fit the playfield into
         // the remaining height so `hud_rect` stays flush with `play_rect`.
         let max_hud_h = (bounds.height() / 5).max(BASE_HUD_BAR_HEIGHT.min(bounds.height()));
-        let desired_scale = (bounds.width() / BASE_HUD_WIDTH).max(1);
+        let desired_scale = viewport_text_scale(bounds.width(), bounds.height());
         let prelim_scale = clamp_text_scale(desired_scale, bounds.width(), max_hud_h);
         let prelim_hud_h = BASE_HUD_BAR_HEIGHT
             .saturating_mul(prelim_scale)
@@ -1097,7 +1102,11 @@ impl GameHudLayout {
             play_w,
             play_h,
         );
-        let text_scale = clamp_text_scale(prelim_scale, play_dst_w, prelim_hud_h);
+        let text_scale = clamp_text_scale(
+            viewport_text_scale(play_dst_w, play_dst_h),
+            play_dst_w,
+            prelim_hud_h,
+        );
         let hud_h = BASE_HUD_BAR_HEIGHT
             .saturating_mul(text_scale)
             .min(prelim_hud_h);
@@ -1153,6 +1162,12 @@ impl GameHudLayout {
     pub const fn text_scale(self) -> u32 {
         self.text_scale
     }
+}
+
+fn viewport_text_scale(play_w: u32, play_h: u32) -> u32 {
+    (play_w / BASE_HUD_WIDTH)
+        .min(play_h / BASE_HUD_PLAY_HEIGHT)
+        .max(1)
 }
 
 fn clamp_text_scale(desired: u32, width: u32, height: u32) -> u32 {
@@ -1480,66 +1495,66 @@ impl GameHudPainter {
     fn paint_match_setup<F: Framebuffer>(&self, fb: &mut F, setup: &HudMatchSetup) {
         let play = self.layout.play_rect();
         let s = self.layout.text_scale();
-        let card_w = (264 * s).min(play.width().saturating_sub(8 * s));
-        let card_h = (144 * s).min(play.height().saturating_sub(8 * s));
-        let card = OverlayCard::centered(play, card_w, card_h, s, setup.accent);
-        card.paint_frame(fb);
+        let font = SystemFont::scaled(s);
 
-        let title_font = SystemFont::scaled(s.saturating_mul(2).min(4));
-        let body_font = SystemFont::scaled(s);
-        card.paint_centered(fb, &title_font, 12 * s, setup.title.as_str(), setup.accent);
+        let pad_x = 16 * s;
+        let pad_y = 12 * s;
+        let header_h = font.line_height() + 10 * s;
+        let footer_h = font.line_height() + 10 * s;
+        let btn_h = font.line_height() + 14 * s;
+        let btn_gap = 8 * s;
+        let btn_pad_x = 12 * s;
+        let btn_count = setup.options.len() as u32;
+        let buttons_h = btn_count * btn_h + btn_count.saturating_sub(1) * btn_gap + 16 * s;
 
-        let div_margin = 12 * s;
-        fb.fill_rect(
-            Rect::new(
-                card.rect.x().saturating_add(div_margin),
-                card.rect.y().saturating_add(34 * s),
-                card.rect.width().saturating_sub(div_margin * 2),
-                s,
-            ),
-            OVERLAY_DIVIDER,
+        let mut content_w = font
+            .measure_width(setup.title.as_str())
+            .max(font.measure_width(setup.hint.as_str()));
+        for opt in &setup.options {
+            let bracketed = HudText::from_args(format_args!("< {} >", opt.value.as_str()));
+            let row_content_w = font.measure_width(opt.label.as_str())
+                + 16 * s
+                + font.measure_width(bracketed.as_str());
+            content_w = content_w.max(row_content_w + btn_pad_x * 2);
+        }
+
+        let modal_w = (content_w + pad_x * 2).min(play.width().saturating_sub(16 * s));
+        let modal_h =
+            (pad_y * 2 + header_h + buttons_h + footer_h).min(play.height().saturating_sub(16 * s));
+        let modal_x = play.x() + play.width().saturating_sub(modal_w) / 2;
+        let modal_y = play.y() + play.height().saturating_sub(modal_h) / 2;
+        let modal = Rect::new(modal_x, modal_y, modal_w, modal_h);
+
+        let metrics = ModalMetrics::new(
+            modal,
+            pad_x,
+            pad_y,
+            modal.y() + pad_y + header_h,
+            modal.bottom().saturating_sub(footer_h + pad_y / 2),
         );
+        let card = ModalCard::new(
+            metrics,
+            ModalTitle::Centered(setup.title.as_str()),
+            setup.hint.as_str(),
+            s,
+        );
+        card.draw(fb);
 
-        let row_x = card.rect.x().saturating_add(12 * s);
-        let row_w = card.rect.width().saturating_sub(24 * s);
-        let row_h = 28 * s;
-        let text_h = 7 * s;
-
+        let btn_w = modal.width().saturating_sub(pad_x * 2);
+        let mut btn_y = metrics.header_div_y() + 9 * s;
         for (idx, opt) in setup.options.iter().enumerate() {
             let is_focused = usize::from(setup.focused_row) == idx;
-            let ry = card
-                .rect
-                .y()
-                .saturating_add(46 * s + (idx as u32) * (36 * s));
-            let row_rect = Rect::new(row_x, ry, row_w, row_h);
-            RoundedBox::new(
-                row_rect,
-                3 * s,
-                if is_focused {
-                    SLOT_BG_ACTIVE
-                } else {
-                    SLOT_BG_IDLE
-                },
-            )
-            .draw(fb);
-            RoundedOutline::new(
-                row_rect,
-                3 * s,
-                if is_focused {
-                    setup.accent
-                } else {
-                    SLOT_BORDER_IDLE
-                },
-            )
-            .draw(fb);
+            let row_rect = Rect::new(modal.x() + pad_x, btn_y, btn_w, btn_h);
+            let frame = ModalButtonFrame::standard(row_rect, is_focused);
+            frame.draw(fb);
 
-            let ty = ry.saturating_add(row_h.saturating_sub(text_h) / 2);
-            body_font.paint_text(
+            let ty = btn_y + btn_h.saturating_sub(font.line_height()) / 2;
+            font.paint_text(
                 fb,
-                row_x.saturating_add(8 * s),
+                row_rect.x() + btn_pad_x,
                 ty,
                 opt.label.as_str(),
-                if is_focused { setup.accent } else { HUD_LABEL },
+                frame.text_color(),
             );
 
             let val_text = if is_focused {
@@ -1547,18 +1562,12 @@ impl GameHudPainter {
             } else {
                 opt.value
             };
-            let val_w = body_font.measure_width(val_text.as_str());
-            let vx = row_rect.right().saturating_sub(val_w.saturating_add(8 * s));
-            body_font.paint_text(
-                fb,
-                vx,
-                ty,
-                val_text.as_str(),
-                if is_focused { HUD_VALUE } else { HUD_LABEL },
-            );
-        }
+            let val_w = font.measure_width(val_text.as_str());
+            let vx = row_rect.right().saturating_sub(val_w + btn_pad_x);
+            font.paint_text(fb, vx, ty, val_text.as_str(), frame.text_color());
 
-        card.paint_centered(fb, &body_font, 124 * s, setup.hint.as_str(), setup.accent);
+            btn_y = btn_y.saturating_add(btn_h + btn_gap);
+        }
     }
 
     fn paint_champion<F: Framebuffer>(&self, fb: &mut F, banner: &HudChampionBanner) {
@@ -1777,13 +1786,18 @@ impl GameHudPainter {
         if title.is_empty() {
             return;
         }
+        let play = self.layout.play_rect();
         let s = self.layout.text_scale();
-        let title_scale = s.saturating_mul(2).max(2);
+        let mut title_scale = s.saturating_mul(2).min(4);
+        let max_text_w = play.width().saturating_sub(48 * s);
+        while title_scale > 1 && SystemFont::scaled(title_scale).measure_width(title) > max_text_w {
+            title_scale -= 1;
+        }
         let font = SystemFont::scaled(title_scale);
         let text_w = font.measure_width(title);
         let text_h = 7 * title_scale;
         let card = OverlayCard::centered(
-            self.layout.play_rect(),
+            play,
             text_w.saturating_add(32 * s),
             text_h.saturating_add(24 * s),
             s,
@@ -2731,5 +2745,72 @@ mod tests {
         p2.paint(&mut fb, 16, 16, 1, false);
         assert_eq!(fb.get_pixel(16, 10), dim_half(fur));
         assert_eq!(fb.get_pixel(13, 10), dim_half(stripe));
+    }
+
+    #[test]
+    fn low_res_widescreen_surface_decouples_text_scale_from_surface_zoom() {
+        let hud = GameHud::empty();
+        for (w, h, expected_scale) in [
+            (640, 360, 1),
+            (1280, 720, 2),
+            (1366, 768, 2),
+            (1920, 1080, 3),
+            (2560, 1440, 4),
+        ] {
+            let screen = Rect::new(0, 0, w, h);
+            let layout = GameHudLayout::compute_for_hud(screen, 320, 180, &hud);
+            assert_eq!(
+                layout.text_scale(),
+                expected_scale,
+                "320x180 surface on {w}x{h} must use viewport text_scale={expected_scale}"
+            );
+        }
+
+        // At 640x360 (s = 1), MatchSetup card is 264x144 centered at (188, 108) — leaving wide
+        // margins (~41% width × 40% height) instead of filling >80% of the screen.
+        let layout360 = GameHudLayout::compute_for_hud(Rect::new(0, 0, 640, 360), 320, 180, &hud);
+        let setup_hud = GameHud::empty().with_overlay(HudOverlay::MatchSetup(HudMatchSetup::new(
+            HudText::from_str_lossy("BADGER KART"),
+            [
+                HudSetupOption::new(
+                    HudText::from_str_lossy("TRACK"),
+                    HudText::from_str_lossy("BADGER CIRCUIT"),
+                ),
+                HudSetupOption::new(
+                    HudText::from_str_lossy("CLASS"),
+                    HudText::from_str_lossy("100CC"),
+                ),
+            ],
+            HudText::from_str_lossy("ENTER START"),
+            0,
+            Color::rgb(255, 208, 42),
+        )));
+        let mut fb = FakeFramebuffer::<{ 640 * 360 }>::new(640, 360).unwrap();
+        GameHudPainter::new(layout360).paint(&mut fb, &setup_hud);
+        let scrim = fb.get_pixel(0, 0);
+        assert_ne!(scrim, OVERLAY_BG);
+        assert_eq!(
+            fb.get_pixel(80, 40),
+            scrim,
+            "outer margin must stay scrim-only, not covered by an oversized MatchSetup card"
+        );
+        assert_ne!(
+            fb.get_pixel(320, 180),
+            scrim,
+            "center of viewport must contain the MatchSetup card"
+        );
+
+        // Long banner title on a narrow 304x336 playfield forces title_scale to shrink (2 -> 1)
+        // so the banner keeps outer scrim margins instead of slamming into play_rect edges.
+        let narrow = GameHudLayout::compute(Rect::new(0, 0, 304, 360), 304, 336);
+        let banner_hud = GameHud::empty().with_overlay(HudOverlay::Banner {
+            title: HudText::from_str_lossy("P1 GRAND PRIX CHAMPION!"),
+            accent: Color::rgb(255, 208, 42),
+        });
+        let mut fb_banner = FakeFramebuffer::<{ 304 * 360 }>::new(304, 360).unwrap();
+        GameHudPainter::new(narrow).paint(&mut fb_banner, &banner_hud);
+        let banner_scrim = fb_banner.get_pixel(0, 24);
+        assert_eq!(fb_banner.get_pixel(2, 192), banner_scrim);
+        assert_eq!(fb_banner.get_pixel(301, 192), banner_scrim);
     }
 }

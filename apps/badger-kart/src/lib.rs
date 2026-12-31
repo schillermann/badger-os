@@ -193,6 +193,31 @@ mod tests {
     }
 
     #[test]
+    fn setup_menu_starts_race_on_button_3() {
+        const B1_MASK: u16 = 1 << 0;
+        const B3_MASK: u16 = 1 << 2;
+
+        let mut session = BadgerKartSession::with_language_and_gamepads(LanguageTag::DE, 0b0001);
+        assert_eq!(session.phase(), GamePhase::Setup);
+
+        // Button 1 must not start the race from the setup menu.
+        assert!(!session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B1_MASK))));
+        assert_eq!(session.phase(), GamePhase::Setup);
+
+        // Release and press Button 3 -> starts the race countdown.
+        session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, 0)));
+        assert!(session.handle_input(AppInput::Gamepad(GamepadState::new(0, 0, B3_MASK))));
+        assert!(matches!(session.phase(), GamePhase::Countdown { .. }));
+
+        let de = BadgerKartStrings::for_language(LanguageTag::DE);
+        let en = BadgerKartStrings::for_language(LanguageTag::EN);
+        assert!(de.setup_hint.contains("B3"));
+        assert!(en.setup_hint.contains("B3"));
+        assert!(de.new_cup_hint.contains("B3"));
+        assert!(en.new_cup_hint.contains("B3"));
+    }
+
+    #[test]
     fn hud_omits_sidebar_and_fills_full_widescreen_viewport() {
         let session = BadgerKartSession::new();
         let hud = session

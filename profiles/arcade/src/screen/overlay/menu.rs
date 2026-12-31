@@ -3,17 +3,14 @@
 use core::fmt::Write;
 
 use badger_compositor::{
-    Color, Drawable, Font, Framebuffer, Rect, RoundedOutline, ScaledFont, SystemFont,
+    Drawable, Font, Framebuffer, ModalButtonFrame, Rect, ScaledFont, SystemFont,
 };
 
 use crate::layout::ConsoleLayout;
 use crate::session::{ConsoleMode, ConsoleSession, MenuAction};
 
 use super::super::label::{StackStr, TextLabel};
-use super::super::palette::{
-    ACCENT_BLUE_GLOW, ACCENT_BLUE_SOFT, CARD_BORDER, DANGER_BORDER, DANGER_FILL, PILL_BG,
-    TEXT_PRIMARY, TEXT_SECONDARY, TILE_BORDER_ACTIVE,
-};
+use super::super::palette::{ACCENT_BLUE_GLOW, CARD_BORDER, TEXT_SECONDARY};
 use super::{ModalCard, ModalMetrics, ModalTitle};
 
 /// Centered menu overlay listing the current mode's [`MenuAction`] buttons.
@@ -71,62 +68,6 @@ impl Drawable for MenuModal<'_> {
     }
 }
 
-/// Shared sharp-cornered modal button background and selection outline.
-struct ButtonFrame {
-    bounds: Rect,
-    fill: Color,
-    border: Color,
-    selected: bool,
-}
-
-impl ButtonFrame {
-    const fn standard(bounds: Rect, selected: bool) -> Self {
-        let (fill, border) = if selected {
-            (ACCENT_BLUE_SOFT, ACCENT_BLUE_GLOW)
-        } else {
-            (PILL_BG, CARD_BORDER)
-        };
-        Self {
-            bounds,
-            fill,
-            border,
-            selected,
-        }
-    }
-
-    const fn danger(bounds: Rect, selected: bool) -> Self {
-        let (fill, border) = if selected {
-            (DANGER_FILL, DANGER_BORDER)
-        } else {
-            (PILL_BG, CARD_BORDER)
-        };
-        Self {
-            bounds,
-            fill,
-            border,
-            selected,
-        }
-    }
-
-    const fn text_color(&self) -> Color {
-        if self.selected {
-            TEXT_PRIMARY
-        } else {
-            TEXT_SECONDARY
-        }
-    }
-}
-
-impl Drawable for ButtonFrame {
-    fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        fb.fill_rect(self.bounds, self.fill);
-        RoundedOutline::new(self.bounds, 0, self.border).draw(fb);
-        if self.selected {
-            RoundedOutline::new(self.bounds.inset(1), 0, TILE_BORDER_ACTIVE).draw(fb);
-        }
-    }
-}
-
 /// Standard menu action button with selection glow and danger styling for destructive actions.
 struct MenuButton {
     bounds: Rect,
@@ -153,9 +94,9 @@ impl MenuButton {
 impl Drawable for MenuButton {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let frame = if self.is_destructive() {
-            ButtonFrame::danger(self.bounds, self.selected)
+            ModalButtonFrame::danger(self.bounds, self.selected)
         } else {
-            ButtonFrame::standard(self.bounds, self.selected)
+            ModalButtonFrame::standard(self.bounds, self.selected)
         };
         frame.draw(fb);
         TextLabel::centered(
@@ -207,7 +148,7 @@ impl SoundButton {
 
 impl Drawable for SoundButton {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let frame = ButtonFrame::standard(self.bounds, self.selected);
+        let frame = ModalButtonFrame::standard(self.bounds, self.selected);
         frame.draw(fb);
 
         let label = self.format_label();
@@ -345,7 +286,7 @@ mod tests {
     use badger_compositor::{Framebuffer, SliceFramebuffer};
 
     use super::*;
-    use crate::screen::palette::BG_BLACK;
+    use crate::screen::palette::{BG_BLACK, TEXT_PRIMARY};
     use crate::screen::ConsoleCompositor;
     use crate::session::ConsoleInput;
 

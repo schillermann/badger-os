@@ -41,6 +41,7 @@ const BTN_L1: u8 = 5;
 const BTN_R1: u8 = 6;
 const BTN_L2: u8 = 7;
 const BTN_R2: u8 = 8;
+const BTN_B3_MASK: u16 = 1 << (BTN_B3 - 1);
 
 /// High-level phase of a Badger Kart session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -825,13 +826,13 @@ impl ArcadeGame for BadgerKartSession {
                         (rising_dirs & GamepadState::DIR_DOWN) != 0,
                         (rising_dirs & GamepadState::DIR_LEFT) != 0,
                         (rising_dirs & GamepadState::DIR_RIGHT) != 0,
-                        (rising_btns & 1) != 0,
+                        (rising_btns & BTN_B3_MASK) != 0,
                     ),
-                    GamePhase::RaceOver { .. } if (rising_btns & 1) != 0 => {
+                    GamePhase::RaceOver { .. } if (rising_btns & BTN_B3_MASK) != 0 => {
                         self.advance_next_race();
                         true
                     }
-                    GamePhase::CupOver { .. } if (rising_btns & 1) != 0 => {
+                    GamePhase::CupOver { .. } if (rising_btns & BTN_B3_MASK) != 0 => {
                         self.reset_cup();
                         true
                     }

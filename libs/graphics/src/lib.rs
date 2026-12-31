@@ -31,6 +31,7 @@ pub mod game;
 pub mod hud;
 pub mod keyboard;
 pub mod layer;
+pub mod modal;
 pub mod scene;
 pub mod shape;
 pub mod surface;
@@ -68,6 +69,12 @@ pub use layer::{
     InstallerLayer, InstallerPowerModalLayer, InstallerStatusPillLayer, IntentOverlayLayer,
     PowerModalLayer, RailPeekLayer, RealmGateCompositor, RenderLayer, RenderReport, SearchBarLayer,
     ShortcutPopupLayer, StatusPillLayer, StatusRailLayer, UiTreeLayer, WorkspaceCardsLayer,
+};
+pub use modal::{
+    ModalButtonFrame, ModalCard, ModalFrame, ModalMetrics, ModalTitle, MODAL_ACCENT,
+    MODAL_ACCENT_SOFT, MODAL_ACTIVE_RING, MODAL_BG, MODAL_BORDER, MODAL_BUTTON_BG,
+    MODAL_DANGER_BORDER, MODAL_DANGER_FILL, MODAL_DIVIDER, MODAL_TEXT_PRIMARY,
+    MODAL_TEXT_SECONDARY,
 };
 pub use scene::{
     AbsentControls, AbsentGateControls, AbsentInstallerControls, AltShortcutControls,
