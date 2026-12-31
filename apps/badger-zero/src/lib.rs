@@ -37,8 +37,8 @@ pub use mode7::BADGER_ZERO_SURFACE_ID;
 pub use select::PlayerSelectSlot;
 pub use sound::{BadgerZeroSynth, SoundToggle, ZeroSfx};
 pub use track::{
-    FinishGantry, TileKind, TrackId, TrackMap, TrackPylon, TrackTheme, Waypoint, SURFACE_HEIGHT,
-    SURFACE_WIDTH, TRACK_COLS, TRACK_ROWS, WAYPOINT_COUNT,
+    CupId, FinishGantry, TileKind, TrackId, TrackMap, TrackPylon, TrackTheme, Waypoint,
+    SURFACE_HEIGHT, SURFACE_WIDTH, TRACKS_PER_CUP, TRACK_COLS, TRACK_ROWS, WAYPOINT_COUNT,
 };
 
 #[cfg(test)]
@@ -180,7 +180,16 @@ mod tests {
     }
 
     #[test]
-    fn all_four_circuits_build_cleanly_with_special_tiles() {
+    fn all_twelve_circuits_across_three_cups_build_cleanly_with_special_tiles() {
+        assert_eq!(CupId::ALL.len(), 3);
+        assert_eq!(TrackId::ALL.len(), 12);
+
+        for cup in CupId::ALL {
+            for id in cup.tracks() {
+                assert_eq!(id.cup(), cup);
+            }
+        }
+
         for id in TrackId::ALL {
             let map = TrackMap::build(id);
             let mut has_road = false;
@@ -206,5 +215,24 @@ mod tests {
             assert!(has_dash, "{id:?} missing DashPlate");
             assert!(has_guardrail, "{id:?} missing Guardrail");
         }
+    }
+
+    #[test]
+    fn setup_switches_between_knight_queen_and_king_cups() {
+        let mut session = BadgerZeroSession::new();
+        assert_eq!(session.cup_id(), CupId::Knight);
+        assert_eq!(session.track_id(), TrackId::NeonCity);
+
+        // Move focus from Start (3) -> Cup (0) via ArrowDown (wraps 3 -> 0).
+        assert!(session.handle_input(AppInput::ArrowDown));
+        // Cycle Cup -> Queen Cup -> Silent Void.
+        assert!(session.handle_input(AppInput::ArrowRight));
+        assert_eq!(session.cup_id(), CupId::Queen);
+        assert_eq!(session.track_id(), TrackId::SilentVoid);
+
+        // Cycle Cup -> King Cup -> Neon City II.
+        assert!(session.handle_input(AppInput::ArrowRight));
+        assert_eq!(session.cup_id(), CupId::King);
+        assert_eq!(session.track_id(), TrackId::NeonCityII);
     }
 }

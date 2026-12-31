@@ -534,9 +534,16 @@ fn sample_sky_and_skyline(id: TrackId, cam: &Camera, lx: i32, ly: i32) -> Color 
     let near_h = (h * (10 + near_bldg)) / 100;
 
     if ly >= h - near_h {
-        // Glowing neon skyscraper windows on Neon City / Magma Core.
-        if (id == TrackId::NeonCity || id == TrackId::MagmaCore)
-            && (scroll & 3) == 1
+        // Glowing neon skyscraper windows on urban/cyber circuits.
+        if matches!(
+            id,
+            TrackId::NeonCity
+                | TrackId::NeonCityII
+                | TrackId::SilentVoid
+                | TrackId::HarborDistrict
+                | TrackId::HarborDistrictII
+                | TrackId::MagmaCore
+        ) && (scroll & 3) == 1
             && (ly & 3) == 1
         {
             return theme.skyline_glow;

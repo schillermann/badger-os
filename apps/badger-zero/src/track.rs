@@ -25,25 +25,130 @@ pub const WAYPOINT_COUNT: usize = 16;
 /// Maximum number of trackside cyber-pylon / billboard props.
 pub const MAX_PYLONS: usize = 20;
 
-/// Selectable anti-gravity circuits in the Badger Zero Grand Prix.
+/// Number of circuits in each Grand Prix Cup.
+pub const TRACKS_PER_CUP: usize = 4;
+
+/// Three classic F-Zero-inspired Grand Prix Cups (4 circuits each, 12 total).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CupId {
+    /// Opening high-speed league: Neon City, Cobalt Ocean, Sandstorm Canyon, Gale Valley.
+    Knight,
+    /// Technical league: Silent Void, Harbor District, Crimson Mesa, Glacier Peak.
+    Queen,
+    /// Championship master league: Neon City II, Harbor District II, Glacier Peak II, Magma Core.
+    King,
+}
+
+impl CupId {
+    /// All three Grand Prix Cups in progression order.
+    pub const ALL: [Self; 3] = [Self::Knight, Self::Queen, Self::King];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Knight => 0,
+            Self::Queen => 1,
+            Self::King => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    #[must_use]
+    pub const fn name_en(self) -> &'static str {
+        match self {
+            Self::Knight => "KNIGHT CUP",
+            Self::Queen => "QUEEN CUP",
+            Self::King => "KING CUP",
+        }
+    }
+
+    #[must_use]
+    pub const fn name_de(self) -> &'static str {
+        match self {
+            Self::Knight => "KNIGHT-CUP",
+            Self::Queen => "QUEEN-CUP",
+            Self::King => "KING-CUP",
+        }
+    }
+
+    /// Ordered 4 circuits belonging to this Cup.
+    #[must_use]
+    pub const fn tracks(self) -> [TrackId; TRACKS_PER_CUP] {
+        match self {
+            Self::Knight => [
+                TrackId::NeonCity,
+                TrackId::CobaltOcean,
+                TrackId::SandstormCanyon,
+                TrackId::GaleValley,
+            ],
+            Self::Queen => [
+                TrackId::SilentVoid,
+                TrackId::HarborDistrict,
+                TrackId::CrimsonMesa,
+                TrackId::GlacierPeak,
+            ],
+            Self::King => [
+                TrackId::NeonCityII,
+                TrackId::HarborDistrictII,
+                TrackId::GlacierPeakII,
+                TrackId::MagmaCore,
+            ],
+        }
+    }
+}
+
+/// Selectable anti-gravity circuits in the Badger Zero Grand Prix (`12` circuits across `3` Cups).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrackId {
-    /// Neon cyber-metropolis speedway with wide turns and long Pit-Lane (Mute City tribute).
+    /// Knight 1: Neon cyber-metropolis speedway with wide turns and long Pit-Lane (Mute City).
     NeonCity,
-    /// High-speed azure highway suspended over an ocean with Dash-Plate chains (Big Blue tribute).
+    /// Knight 2: High-speed azure highway suspended over an ocean (Big Blue).
     CobaltOcean,
-    /// Sun-baked desert canyon with tight hairpins and narrow bridges (Sand Ocean tribute).
+    /// Knight 3: Sun-baked desert canyon with tight hairpins and narrow bridges (Sand Ocean).
     SandstormCanyon,
-    /// Volcanic cyber-core finale with ice/rough hazard strips and jump ramps (Fire Field tribute).
+    /// Knight 4: Storm-swept high-speed oval with rough shoulders & dash chains (Death Wind).
+    GaleValley,
+    /// Queen 1: Pitch-black cosmic neon circuit with sharp 90-degree chicanes (Silence).
+    SilentVoid,
+    /// Queen 2: Industrial cyber-dockyard with twin hairpins & jump ramps (Port Town).
+    HarborDistrict,
+    /// Queen 3: Elevated red-rock canyon with jump-heavy shortcut chicanes (Red Canyon).
+    CrimsonMesa,
+    /// Queen 4: Frozen crystalline alpine circuit with long glazed ice zones (White Land).
+    GlacierPeak,
+    /// King 1: Faster, narrower midnight expressway variant with twin jumps (Mute City II).
+    NeonCityII,
+    /// King 2: High-tempo dockyard technical loop with narrow bridges & ice (Port Town II).
+    HarborDistrictII,
+    /// King 3: Extreme icy ridge with chained jump ramps & S-curves (White Land II).
+    GlacierPeakII,
+    /// King 4: Volcanic cyber-core championship finale (Fire Field).
     MagmaCore,
 }
 
 impl TrackId {
-    /// All four Grand Prix circuits in cup order.
-    pub const ALL: [Self; 4] = [
+    /// All twelve Grand Prix circuits in Cup order (`Knight` -> `Queen` -> `King`).
+    pub const ALL: [Self; 12] = [
         Self::NeonCity,
         Self::CobaltOcean,
         Self::SandstormCanyon,
+        Self::GaleValley,
+        Self::SilentVoid,
+        Self::HarborDistrict,
+        Self::CrimsonMesa,
+        Self::GlacierPeak,
+        Self::NeonCityII,
+        Self::HarborDistrictII,
+        Self::GlacierPeakII,
         Self::MagmaCore,
     ];
 
@@ -54,17 +159,41 @@ impl TrackId {
             Self::NeonCity => 0,
             Self::CobaltOcean => 1,
             Self::SandstormCanyon => 2,
-            Self::MagmaCore => 3,
+            Self::GaleValley => 3,
+            Self::SilentVoid => 4,
+            Self::HarborDistrict => 5,
+            Self::CrimsonMesa => 6,
+            Self::GlacierPeak => 7,
+            Self::NeonCityII => 8,
+            Self::HarborDistrictII => 9,
+            Self::GlacierPeakII => 10,
+            Self::MagmaCore => 11,
         }
     }
 
-    /// Next circuit in cyclic order.
+    /// Which [`CupId`] this circuit belongs to.
+    #[must_use]
+    pub const fn cup(self) -> CupId {
+        match self {
+            Self::NeonCity | Self::CobaltOcean | Self::SandstormCanyon | Self::GaleValley => {
+                CupId::Knight
+            }
+            Self::SilentVoid | Self::HarborDistrict | Self::CrimsonMesa | Self::GlacierPeak => {
+                CupId::Queen
+            }
+            Self::NeonCityII | Self::HarborDistrictII | Self::GlacierPeakII | Self::MagmaCore => {
+                CupId::King
+            }
+        }
+    }
+
+    /// Next circuit in cyclic order across all 12 tracks.
     #[must_use]
     pub const fn next(self) -> Self {
         Self::ALL[(self.index() + 1) % Self::ALL.len()]
     }
 
-    /// Previous circuit in cyclic order.
+    /// Previous circuit in cyclic order across all 12 tracks.
     #[must_use]
     pub const fn prev(self) -> Self {
         Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
@@ -77,6 +206,14 @@ impl TrackId {
             Self::NeonCity => "NEON CITY",
             Self::CobaltOcean => "COBALT OCEAN",
             Self::SandstormCanyon => "SANDSTORM CANYON",
+            Self::GaleValley => "GALE VALLEY",
+            Self::SilentVoid => "SILENT VOID",
+            Self::HarborDistrict => "HARBOR DISTRICT",
+            Self::CrimsonMesa => "CRIMSON MESA",
+            Self::GlacierPeak => "GLACIER PEAK",
+            Self::NeonCityII => "NEON CITY II",
+            Self::HarborDistrictII => "HARBOR DISTRICT II",
+            Self::GlacierPeakII => "GLACIER PEAK II",
             Self::MagmaCore => "MAGMA CORE",
         }
     }
@@ -88,6 +225,14 @@ impl TrackId {
             Self::NeonCity => "NEON-STADT",
             Self::CobaltOcean => "KOBALT-OZEAN",
             Self::SandstormCanyon => "SANDSTURM-CANYON",
+            Self::GaleValley => "STURM-TAL",
+            Self::SilentVoid => "STILLE LEERE",
+            Self::HarborDistrict => "HAFEN-SEKTOR",
+            Self::CrimsonMesa => "ROTER CANYON",
+            Self::GlacierPeak => "GLETSCHER-GIPFEL",
+            Self::NeonCityII => "NEON-STADT II",
+            Self::HarborDistrictII => "HAFEN-SEKTOR II",
+            Self::GlacierPeakII => "GLETSCHER-GIPFEL II",
             Self::MagmaCore => "MAGMA-KERN",
         }
     }
@@ -109,6 +254,20 @@ impl TrackId {
                 road_stripe: Color::rgb(78, 238, 255),
                 rail_a: Color::rgb(255, 64, 178),
                 rail_b: Color::rgb(64, 240, 255),
+            },
+            Self::NeonCityII => TrackTheme {
+                sky_top: Color::rgb(8, 8, 24),
+                sky_horizon: Color::rgb(78, 18, 96),
+                skyline_far: Color::rgb(34, 14, 68),
+                skyline_near: Color::rgb(20, 18, 56),
+                skyline_glow: Color::rgb(255, 84, 212),
+                void_a: Color::rgb(12, 12, 30),
+                void_b: Color::rgb(22, 16, 48),
+                road_a: Color::rgb(48, 52, 74),
+                road_b: Color::rgb(40, 44, 64),
+                road_stripe: Color::rgb(255, 96, 216),
+                rail_a: Color::rgb(64, 244, 255),
+                rail_b: Color::rgb(255, 224, 64),
             },
             Self::CobaltOcean => TrackTheme {
                 sky_top: Color::rgb(14, 62, 138),
@@ -137,6 +296,76 @@ impl TrackId {
                 road_stripe: Color::rgb(255, 172, 48),
                 rail_a: Color::rgb(255, 136, 36),
                 rail_b: Color::rgb(255, 228, 128),
+            },
+            Self::GaleValley => TrackTheme {
+                sky_top: Color::rgb(24, 42, 48),
+                sky_horizon: Color::rgb(118, 156, 146),
+                skyline_far: Color::rgb(52, 78, 76),
+                skyline_near: Color::rgb(36, 58, 58),
+                skyline_glow: Color::rgb(164, 255, 218),
+                void_a: Color::rgb(44, 68, 58),
+                void_b: Color::rgb(56, 84, 70),
+                road_a: Color::rgb(68, 76, 80),
+                road_b: Color::rgb(58, 66, 70),
+                road_stripe: Color::rgb(132, 255, 186),
+                rail_a: Color::rgb(72, 242, 168),
+                rail_b: Color::rgb(232, 248, 242),
+            },
+            Self::SilentVoid => TrackTheme {
+                sky_top: Color::rgb(4, 6, 14),
+                sky_horizon: Color::rgb(18, 24, 52),
+                skyline_far: Color::rgb(12, 16, 34),
+                skyline_near: Color::rgb(8, 12, 26),
+                skyline_glow: Color::rgb(118, 248, 255),
+                void_a: Color::rgb(6, 8, 18),
+                void_b: Color::rgb(10, 14, 28),
+                road_a: Color::rgb(42, 48, 66),
+                road_b: Color::rgb(34, 40, 56),
+                road_stripe: Color::rgb(118, 248, 255),
+                rail_a: Color::rgb(96, 148, 255),
+                rail_b: Color::rgb(236, 248, 255),
+            },
+            Self::HarborDistrict | Self::HarborDistrictII => TrackTheme {
+                sky_top: Color::rgb(22, 34, 64),
+                sky_horizon: Color::rgb(224, 122, 68),
+                skyline_far: Color::rgb(56, 54, 78),
+                skyline_near: Color::rgb(34, 40, 62),
+                skyline_glow: Color::rgb(255, 204, 74),
+                void_a: Color::rgb(24, 48, 76),
+                void_b: Color::rgb(30, 58, 90),
+                road_a: Color::rgb(66, 72, 84),
+                road_b: Color::rgb(56, 62, 74),
+                road_stripe: Color::rgb(255, 198, 56),
+                rail_a: Color::rgb(255, 142, 48),
+                rail_b: Color::rgb(88, 226, 255),
+            },
+            Self::CrimsonMesa => TrackTheme {
+                sky_top: Color::rgb(78, 18, 28),
+                sky_horizon: Color::rgb(232, 92, 54),
+                skyline_far: Color::rgb(128, 38, 34),
+                skyline_near: Color::rgb(92, 26, 26),
+                skyline_glow: Color::rgb(255, 196, 92),
+                void_a: Color::rgb(116, 38, 28),
+                void_b: Color::rgb(138, 48, 34),
+                road_a: Color::rgb(72, 62, 66),
+                road_b: Color::rgb(62, 52, 56),
+                road_stripe: Color::rgb(255, 212, 72),
+                rail_a: Color::rgb(255, 76, 76),
+                rail_b: Color::rgb(255, 224, 108),
+            },
+            Self::GlacierPeak | Self::GlacierPeakII => TrackTheme {
+                sky_top: Color::rgb(24, 54, 108),
+                sky_horizon: Color::rgb(196, 232, 252),
+                skyline_far: Color::rgb(128, 178, 224),
+                skyline_near: Color::rgb(88, 142, 198),
+                skyline_glow: Color::rgb(244, 252, 255),
+                void_a: Color::rgb(176, 214, 242),
+                void_b: Color::rgb(154, 198, 232),
+                road_a: Color::rgb(76, 94, 118),
+                road_b: Color::rgb(64, 82, 106),
+                road_stripe: Color::rgb(124, 246, 255),
+                rail_a: Color::rgb(72, 228, 255),
+                rail_b: Color::rgb(255, 255, 255),
             },
             Self::MagmaCore => TrackTheme {
                 sky_top: Color::rgb(32, 8, 12),
@@ -254,10 +483,16 @@ impl TrackMap {
     pub fn build(id: TrackId) -> Self {
         let waypoints = track_waypoints(id);
         let half_width: i32 = match id {
-            TrackId::NeonCity => 4,
-            TrackId::CobaltOcean => 4,
-            TrackId::SandstormCanyon => 3,
-            TrackId::MagmaCore => 3,
+            TrackId::NeonCity | TrackId::CobaltOcean | TrackId::GaleValley => 4,
+            TrackId::SandstormCanyon
+            | TrackId::SilentVoid
+            | TrackId::HarborDistrict
+            | TrackId::CrimsonMesa
+            | TrackId::GlacierPeak
+            | TrackId::NeonCityII
+            | TrackId::HarborDistrictII
+            | TrackId::GlacierPeakII
+            | TrackId::MagmaCore => 3,
         };
         let mut tiles = [TileKind::Void; TRACK_COLS * TRACK_ROWS];
 
@@ -265,11 +500,15 @@ impl TrackMap {
         for i in 0..WAYPOINT_COUNT {
             let a = waypoints[i];
             let b = waypoints[(i + 1) % WAYPOINT_COUNT];
-            let seg_half = if id == TrackId::SandstormCanyon && (i == 6 || i == 7 || i == 11) {
-                2 // Narrow canyon bridges!
-            } else {
-                half_width
+            let narrow_bridge = match id {
+                TrackId::SandstormCanyon => i == 6 || i == 7 || i == 11,
+                TrackId::SilentVoid => i == 4 || i == 10,
+                TrackId::CrimsonMesa => i == 5 || i == 9,
+                TrackId::HarborDistrictII => i == 3 || i == 8 || i == 12,
+                TrackId::GlacierPeakII => i == 6 || i == 11,
+                _ => false,
             };
+            let seg_half = if narrow_bridge { 2 } else { half_width };
             paint_road_segment(&mut tiles, a, b, seg_half);
         }
 
@@ -343,6 +582,68 @@ impl TrackMap {
                 stamp_waypoint_feature(&mut tiles, &waypoints, 8, 1, TileKind::JumpPlate);
                 stamp_waypoint_feature(&mut tiles, &waypoints, 10, 1, TileKind::DashPlate);
                 stamp_waypoint_feature(&mut tiles, &waypoints, 13, 1, TileKind::Rough);
+            }
+            TrackId::GaleValley => {
+                stamp_waypoint_feature(&mut tiles, &waypoints, 2, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 5, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 7, 1, TileKind::Rough);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 10, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 12, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 14, 1, TileKind::Rough);
+            }
+            TrackId::SilentVoid => {
+                stamp_waypoint_feature(&mut tiles, &waypoints, 2, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 6, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 9, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 12, 1, TileKind::DashPlate);
+            }
+            TrackId::HarborDistrict => {
+                stamp_waypoint_feature(&mut tiles, &waypoints, 2, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 5, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 8, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 11, 1, TileKind::Rough);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 13, 1, TileKind::JumpPlate);
+            }
+            TrackId::CrimsonMesa => {
+                stamp_waypoint_feature(&mut tiles, &waypoints, 2, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 4, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 7, 1, TileKind::Rough);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 9, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 11, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 13, 1, TileKind::JumpPlate);
+            }
+            TrackId::GlacierPeak => {
+                stamp_waypoint_feature(&mut tiles, &waypoints, 2, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 4, 1, TileKind::Ice);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 6, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 9, 1, TileKind::Ice);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 11, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 13, 1, TileKind::Ice);
+            }
+            TrackId::NeonCityII => {
+                stamp_waypoint_feature(&mut tiles, &waypoints, 2, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 4, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 7, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 10, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 12, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 14, 1, TileKind::DashPlate);
+            }
+            TrackId::HarborDistrictII => {
+                stamp_waypoint_feature(&mut tiles, &waypoints, 2, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 4, 1, TileKind::Rough);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 6, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 9, 1, TileKind::Ice);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 11, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 13, 1, TileKind::Rough);
+            }
+            TrackId::GlacierPeakII => {
+                stamp_waypoint_feature(&mut tiles, &waypoints, 2, 1, TileKind::DashPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 4, 1, TileKind::Ice);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 6, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 8, 1, TileKind::Ice);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 10, 1, TileKind::JumpPlate);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 12, 1, TileKind::Ice);
+                stamp_waypoint_feature(&mut tiles, &waypoints, 14, 1, TileKind::DashPlate);
             }
             TrackId::MagmaCore => {
                 stamp_waypoint_feature(&mut tiles, &waypoints, 2, 1, TileKind::DashPlate);
@@ -496,7 +797,12 @@ impl TrackMap {
                 let gx = (wx >> 5) & 1;
                 let gy = (wy >> 5) & 1;
                 let on_grid = (wx & 31) == 0 || (wy & 31) == 0;
-                if on_grid && self.id == TrackId::NeonCity {
+                if on_grid
+                    && matches!(
+                        self.id,
+                        TrackId::NeonCity | TrackId::NeonCityII | TrackId::SilentVoid
+                    )
+                {
                     Color::rgb(28, 42, 82)
                 } else if (gx ^ gy) == 0 {
                     theme.void_a
@@ -648,6 +954,158 @@ fn track_waypoints(id: TrackId) -> [Waypoint; WAYPOINT_COUNT] {
             Waypoint::new(140, 520),
             Waypoint::new(150, 710),
             Waypoint::new(170, 820),
+        ],
+        // Blistering high-speed storm oval with long straights (Death Wind style)
+        TrackId::GaleValley => [
+            Waypoint::new(200, 840),
+            Waypoint::new(460, 840),
+            Waypoint::new(740, 840),
+            Waypoint::new(870, 760),
+            Waypoint::new(880, 560),
+            Waypoint::new(880, 360),
+            Waypoint::new(840, 190),
+            Waypoint::new(640, 150),
+            Waypoint::new(400, 150),
+            Waypoint::new(190, 180),
+            Waypoint::new(130, 320),
+            Waypoint::new(140, 500),
+            Waypoint::new(130, 680),
+            Waypoint::new(150, 780),
+            Waypoint::new(170, 820),
+            Waypoint::new(185, 835),
+        ],
+        // Cosmic pitch-black circuit with crisp 90-degree chicanes (Silence style)
+        TrackId::SilentVoid => [
+            Waypoint::new(220, 840),
+            Waypoint::new(560, 840),
+            Waypoint::new(840, 840),
+            Waypoint::new(840, 640),
+            Waypoint::new(640, 640),
+            Waypoint::new(640, 440),
+            Waypoint::new(840, 440),
+            Waypoint::new(840, 180),
+            Waypoint::new(560, 180),
+            Waypoint::new(460, 300),
+            Waypoint::new(340, 180),
+            Waypoint::new(160, 180),
+            Waypoint::new(160, 480),
+            Waypoint::new(320, 560),
+            Waypoint::new(160, 680),
+            Waypoint::new(170, 820),
+        ],
+        // Industrial cyber-dockyard with twin hairpins & fast backstretch (Port Town style)
+        TrackId::HarborDistrict => [
+            Waypoint::new(210, 840),
+            Waypoint::new(520, 840),
+            Waypoint::new(820, 820),
+            Waypoint::new(860, 680),
+            Waypoint::new(720, 600),
+            Waypoint::new(850, 480),
+            Waypoint::new(820, 280),
+            Waypoint::new(660, 170),
+            Waypoint::new(480, 170),
+            Waypoint::new(440, 360),
+            Waypoint::new(290, 360),
+            Waypoint::new(260, 190),
+            Waypoint::new(140, 260),
+            Waypoint::new(140, 520),
+            Waypoint::new(150, 740),
+            Waypoint::new(175, 825),
+        ],
+        // Elevated red-rock canyon with jump-heavy S-curves (Red Canyon style)
+        TrackId::CrimsonMesa => [
+            Waypoint::new(210, 850),
+            Waypoint::new(500, 850),
+            Waypoint::new(790, 830),
+            Waypoint::new(870, 700),
+            Waypoint::new(760, 540),
+            Waypoint::new(620, 480),
+            Waypoint::new(760, 340),
+            Waypoint::new(840, 190),
+            Waypoint::new(620, 150),
+            Waypoint::new(440, 260),
+            Waypoint::new(280, 170),
+            Waypoint::new(140, 260),
+            Waypoint::new(240, 440),
+            Waypoint::new(140, 600),
+            Waypoint::new(150, 760),
+            Waypoint::new(175, 835),
+        ],
+        // Frozen crystalline alpine circuit with sweeping ice curves (White Land style)
+        TrackId::GlacierPeak => [
+            Waypoint::new(220, 840),
+            Waypoint::new(520, 840),
+            Waypoint::new(800, 810),
+            Waypoint::new(870, 650),
+            Waypoint::new(820, 460),
+            Waypoint::new(660, 380),
+            Waypoint::new(780, 220),
+            Waypoint::new(600, 150),
+            Waypoint::new(380, 160),
+            Waypoint::new(200, 220),
+            Waypoint::new(140, 380),
+            Waypoint::new(290, 470),
+            Waypoint::new(290, 620),
+            Waypoint::new(150, 670),
+            Waypoint::new(150, 790),
+            Waypoint::new(180, 835),
+        ],
+        // Faster, tighter Neon City II championship expressway (Mute City II style)
+        TrackId::NeonCityII => [
+            Waypoint::new(210, 830),
+            Waypoint::new(500, 830),
+            Waypoint::new(800, 830),
+            Waypoint::new(870, 700),
+            Waypoint::new(760, 560),
+            Waypoint::new(860, 400),
+            Waypoint::new(780, 200),
+            Waypoint::new(560, 160),
+            Waypoint::new(420, 290),
+            Waypoint::new(280, 170),
+            Waypoint::new(140, 240),
+            Waypoint::new(160, 430),
+            Waypoint::new(310, 510),
+            Waypoint::new(160, 620),
+            Waypoint::new(140, 760),
+            Waypoint::new(175, 825),
+        ],
+        // High-tempo dockyard technical loop with tight bridges (Port Town II style)
+        TrackId::HarborDistrictII => [
+            Waypoint::new(210, 840),
+            Waypoint::new(540, 840),
+            Waypoint::new(830, 800),
+            Waypoint::new(860, 620),
+            Waypoint::new(660, 580),
+            Waypoint::new(660, 420),
+            Waypoint::new(850, 320),
+            Waypoint::new(740, 160),
+            Waypoint::new(500, 160),
+            Waypoint::new(420, 340),
+            Waypoint::new(260, 200),
+            Waypoint::new(140, 320),
+            Waypoint::new(260, 480),
+            Waypoint::new(140, 620),
+            Waypoint::new(150, 770),
+            Waypoint::new(175, 830),
+        ],
+        // Extreme icy ridge with chained jumps & S-curves (White Land II style)
+        TrackId::GlacierPeakII => [
+            Waypoint::new(210, 845),
+            Waypoint::new(510, 845),
+            Waypoint::new(810, 820),
+            Waypoint::new(870, 660),
+            Waypoint::new(710, 560),
+            Waypoint::new(850, 420),
+            Waypoint::new(820, 210),
+            Waypoint::new(600, 155),
+            Waypoint::new(470, 290),
+            Waypoint::new(330, 165),
+            Waypoint::new(150, 220),
+            Waypoint::new(150, 410),
+            Waypoint::new(330, 490),
+            Waypoint::new(170, 620),
+            Waypoint::new(145, 770),
+            Waypoint::new(175, 835),
         ],
         // Intense technical volcano circuit with twists & high-speed backstretch (Fire Field style)
         TrackId::MagmaCore => [

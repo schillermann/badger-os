@@ -302,7 +302,7 @@ impl GameId {
                 self,
                 "BADGER ZERO",
                 "ANTI-GRAV  ·  1-4 PLAYERS",
-                "1200 KM/H MODE-7 SPLITSCREEN, BOOST & ENERGY RAILS",
+                "1200 KM/H MODE-7 SPLITSCREEN, 3 CUPS & 12 CIRCUITS",
                 Color::rgb(0x38, 0xE8, 0xFF),
                 BADGER_ZERO_COVER_ID,
                 BADGER_ZERO_SURFACE_ID,

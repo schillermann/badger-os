@@ -7,7 +7,7 @@ use badger_compositor::{Color, GlyphMap, PunctuationGlyphs, UppercaseAsciiGlyphs
 use crate::entity::{
     ControllerKind, HoverCraft, LeagueClass, MachineKind, MAX_PLAYERS, MAX_RACERS,
 };
-use crate::track::{TrackId, SURFACE_HEIGHT, SURFACE_WIDTH};
+use crate::track::{CupId, TrackId, SURFACE_HEIGHT, SURFACE_WIDTH};
 
 const BG_DARK: Color = Color::rgb(10, 14, 28);
 const BG_GRID: Color = Color::rgb(18, 28, 52);
@@ -99,12 +99,13 @@ impl PlayerSelectSlot {
     }
 }
 
-/// Renders one scanline of the `Setup` screen (Track, League, Start).
+/// Renders one scanline of the `Setup` screen (Cup, Circuit, League, Start).
 #[allow(clippy::too_many_arguments)]
 pub fn sample_setup_row(
     x_start: u32,
     y: u32,
     out: &mut [Color],
+    cup: CupId,
     track: TrackId,
     league: LeagueClass,
     focus_row: u8,
@@ -112,9 +113,11 @@ pub fn sample_setup_row(
     lang: LanguageTag,
 ) {
     let title = "BADGER ZERO";
-    let subtitle = match lang {
-        LanguageTag::DE => "ANTI-GRAV GRAND PRIX (1P-4P)",
-        _ => "ANTI-GRAV GRAND PRIX (1P-4P)",
+    let subtitle = "3 CUPS / 12 CIRCUITS (1P-4P)";
+    let cup_label = "CUP";
+    let cup_val = match lang {
+        LanguageTag::DE => cup.name_de(),
+        _ => cup.name_en(),
     };
     let track_label = match lang {
         LanguageTag::DE => "STRECKE",
@@ -161,23 +164,24 @@ pub fn sample_setup_row(
         }
 
         // Title & subtitle
-        if let Some(tc) = sample_text(title, 88, 10, 2, TEXT_CYAN, x, y) {
+        if let Some(tc) = sample_text(title, 88, 9, 2, TEXT_CYAN, x, y) {
             c = tc;
         }
-        if let Some(tc) = sample_text(subtitle, 62, 26, 1, TEXT_GOLD, x, y) {
+        if let Some(tc) = sample_text(subtitle, 68, 25, 1, TEXT_GOLD, x, y) {
             c = tc;
         }
 
-        // 3 menu rows
+        // 4 compact menu rows (20 px each)
         let rows = [
-            (48u32, track_label, track_val, 0u8),
-            (80u32, league_label, league.name(), 1u8),
-            (114u32, "", start_label, 2u8),
+            (42u32, cup_label, cup_val, 0u8),
+            (66u32, track_label, track_val, 1u8),
+            (90u32, league_label, league.name(), 2u8),
+            (116u32, "", start_label, 3u8),
         ];
         for (ry, lbl, val, idx) in rows {
-            if (36..284).contains(&x) && y >= ry && y < ry + 24 {
+            if (32..288).contains(&x) && y >= ry && y < ry + 20 {
                 let focused = focus_row == idx;
-                let on_border = x == 36 || x == 283 || y == ry || y == ry + 23;
+                let on_border = x == 32 || x == 287 || y == ry || y == ry + 19;
                 c = if on_border {
                     if focused {
                         FOCUS_BORDER
@@ -190,24 +194,24 @@ pub fn sample_setup_row(
                     CARD_BG
                 };
                 if !lbl.is_empty() {
-                    if let Some(tc) = sample_text(lbl, 46, ry + 8, 1, TEXT_MUTED, x, y) {
+                    if let Some(tc) = sample_text(lbl, 42, ry + 6, 1, TEXT_MUTED, x, y) {
                         c = tc;
                     }
-                    if let Some(tc) = sample_text(val, 124, ry + 8, 1, TEXT_WHITE, x, y) {
+                    if let Some(tc) = sample_text(val, 114, ry + 6, 1, TEXT_WHITE, x, y) {
                         c = tc;
                     }
-                } else if let Some(tc) = sample_text(val, 92, ry + 8, 1, TEXT_GOLD, x, y) {
+                } else if let Some(tc) = sample_text(val, 92, ry + 6, 1, TEXT_GOLD, x, y) {
                     c = tc;
                 }
             }
         }
 
         // Footer: active controllers & controls hint
-        if let Some(tc) = sample_text(players_text, 88, 148, 1, TEXT_CYAN, x, y) {
+        if let Some(tc) = sample_text(players_text, 88, 146, 1, TEXT_CYAN, x, y) {
             c = tc;
         }
         let hint = "A/ENTER: OK   L/R: LEAN   B: BOOST (LAP 2+)";
-        if let Some(tc) = sample_text(hint, 18, 164, 1, TEXT_MUTED, x, y) {
+        if let Some(tc) = sample_text(hint, 18, 162, 1, TEXT_MUTED, x, y) {
             c = tc;
         }
 

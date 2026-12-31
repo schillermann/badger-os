@@ -15,7 +15,7 @@ use crate::entity::{
 use crate::mode7::{FrameSpriteCache, RaceScene, BADGER_ZERO_SURFACE_ID};
 use crate::select::{sample_results_row, sample_select_row, sample_setup_row, PlayerSelectSlot};
 use crate::sound::{BadgerZeroSynth, SoundToggle, ZeroSfx};
-use crate::track::{TrackId, TrackMap, SURFACE_HEIGHT};
+use crate::track::{CupId, TrackId, TrackMap, SURFACE_HEIGHT, TRACKS_PER_CUP};
 
 /// Fixed simulation step interval in milliseconds (~30 Hz).
 pub const STEP_INTERVAL_MS: u64 = 33;
@@ -149,7 +149,8 @@ impl FrameClock {
 pub struct BadgerZeroSession {
     language: LanguageTag,
     phase: GamePhase,
-    setup_focus: u8, // 0 = Track, 1 = League, 2 = Select Machines
+    setup_focus: u8, // 0 = Cup, 1 = Track, 2 = League, 3 = Select Machines
+    cup_id: CupId,
     track_id: TrackId,
     league: LeagueClass,
     cup_race_index: u8,
@@ -199,7 +200,8 @@ impl BadgerZeroSession {
         Self {
             language,
             phase: GamePhase::Setup,
-            setup_focus: 2,
+            setup_focus: 3,
+            cup_id: CupId::Knight,
             track_id,
             league: LeagueClass::Standard,
             cup_race_index: 0,
@@ -255,6 +257,11 @@ impl BadgerZeroSession {
     #[must_use]
     pub const fn phase(&self) -> GamePhase {
         self.phase
+    }
+
+    #[must_use]
+    pub const fn cup_id(&self) -> CupId {
+        self.cup_id
     }
 
     #[must_use]
@@ -337,7 +344,7 @@ impl BadgerZeroSession {
     }
 
     fn advance_after_race(&mut self) {
-        if self.cup_race_index + 1 >= TrackId::ALL.len() as u8 {
+        if usize::from(self.cup_race_index) + 1 >= TRACKS_PER_CUP {
             let mut champion = 0u8;
             let mut best = 0u16;
             for (i, c) in self.crafts.iter().enumerate() {
@@ -349,14 +356,19 @@ impl BadgerZeroSession {
             self.phase = GamePhase::CupOver { champion };
         } else {
             self.cup_race_index += 1;
-            self.track_id = self.track_id.next();
+            let cup_tracks = self.cup_id.tracks();
+            let cur_pos = cup_tracks
+                .iter()
+                .position(|&t| t == self.track_id)
+                .unwrap_or(0);
+            self.track_id = cup_tracks[(cur_pos + 1) % TRACKS_PER_CUP];
             self.start_race_on_current_track();
         }
     }
 
     fn reset_cup(&mut self) {
         self.cup_race_index = 0;
-        self.track_id = TrackId::NeonCity;
+        self.track_id = self.cup_id.tracks()[0];
         for c in &mut self.crafts {
             let slot = c.slot();
             let ctrl = c.controller();
@@ -542,40 +554,64 @@ impl BadgerZeroSession {
     fn handle_setup_nav(&mut self, dir: i8, confirm: bool, vertical: bool) -> bool {
         if confirm {
             self.synth.trigger(ZeroSfx::UiConfirm);
-            if self.setup_focus == 2 {
-                for s in &mut self.select_slots {
-                    s.reset_ready();
+            match self.setup_focus {
+                0 => {
+                    self.cup_id = self.cup_id.next();
+                    self.track_id = self.cup_id.tracks()[0];
                 }
-                self.phase = GamePhase::MachineSelect;
-            } else if self.setup_focus == 0 {
-                self.track_id = self.track_id.next();
-            } else {
-                self.league = self.league.next();
+                1 => {
+                    self.track_id = self.track_id.next();
+                    self.cup_id = self.track_id.cup();
+                }
+                2 => {
+                    self.league = self.league.next();
+                }
+                _ => {
+                    for s in &mut self.select_slots {
+                        s.reset_ready();
+                    }
+                    self.phase = GamePhase::MachineSelect;
+                }
             }
             return true;
         }
         if vertical {
-            self.setup_focus = ((self.setup_focus as i8 + dir).rem_euclid(3)) as u8;
+            self.setup_focus = ((self.setup_focus as i8 + dir).rem_euclid(4)) as u8;
             self.synth.trigger(ZeroSfx::UiMove);
             return true;
         }
         if dir != 0 {
-            if self.setup_focus == 0 {
-                self.track_id = if dir > 0 {
-                    self.track_id.next()
-                } else {
-                    self.track_id.prev()
-                };
-                self.synth.trigger(ZeroSfx::UiMove);
-                return true;
-            } else if self.setup_focus == 1 {
-                self.league = if dir > 0 {
-                    self.league.next()
-                } else {
-                    self.league.prev()
-                };
-                self.synth.trigger(ZeroSfx::UiMove);
-                return true;
+            match self.setup_focus {
+                0 => {
+                    self.cup_id = if dir > 0 {
+                        self.cup_id.next()
+                    } else {
+                        self.cup_id.prev()
+                    };
+                    self.track_id = self.cup_id.tracks()[0];
+                    self.synth.trigger(ZeroSfx::UiMove);
+                    return true;
+                }
+                1 => {
+                    self.track_id = if dir > 0 {
+                        self.track_id.next()
+                    } else {
+                        self.track_id.prev()
+                    };
+                    self.cup_id = self.track_id.cup();
+                    self.synth.trigger(ZeroSfx::UiMove);
+                    return true;
+                }
+                2 => {
+                    self.league = if dir > 0 {
+                        self.league.next()
+                    } else {
+                        self.league.prev()
+                    };
+                    self.synth.trigger(ZeroSfx::UiMove);
+                    return true;
+                }
+                _ => {}
             }
         }
         false
@@ -751,6 +787,7 @@ impl MediaSurfaceSource for BadgerZeroSession {
                 x_start,
                 y,
                 out,
+                self.cup_id,
                 self.track_id,
                 self.league,
                 self.setup_focus,
