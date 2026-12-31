@@ -468,6 +468,7 @@ impl BadgerKartSession {
         self.next_finish_order = 1;
         self.lightning_flash_ticks = 0;
         self.keys.reset();
+        self.synth.set_track(self.track.id());
     }
 
     fn step_simulation(&mut self) {
