@@ -37,6 +37,10 @@ use badger_smash::{
     BadgerSmashSession, BADGER_SMASH_SURFACE_ID, SURFACE_HEIGHT as BADGER_SMASH_H,
     SURFACE_WIDTH as BADGER_SMASH_W,
 };
+use badger_sunset::{
+    BadgerSunsetSession, StageNode as SunsetStageNode, BADGER_SUNSET_SURFACE_ID,
+    SURFACE_HEIGHT as BADGER_SUNSET_H, SURFACE_WIDTH as BADGER_SUNSET_W,
+};
 use bomber_badger::{
     BomberBadgerSession, BOMBER_BADGER_SURFACE_ID, SURFACE_HEIGHT as BOMBER_BADGER_H,
     SURFACE_WIDTH as BOMBER_BADGER_W,
@@ -79,6 +83,8 @@ pub const SUPER_BADGER_COVER_ID: u32 = 0x5342_4356;
 pub const BADGER_ALPINE_COVER_ID: u32 = 0x4241_4356;
 /// Stable cover art surface ID for Burnt Badger (`"BUCV"`).
 pub const BURNT_BADGER_COVER_ID: u32 = 0x4255_4356;
+/// Stable cover art surface ID for Badger Sunset (`"BSUC"`).
+pub const BADGER_SUNSET_COVER_ID: u32 = 0x4253_5543;
 
 /// Unique identifier for a game installed in the console launcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,11 +111,14 @@ pub enum GameId {
     BadgerAlpine,
     /// 1–4 player co-op kitchen chaos with overworld level map (`burnt-badger`).
     BurntBadger,
+    /// Super-Scaler 3D coastal sunset arcade racer with branching stages & 80s car radio
+    /// (`badger-sunset`).
+    BadgerSunset,
 }
 
 impl GameId {
     /// Ordered list of all built-in games in the console launcher.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::BadgerMaze,
         Self::BomberBadger,
         Self::BadgerFall,
@@ -121,6 +130,7 @@ impl GameId {
         Self::SuperBadger,
         Self::BadgerAlpine,
         Self::BurntBadger,
+        Self::BadgerSunset,
     ];
 
     /// Immutable English display metadata for this game.
@@ -248,6 +258,17 @@ impl GameId {
                 BURNT_BADGER_W,
                 BURNT_BADGER_H,
             ),
+            Self::BadgerSunset => GameMetadata::new(
+                self,
+                "BADGER SUNSET",
+                "RACING  ·  1 PLAYER",
+                "CRUISE COASTAL HIGHWAYS, CHOOSE FORKS, TUNE 80S FM",
+                Color::rgb(0xFF, 0x62, 0x78),
+                BADGER_SUNSET_COVER_ID,
+                BADGER_SUNSET_SURFACE_ID,
+                BADGER_SUNSET_W,
+                BADGER_SUNSET_H,
+            ),
         }
     }
 
@@ -288,6 +309,9 @@ impl GameId {
             (Self::BurntBadger, 0) => "CHEF SELECT",
             (Self::BurntBadger, 1) => "OVERWORLD MAP",
             (Self::BurntBadger, _) => "KITCHEN RUSH",
+            (Self::BadgerSunset, 0) => "SUNSET BEACH",
+            (Self::BadgerSunset, 1) => "RED CANYON",
+            (Self::BadgerSunset, _) => "NEON STRIP",
         }
     }
 }
@@ -428,6 +452,7 @@ impl MediaSurfaceSource for BuiltinCoverArt {
             SUPER_BADGER_COVER_ID => sample_super_badger_cover(x, y),
             BADGER_ALPINE_COVER_ID => sample_badger_alpine_cover(x, y),
             BURNT_BADGER_COVER_ID => sample_burnt_badger_cover(x, y),
+            BADGER_SUNSET_COVER_ID => sample_badger_sunset_cover(x, y),
             _ => Color::rgb(0, 0, 0),
         }
     }
@@ -459,6 +484,8 @@ pub enum GamePreviewReel {
     BadgerAlpine([BadgerAlpineSession; SCREENSHOT_COUNT]),
     /// Three live-stepped Burnt Badger co-op kitchen snapshots.
     BurntBadger([BurntBadgerSession; SCREENSHOT_COUNT]),
+    /// Three live-stepped Badger Sunset Super-Scaler highway snapshots.
+    BadgerSunset([BadgerSunsetSession; SCREENSHOT_COUNT]),
 }
 
 impl GamePreviewReel {
@@ -477,6 +504,7 @@ impl GamePreviewReel {
             GameId::SuperBadger => Self::SuperBadger(build_super_badger_screenshots()),
             GameId::BadgerAlpine => Self::BadgerAlpine(build_badger_alpine_screenshots()),
             GameId::BurntBadger => Self::BurntBadger(build_burnt_badger_screenshots()),
+            GameId::BadgerSunset => Self::BadgerSunset(build_badger_sunset_screenshots()),
         }
     }
 
@@ -495,6 +523,7 @@ impl GamePreviewReel {
             Self::SuperBadger(_) => GameId::SuperBadger,
             Self::BadgerAlpine(_) => GameId::BadgerAlpine,
             Self::BurntBadger(_) => GameId::BurntBadger,
+            Self::BadgerSunset(_) => GameId::BadgerSunset,
         }
     }
 
@@ -517,6 +546,7 @@ impl GamePreviewReel {
             Self::SuperBadger(_) => (SUPER_BADGER_SURFACE_ID, SUPER_BADGER_W, SUPER_BADGER_H),
             Self::BadgerAlpine(_) => (BADGER_ALPINE_SURFACE_ID, BADGER_ALPINE_W, BADGER_ALPINE_H),
             Self::BurntBadger(_) => (BURNT_BADGER_SURFACE_ID, BURNT_BADGER_W, BURNT_BADGER_H),
+            Self::BadgerSunset(_) => (BADGER_SUNSET_SURFACE_ID, BADGER_SUNSET_W, BADGER_SUNSET_H),
         }
     }
 
@@ -540,6 +570,7 @@ impl GamePreviewReel {
             Self::SuperBadger(shots) => &shots[clamped],
             Self::BadgerAlpine(shots) => &shots[clamped],
             Self::BurntBadger(shots) => &shots[clamped],
+            Self::BadgerSunset(shots) => &shots[clamped],
         }
     }
 }
@@ -2087,6 +2118,131 @@ fn sample_burnt_badger_cover(x: u32, y: u32) -> Color {
         3,
         Color::rgb(0xFF, 0xD6, 0x32),
         Color::rgb(0x5A, 0x16, 0x0E),
+    ) {
+        color = c;
+    }
+
+    color
+}
+
+fn build_badger_sunset_screenshots() -> [BadgerSunsetSession; SCREENSHOT_COUNT] {
+    // Shot 0: Coastal Sunset Beach opening sprint at high speed.
+    let mut shot0 = BadgerSunsetSession::with_language(LanguageTag::EN);
+    for _ in 0..38 {
+        shot0.step_tick();
+    }
+
+    // Shot 1: Terracotta Red Canyon highway sweeping curves.
+    let mut shot1 = BadgerSunsetSession::with_language(LanguageTag::EN);
+    shot1.jump_to_stage(SunsetStageNode::new(1, 1));
+    for _ in 0..42 {
+        shot1.step_tick();
+    }
+
+    // Shot 2: Midnight Synthwave Neon Strip city skyline!
+    let mut shot2 = BadgerSunsetSession::with_language(LanguageTag::EN);
+    shot2.jump_to_stage(SunsetStageNode::new(3, 2));
+    for _ in 0..44 {
+        shot2.step_tick();
+    }
+
+    [shot0, shot1, shot2]
+}
+
+fn sample_badger_sunset_cover(x: u32, y: u32) -> Color {
+    let xi = x as i32;
+    let yi = y as i32;
+
+    // Vivid 80s sunset gradient sky above horizon (`y = 78`), coastal highway below.
+    let mut color = if yi < 78 {
+        if yi < 38 {
+            Color::rgb(0x16, 0x0A, 0x34).lerp(Color::rgb(0xB8, 0x2C, 0x6A), yi as u32, 38)
+        } else {
+            Color::rgb(0xB8, 0x2C, 0x6A).lerp(Color::rgb(0xFF, 0xB4, 0x44), (yi - 38) as u32, 40)
+        }
+    } else {
+        // Perspective sunset highway converging toward (120, 78)
+        let dy = (yi - 78).max(1);
+        let half_road = 8 + (dy * 110) / 72;
+        let dx = (xi - 120).abs();
+        let stripe = ((dy / 5) & 1) == 0;
+        if dx <= half_road {
+            if dx <= 2 && ((dy / 7) & 1) == 0 {
+                Color::rgb(0xFF, 0xE6, 0x8C)
+            } else if stripe {
+                Color::rgb(0x4E, 0x4A, 0x5C)
+            } else {
+                Color::rgb(0x3E, 0x3A, 0x4C)
+            }
+        } else if dx <= half_road + 6 {
+            if stripe {
+                Color::rgb(0xF0, 0x32, 0x42)
+            } else {
+                Color::rgb(0xFA, 0xF6, 0xF0)
+            }
+        } else if stripe {
+            Color::rgb(0xE8, 0xBA, 0x6E)
+        } else {
+            Color::rgb(0xD4, 0xA2, 0x58)
+        }
+    };
+
+    // Giant striped OutRun sunset sun centered at (120, 56).
+    let sdx = xi - 120;
+    let sdy = yi - 56;
+    if sdx * sdx + sdy * sdy <= 32 * 32 && yi < 78 {
+        let gap = sdy > 3 && ((sdy % 6) == 0 || (sdy > 14 && (sdy % 6) == 1));
+        if !gap {
+            color = Color::rgb(0xFF, 0xF2, 0x68).lerp(
+                Color::rgb(0xFF, 0x34, 0x68),
+                ((sdy + 32) as u32).min(64),
+                64,
+            );
+        }
+    }
+
+    // Twin palm tree silhouettes framing the left and right edges.
+    for &(px, dir) in &[(34i32, 1i32), (206i32, -1i32)] {
+        let trunk_x = px + ((92 - yi).max(0) * dir) / 14;
+        if (40..=104).contains(&yi) && (xi - trunk_x).abs() <= 3 {
+            color = Color::rgb(0x20, 0x10, 0x2E);
+        }
+        let fdx = xi - (px + dir * 4);
+        let fdy = yi - 40;
+        if (-14..=14).contains(&fdy) && fdx.abs() <= 28 {
+            let arch = (fdx * fdx) / 48;
+            if (fdy - arch + 4).abs() <= 3 {
+                color = Color::rgb(0x1C, 0x0E, 0x2A);
+            }
+        }
+    }
+
+    // Cherry-red convertible silhouette roaring down the center (`y = 84..116`).
+    let cx = xi - 120;
+    let cy = yi - 102;
+    if (-14..=12).contains(&cy) && cx.abs() <= 34 {
+        if (2..=11).contains(&cy) && (18..=30).contains(&cx.abs()) {
+            color = Color::rgb(0x12, 0x12, 0x1C); // Wide rear tires
+        } else if (-4..=6).contains(&cy) && cx.abs() <= 30 {
+            if (0..=2).contains(&cy) && (14..=26).contains(&cx.abs()) {
+                color = Color::rgb(0xFF, 0x38, 0x38); // Glowing taillights
+            } else {
+                color = Color::rgb(0xDE, 0x1E, 0x32); // Cherry-red roadster body
+            }
+        } else if (-12..=-5).contains(&cy) && cx.abs() <= 20 {
+            color = Color::rgb(0x28, 0x3C, 0x62); // Tinted windshield
+        }
+    }
+
+    // Bold 80s title banner "BADGER SUNSET" at the bottom.
+    if let Some(c) = sample_cover_title(
+        "BADGER SUNSET",
+        x,
+        y,
+        122,
+        2,
+        Color::rgb(0xFF, 0xF0, 0x66),
+        Color::rgb(0x4C, 0x10, 0x3C),
     ) {
         color = c;
     }

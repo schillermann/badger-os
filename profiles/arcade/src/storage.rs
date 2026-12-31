@@ -37,6 +37,8 @@ pub const BADGER_SMASH_DATA_ROOT: RootId = RootId::new(0x0003_000A);
 pub const BADGER_ALPINE_DATA_ROOT: RootId = RootId::new(0x0003_000B);
 /// Reserved `badger-store` [`RootId`] for Burnt Badger campaign progress & stars.
 pub const BURNT_BADGER_DATA_ROOT: RootId = RootId::new(0x0003_000C);
+/// Reserved `badger-store` [`RootId`] for Badger Sunset persistent save data.
+pub const BADGER_SUNSET_DATA_ROOT: RootId = RootId::new(0x0003_000D);
 
 /// 8-byte wire magic identifying a serialized [`ConsoleSettings`] record (`v1`).
 const SETTINGS_MAGIC: [u8; 8] = *b"BDGRCS01";
@@ -112,6 +114,7 @@ impl GameId {
             Self::SuperBadger => SUPER_BADGER_DATA_ROOT,
             Self::BadgerAlpine => BADGER_ALPINE_DATA_ROOT,
             Self::BurntBadger => BURNT_BADGER_DATA_ROOT,
+            Self::BadgerSunset => BADGER_SUNSET_DATA_ROOT,
         }
     }
 }

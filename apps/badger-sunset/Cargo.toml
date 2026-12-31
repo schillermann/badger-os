@@ -1,0 +1,10 @@
+[package]
+name = "badger-sunset"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-heap, pure no_std, forbid(unsafe_code) Super-Scaler 3D coastal sunset arcade racer (Badger Sunset) for Badger OS"
+license = "MIT"
+
+[dependencies]
+badger-abi = { path = "../../libs/abi" }
+badger-compositor = { path = "../../libs/graphics" }

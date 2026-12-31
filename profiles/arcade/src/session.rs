@@ -13,6 +13,7 @@ use badger_fall::BadgerFallSession;
 use badger_kart::{BadgerKartSession, GamePhase as KartPhase};
 use badger_maze::{BadgerMazeSession, HighScoreTable, PlayerName};
 use badger_smash::BadgerSmashSession;
+use badger_sunset::BadgerSunsetSession;
 use bomber_badger::BomberBadgerSession;
 use burnt_badger::{BurntBadgerSession, CampaignProgress};
 use super_badger::SuperBadgerSession;
@@ -169,6 +170,7 @@ enum ActiveGame {
     SuperBadger(SuperBadgerSession),
     BadgerAlpine(BadgerAlpineSession),
     BurntBadger(BurntBadgerSession),
+    BadgerSunset(BadgerSunsetSession),
 }
 
 impl ActiveGame {
@@ -186,6 +188,7 @@ impl ActiveGame {
             Self::SuperBadger(session) => Some(session),
             Self::BadgerAlpine(session) => Some(session),
             Self::BurntBadger(session) => Some(session),
+            Self::BadgerSunset(session) => Some(session),
         }
     }
 
@@ -208,6 +211,7 @@ impl ActiveGame {
             Self::SuperBadger(session) => Some((session, GameId::SuperBadger.metadata())),
             Self::BadgerAlpine(session) => Some((session, GameId::BadgerAlpine.metadata())),
             Self::BurntBadger(session) => Some((session, GameId::BurntBadger.metadata())),
+            Self::BadgerSunset(session) => Some((session, GameId::BadgerSunset.metadata())),
         }
     }
 }
@@ -1020,6 +1024,9 @@ impl ConsoleSession {
                     BurntBadgerSession::with_progress(LanguageTag::EN, self.burnt_badger_progress);
                 session.set_connected_gamepads(self.connected_gamepads);
                 ActiveGame::BurntBadger(session)
+            }
+            GameId::BadgerSunset => {
+                ActiveGame::BadgerSunset(BadgerSunsetSession::with_language(LanguageTag::EN))
             }
         };
         self.mode = ConsoleMode::Playing(game);

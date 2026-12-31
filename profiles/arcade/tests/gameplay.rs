@@ -424,3 +424,36 @@ fn burnt_badger_launches_navigates_select_map_kitchen_and_emits_live_pcm() {
         "Burnt Badger must emit live stereo chiptune PCM audio in the kitchen"
     );
 }
+
+#[test]
+fn badger_sunset_launches_animates_3d_highway_and_emits_live_pcm() {
+    let idx = GameId::ALL
+        .iter()
+        .position(|&g| g == GameId::BadgerSunset)
+        .expect("BadgerSunset must be in GameId::ALL");
+    let mut session = ConsoleSession::with_screen_size(640, 360);
+    assert!(session.select_index(idx));
+    assert_eq!(session.selected_game(), GameId::BadgerSunset);
+    assert_eq!(session.preview_reel().game(), GameId::BadgerSunset);
+
+    session.launch_selected();
+    assert_eq!(session.mode(), ConsoleMode::Playing(GameId::BadgerSunset));
+
+    let (start_hash, _) = render_checksum(&session, 640, 360);
+    let _ = session.handle_input(ConsoleInput::Right);
+    for step in 1..=25u64 {
+        let _ = session.tick(step * 25);
+    }
+    let (drive_hash, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        start_hash, drive_hash,
+        "Badger Sunset must animate the Super-Scaler 3D coastal highway"
+    );
+
+    let mut pcm = [[0i16; 2]; 512];
+    session.mix_stereo_i16(&mut pcm);
+    assert!(
+        pcm.iter().any(|&[l, r]| l != 0 || r != 0),
+        "Badger Sunset must emit live stereo 80s FM radio & engine PCM audio"
+    );
+}

@@ -34,6 +34,7 @@ pub enum ControllerHelpContext {
     SuperBadger,
     BadgerAlpine,
     BurntBadger,
+    BadgerSunset,
 }
 
 impl ControllerHelpContext {
@@ -53,6 +54,7 @@ impl ControllerHelpContext {
             ConsoleMode::Playing(GameId::SuperBadger) => Self::SuperBadger,
             ConsoleMode::Playing(GameId::BadgerAlpine) => Self::BadgerAlpine,
             ConsoleMode::Playing(GameId::BurntBadger) => Self::BurntBadger,
+            ConsoleMode::Playing(GameId::BadgerSunset) => Self::BadgerSunset,
         }
     }
 
@@ -72,6 +74,7 @@ impl ControllerHelpContext {
             Self::SuperBadger => "CONTROLLER GUIDE - SUPER BADGER",
             Self::BadgerAlpine => "CONTROLLER GUIDE - BADGER ALPINE",
             Self::BurntBadger => "CONTROLLER GUIDE - BURNT BADGER",
+            Self::BadgerSunset => "CONTROLLER GUIDE - BADGER SUNSET",
         }
     }
 }
@@ -123,7 +126,8 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
         | ControllerHelpContext::BadgerSmash
         | ControllerHelpContext::SuperBadger
         | ControllerHelpContext::BadgerAlpine
-        | ControllerHelpContext::BurntBadger => Some("B10: PAUSE"),
+        | ControllerHelpContext::BurntBadger
+        | ControllerHelpContext::BadgerSunset => Some("B10: PAUSE"),
     };
     if let Some(c) = draw_label(x, y, 112, 8, "B9: MENU", ACCENT_HELP) {
         return Some(c);
@@ -137,7 +141,9 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
     // Left D-Pad / Stick movement label.
     let move_txt = match ctx {
         ControllerHelpContext::Launcher => "CHOOSE",
-        ControllerHelpContext::BadgerKart | ControllerHelpContext::BadgerCycles => "STEER",
+        ControllerHelpContext::BadgerKart
+        | ControllerHelpContext::BadgerCycles
+        | ControllerHelpContext::BadgerSunset => "STEER",
         ControllerHelpContext::BadgerAlpine => "CARVE",
         ControllerHelpContext::AstroBadger => "TURN",
         ControllerHelpContext::BadgerMaze
@@ -280,6 +286,20 @@ fn sample_labels(ctx: ControllerHelpContext, x: u32, y: u32) -> Option<Color> {
                 return Some(c);
             }
             if let Some(c) = draw_label(x, y, 198, 132, "B4: DASH", LINE_PRIMARY) {
+                return Some(c);
+            }
+        }
+        ControllerHelpContext::BadgerSunset => {
+            if let Some(c) = draw_label(x, y, 260, 51, "B1: BRAKE", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 260, 64, "B2: GEAR", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 260, 77, "B3: GAS", LINE_PRIMARY) {
+                return Some(c);
+            }
+            if let Some(c) = draw_label(x, y, 198, 132, "B4: RADIO", LINE_PRIMARY) {
                 return Some(c);
             }
         }
@@ -445,7 +465,8 @@ fn sample_wireframe(ctx: ControllerHelpContext, x: i32, y: i32) -> Option<Color>
         | ControllerHelpContext::AstroBadger
         | ControllerHelpContext::BadgerSmash
         | ControllerHelpContext::SuperBadger
-        | ControllerHelpContext::BurntBadger => {
+        | ControllerHelpContext::BurntBadger
+        | ControllerHelpContext::BadgerSunset => {
             (LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY, LINE_PRIMARY)
         }
         ControllerHelpContext::BadgerCycles => (LINE_PRIMARY, LINE_SOFT, LINE_PRIMARY, LINE_SOFT),
