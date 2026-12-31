@@ -12,7 +12,7 @@ use crate::entity::{
     ControllerKind, Hazard, ItemKind, Kart, KartInput, RaceClass, CUP_POINTS, MAX_HAZARDS,
     MAX_PLAYERS,
 };
-use crate::math::{isqrt_u32, LcgRng, POS_SHIFT};
+use crate::math::LcgRng;
 use crate::mode7::{RaceScene, BADGER_KART_SURFACE_ID};
 use crate::sound::{BadgerKartSynth, KartSfx};
 use crate::track::{TrackId, TrackMap, MAX_ITEM_BOXES};
@@ -219,6 +219,7 @@ pub struct BadgerKartSession {
     hazards: [Option<Hazard>; MAX_HAZARDS],
     item_box_cooldowns: [u16; MAX_ITEM_BOXES],
     next_finish_order: u8,
+    bump_sfx_cooldown: u8,
     pads: GamepadBank,
     keys: KeyboardDriver,
     clock: RaceClock,
@@ -262,6 +263,7 @@ impl BadgerKartSession {
             hazards: [None; MAX_HAZARDS],
             item_box_cooldowns: [0; MAX_ITEM_BOXES],
             next_finish_order: 1,
+            bump_sfx_cooldown: 0,
             pads,
             keys: KeyboardDriver::default(),
             clock: RaceClock::default(),
@@ -489,6 +491,7 @@ impl BadgerKartSession {
         }
 
         self.keys.decay();
+        self.bump_sfx_cooldown = self.bump_sfx_cooldown.saturating_sub(1);
         for cd in &mut self.item_box_cooldowns {
             *cd = cd.saturating_sub(1);
         }
@@ -550,28 +553,18 @@ impl BadgerKartSession {
     }
 
     fn resolve_kart_bumps(&mut self) {
-        const MIN_SEP_TEXELS: i32 = 14;
-        const MIN_SEP_Q8: i32 = MIN_SEP_TEXELS << POS_SHIFT;
-
+        let mut p0_bumped = false;
         for i in 0..MAX_PLAYERS {
-            for j in (i + 1)..MAX_PLAYERS {
-                let dx = self.karts[j].x_q8() - self.karts[i].x_q8();
-                let dy = self.karts[j].y_q8() - self.karts[i].y_q8();
-                let dx_tex = dx >> POS_SHIFT;
-                let dy_tex = dy >> POS_SHIFT;
-                let d_sq = dx_tex * dx_tex + dy_tex * dy_tex;
-                if d_sq < MIN_SEP_TEXELS * MIN_SEP_TEXELS {
-                    let (push_x, push_y) = if dx == 0 && dy == 0 {
-                        (MIN_SEP_Q8 / 2, 0)
-                    } else {
-                        let dist_q8 = isqrt_u32((dx * dx + dy * dy) as u32).max(1) as i32;
-                        let half_overlap = ((MIN_SEP_Q8 - dist_q8) / 2).clamp(64, 1024);
-                        ((dx * half_overlap) / dist_q8, (dy * half_overlap) / dist_q8)
-                    };
-                    self.karts[i].apply_bump(-push_x, -push_y);
-                    self.karts[j].apply_bump(push_x, push_y);
+            let (left, right) = self.karts.split_at_mut(i + 1);
+            for other in right {
+                if left[i].resolve_bump_with(other) && i == 0 {
+                    p0_bumped = true;
                 }
             }
+        }
+        if p0_bumped && self.bump_sfx_cooldown == 0 {
+            self.synth.play(KartSfx::Bump);
+            self.bump_sfx_cooldown = 10;
         }
     }
 
@@ -1029,6 +1022,7 @@ impl ArcadeGame for BadgerKartSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::math::POS_SHIFT;
 
     fn move_kart_to(kart: &mut Kart, target_x: i32, target_y: i32) {
         let dx_q8 = (target_x << POS_SHIFT) - kart.x_q8();

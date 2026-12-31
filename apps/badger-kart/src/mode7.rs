@@ -7,7 +7,7 @@ use crate::entity::{
     racer_kart_colors, racer_outfit, Hazard, HazardKind, ItemKind, Kart, MAX_HAZARDS, MAX_PLAYERS,
     TOTAL_LAPS,
 };
-use crate::math::{cos_q10_fine, sin_q10_fine, TRIG_SHIFT};
+use crate::math::{angle_diff_i8, cos_q10_fine, sin_q10_fine, TRIG_SHIFT};
 use crate::track::{
     TileKind, TrackMap, TrackTheme, MAX_ITEM_BOXES, SURFACE_HEIGHT, SURFACE_WIDTH, WORLD_TEXELS,
 };
@@ -16,12 +16,16 @@ use crate::track::{
 pub const BADGER_KART_SURFACE_ID: u32 = 0x424B_5254;
 
 const DIVIDER_COLOR: Color = Color::rgb(18, 22, 36);
-const MAX_VISIBLE_SPRITES: usize = 28;
+const MAX_VISIBLE_SPRITES: usize = 32;
 /// Distance in world texels between the trailing Mode-7 camera and the player's kart.
 ///
 /// Chosen so the player's world position projects to `bottom_y ≈ vp.h - 10 * scale` on the
 /// Mode-7 perspective floor across 1P (`320×180`), 2P (`320×89`), and 4P (`159×89`) viewports.
 const CAMERA_TRAIL_TEXELS: i32 = 26;
+const CAMERA_HEIGHT_TEXELS: i32 = 24;
+/// World-space kart billboard dimensions in texels (projects to 48×40 in 1P at `CAMERA_TRAIL_TEXELS`).
+const KART_BASE_W: i32 = 12;
+const KART_BASE_H: i32 = 10;
 
 /// Immutable snapshot of race state needed to render a scanline or pixel.
 #[derive(Clone, Copy)]
@@ -72,15 +76,36 @@ struct Viewport {
     kart_slot: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KartView {
+    Rear,
+    SideLeft,
+    SideRight,
+    Front,
+}
+
+impl KartView {
+    /// Selects a perspective kart silhouette from signed angle difference `other - camera` (`-128..=127`).
+    #[must_use]
+    const fn from_relative_angle(rel: i32) -> Self {
+        let abs = rel.abs();
+        if abs <= 36 {
+            Self::Rear
+        } else if abs <= 96 {
+            if rel > 0 {
+                Self::SideRight
+            } else {
+                Self::SideLeft
+            }
+        } else {
+            Self::Front
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SpriteKind {
-    Kart {
-        slot: u8,
-        drifting: i8,
-        charge: u8,
-        boost: bool,
-        spin: u8,
-    },
+    Kart(KartSprite),
     ItemBox,
     Banana,
     BadgerShell,
@@ -90,11 +115,135 @@ enum SpriteKind {
 #[derive(Clone, Copy)]
 struct ProjectedSprite {
     sx: i32,
+    ground_y: i32,
     bottom_y: i32,
     half_w: i32,
     height: i32,
     depth: i32,
     kind: SpriteKind,
+}
+
+/// Immutable Mode-7 trailing camera serving as the single projection source of truth for
+/// floor scanlines, the player's own kart, and all world billboard sprites.
+#[derive(Clone, Copy)]
+struct Mode7Camera {
+    vp: Viewport,
+    x_tex: i32,
+    y_tex: i32,
+    cos_a: i32,
+    sin_a: i32,
+    angle_u8: u8,
+    horizon_y: u32,
+    focal: i32,
+}
+
+impl Mode7Camera {
+    fn trailing(vp: Viewport, kart: &Kart) -> Self {
+        let horizon_y = (vp.h * 36) / 100;
+        let focal = (vp.h as i32 * 58) / 100;
+        let cam_angle_q8 = kart.angle_q8();
+        let cos_a = cos_q10_fine(cam_angle_q8);
+        let sin_a = sin_q10_fine(cam_angle_q8);
+        let x_tex = kart.x_texel() - ((cos_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
+        let y_tex = kart.y_texel() - ((sin_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
+        Self {
+            vp,
+            x_tex,
+            y_tex,
+            cos_a,
+            sin_a,
+            angle_u8: kart.angle_u8(),
+            horizon_y,
+            focal,
+        }
+    }
+
+    fn render_background_row(
+        &self,
+        track: &TrackMap,
+        theme: &TrackTheme,
+        local_x0: u32,
+        local_y: u32,
+        dst: &mut [Color],
+    ) {
+        if local_y < self.horizon_y {
+            render_sky_row(
+                self.vp.w,
+                self.horizon_y,
+                local_x0,
+                local_y,
+                self.angle_u8,
+                theme,
+                dst,
+            );
+            return;
+        }
+        let dy = (local_y - self.horizon_y) as i32 + 2;
+        let dist = ((CAMERA_HEIGHT_TEXELS * self.focal) / dy).max(4);
+        let half_span = (dist * (self.vp.w as i32) * 58) / ((self.vp.h as i32) * 100).max(1);
+
+        let cx_q12 = (self.x_tex << 12) + ((self.cos_a * dist) << 2);
+        let cy_q12 = (self.y_tex << 12) + ((self.sin_a * dist) << 2);
+        let rx_q12 = (-self.sin_a * half_span) << 2;
+        let ry_q12 = (self.cos_a * half_span) << 2;
+
+        let span_w = (self.vp.w as i32).max(1);
+        let du = (rx_q12 * 2) / span_w;
+        let dv = (ry_q12 * 2) / span_w;
+        let mut u = (cx_q12 - rx_q12) + du * (local_x0 as i32);
+        let mut v = (cy_q12 - ry_q12) + dv * (local_x0 as i32);
+
+        let haze = dy <= 5;
+        for slot in dst.iter_mut() {
+            let c = track.sample_texel(u >> 12, v >> 12, theme);
+            *slot = if haze {
+                blend_color(c, theme.sky_horizon, 96)
+            } else {
+                c
+            };
+            u += du;
+            v += dv;
+        }
+    }
+
+    fn project(
+        &self,
+        wx: i32,
+        wy: i32,
+        base_w: i32,
+        base_h: i32,
+        lift_z: u8,
+        kind: SpriteKind,
+    ) -> Option<ProjectedSprite> {
+        let dx = wx - self.x_tex;
+        let dy = wy - self.y_tex;
+        let forward = (dx * self.cos_a + dy * self.sin_a) >> TRIG_SHIFT;
+        if !(10..=420).contains(&forward) {
+            return None;
+        }
+        let lateral = (-dx * self.sin_a + dy * self.cos_a) >> TRIG_SHIFT;
+        let half_span =
+            ((forward * (self.vp.w as i32) * 58) / ((self.vp.h as i32) * 100).max(1)).max(1);
+        let sx = (self.vp.w as i32 / 2) + (lateral * (self.vp.w as i32 / 2)) / half_span;
+        let height = ((base_h * self.focal) / forward).clamp(3, (self.vp.h as i32) / 2);
+        let half_w = ((base_w * self.focal) / (forward * 2)).clamp(2, (self.vp.w as i32) / 3);
+        if sx + half_w < 0 || sx - half_w >= self.vp.w as i32 {
+            return None;
+        }
+        let ground_dy = (CAMERA_HEIGHT_TEXELS * self.focal) / forward;
+        let ground_y = (self.horizon_y as i32) + ground_dy - 1;
+        let lift = (i32::from(lift_z) * height) / 18;
+        let bottom_y = ground_y - lift;
+        Some(ProjectedSprite {
+            sx,
+            ground_y,
+            bottom_y,
+            half_w,
+            height,
+            depth: forward,
+            kind,
+        })
+    }
 }
 
 impl<'a> RaceScene<'a> {
@@ -229,77 +378,15 @@ impl<'a> RaceScene<'a> {
         dst: &mut [Color],
     ) {
         let kart = &self.karts[vp.kart_slot];
-        let horizon_y = (vp.h * 36) / 100;
-        let cam_angle_q8 = kart.angle_q8();
-        let cos_a = cos_q10_fine(cam_angle_q8);
-        let sin_a = sin_q10_fine(cam_angle_q8);
-
-        // Camera trails behind the kart so the player sits on their exact Mode-7 floor position.
-        let cam_x_tex = kart.x_texel() - ((cos_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
-        let cam_y_tex = kart.y_texel() - ((sin_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
+        let cam = Mode7Camera::trailing(vp, kart);
 
         // 1. Sky + parallax horizon OR Mode-7 perspective ground scanline.
-        if local_y < horizon_y {
-            render_sky_row(
-                vp.w,
-                horizon_y,
-                local_x0,
-                local_y,
-                kart.angle_u8(),
-                theme,
-                dst,
-            );
-        } else {
-            let dy = (local_y - horizon_y) as i32 + 2;
-            let focal = (vp.h as i32 * 58) / 100;
-            let cam_height = 24;
-            // Distance in texels along camera forward axis for this scanline.
-            let dist = ((cam_height * focal) / dy).max(4);
-            // Horizontal world half-span across the viewport width.
-            let half_span = (dist * (vp.w as i32) * 58) / ((vp.h as i32) * 100).max(1);
+        cam.render_background_row(self.track, theme, local_x0, local_y, dst);
 
-            // World coordinates at center of this scanline (Q12 fixed-point for smooth stepping).
-            let cx_q12 = (cam_x_tex << 12) + ((cos_a * dist) << 2);
-            let cy_q12 = (cam_y_tex << 12) + ((sin_a * dist) << 2);
-
-            // Right vector is (-sin_a, cos_a) in screen-right world coordinates.
-            let rx_q12 = (-sin_a * half_span) << 2;
-            let ry_q12 = (cos_a * half_span) << 2;
-
-            let left_u = cx_q12 - rx_q12;
-            let left_v = cy_q12 - ry_q12;
-            let span_w = (vp.w as i32).max(1);
-            let du = (rx_q12 * 2) / span_w;
-            let dv = (ry_q12 * 2) / span_w;
-
-            let mut u = left_u + du * (local_x0 as i32);
-            let mut v = left_v + dv * (local_x0 as i32);
-
-            let haze = dy <= 5;
-            for slot in dst.iter_mut() {
-                let c = self.track.sample_texel(u >> 12, v >> 12, theme);
-                *slot = if haze {
-                    blend_color(c, theme.sky_horizon, 96)
-                } else {
-                    c
-                };
-                u += du;
-                v += dv;
-            }
-        }
-
-        // 2. Depth-sorted billboard sprites interleaved with the player's own kart at
-        //    `depth == CAMERA_TRAIL_TEXELS` (back-to-front painter's order).
-        let (sprites, sprite_count) =
-            self.collect_projected_sprites(vp, cam_x_tex, cam_y_tex, cos_a, sin_a, horizon_y);
-        let active_sprites = &sprites[..sprite_count];
-        let split = active_sprites
-            .iter()
-            .position(|spr| spr.depth < CAMERA_TRAIL_TEXELS)
-            .unwrap_or(sprite_count);
-
+        // 2. Depth-sorted billboard sprites (ALL karts including player, item boxes, hazards, props).
+        let (sprites, sprite_count) = self.collect_projected_sprites(cam);
         draw_billboard_sprites_row(
-            &active_sprites[..split],
+            &sprites[..sprite_count],
             local_x0,
             local_y,
             theme,
@@ -307,39 +394,22 @@ impl<'a> RaceScene<'a> {
             dst,
         );
 
-        // 3. Player's own kart at `depth == CAMERA_TRAIL_TEXELS`.
-        draw_player_kart_row(vp, kart, local_x0, local_y, self.tick, dst);
-
-        // Sprites strictly behind the player (closer to the camera) occlude the player kart.
-        draw_billboard_sprites_row(
-            &active_sprites[split..],
-            local_x0,
-            local_y,
-            theme,
-            self.tick,
-            dst,
-        );
-
-        // 4. Live minimap in 1-player fullscreen mode (bottom-right corner).
+        // 3. Live minimap in 1-player fullscreen mode (bottom-right corner).
         if self.human_count <= 1 {
             self.draw_minimap_row(vp, local_x0, local_y, dst);
         }
 
-        // 5. Crisp per-viewport micro-HUD (rank, lap, held item box, start traffic light).
+        // 4. Crisp per-viewport micro-HUD (rank, lap, held item box, start traffic light).
         self.draw_viewport_hud_row(vp, kart, local_x0, local_y, dst);
     }
 
     fn collect_projected_sprites(
         &self,
-        vp: Viewport,
-        cam_x: i32,
-        cam_y: i32,
-        cos_a: i32,
-        sin_a: i32,
-        horizon_y: u32,
+        cam: Mode7Camera,
     ) -> ([ProjectedSprite; MAX_VISIBLE_SPRITES], usize) {
         let placeholder = ProjectedSprite {
             sx: 0,
+            ground_y: 0,
             bottom_y: 0,
             half_w: 0,
             height: 0,
@@ -349,69 +419,38 @@ impl<'a> RaceScene<'a> {
         let mut list = [placeholder; MAX_VISIBLE_SPRITES];
         let mut count = 0usize;
 
-        let focal = (vp.h as i32 * 58) / 100;
-        let cam_height = 24;
-
-        let mut push_world =
-            |wx: i32, wy: i32, base_w: i32, base_h: i32, lift_z: u8, kind: SpriteKind| {
-                if count >= MAX_VISIBLE_SPRITES {
-                    return;
+        let mut push = |spr: Option<ProjectedSprite>| {
+            if let Some(s) = spr {
+                if count < MAX_VISIBLE_SPRITES {
+                    list[count] = s;
+                    count += 1;
                 }
-                let dx = wx - cam_x;
-                let dy = wy - cam_y;
-                let forward = (dx * cos_a + dy * sin_a) >> TRIG_SHIFT;
-                if !(10..=420).contains(&forward) {
-                    return;
-                }
-                let lateral = (-dx * sin_a + dy * cos_a) >> TRIG_SHIFT;
-                let half_span =
-                    ((forward * (vp.w as i32) * 58) / ((vp.h as i32) * 100).max(1)).max(1);
-                let sx = (vp.w as i32 / 2) + (lateral * (vp.w as i32 / 2)) / half_span;
-                let height = ((base_h * focal) / forward).clamp(3, (vp.h as i32) / 2);
-                let half_w = ((base_w * focal) / (forward * 2)).clamp(2, (vp.w as i32) / 3);
-                if sx + half_w < 0 || sx - half_w >= vp.w as i32 {
-                    return;
-                }
-                let ground_dy = (cam_height * focal) / forward;
-                let lift = (i32::from(lift_z) * height) / 18;
-                let bottom_y = (horizon_y as i32) + ground_dy - 1 - lift;
-                list[count] = ProjectedSprite {
-                    sx,
-                    bottom_y,
-                    half_w,
-                    height,
-                    depth: forward,
-                    kind,
-                };
-                count += 1;
-            };
-
-        // Rival karts (base 12×10 projects to 48×40 at `forward == CAMERA_TRAIL_TEXELS`, matching
-        // the player kart sprite dimensions).
-        for (slot, other) in self.karts.iter().enumerate() {
-            if slot == vp.kart_slot {
-                continue;
             }
-            push_world(
-                other.x_texel(),
-                other.y_texel(),
-                12,
-                10,
-                other.hop_z(),
-                SpriteKind::Kart {
-                    slot: slot as u8,
-                    drifting: other.drifting(),
-                    charge: other.drift_charge(),
-                    boost: other.boost_ticks() > 0,
-                    spin: other.spin_ticks(),
-                },
-            );
+        };
+
+        // All karts (including the viewport's own player kart) projected through the same camera.
+        for (slot, k) in self.karts.iter().enumerate() {
+            let is_player = slot == cam.vp.kart_slot;
+            let sprite = KartSprite::for_camera(k, is_player, cam.angle_u8, self.tick);
+            if let Some(mut spr) = cam.project(
+                k.x_texel(),
+                k.y_texel(),
+                KART_BASE_W,
+                KART_BASE_H,
+                k.hop_z(),
+                SpriteKind::Kart(sprite),
+            ) {
+                if is_player && k.drifting() != 0 {
+                    spr.sx += i32::from(k.drifting()) * (spr.half_w / 4).max(2);
+                }
+                push(Some(spr));
+            }
         }
 
         // Active item boxes.
         for (idx, spawn) in self.track.item_boxes().iter().enumerate() {
             if self.item_box_cooldowns[idx] == 0 {
-                push_world(spawn.x, spawn.y, 10, 10, 0, SpriteKind::ItemBox);
+                push(cam.project(spawn.x, spawn.y, 10, 10, 0, SpriteKind::ItemBox));
             }
         }
 
@@ -421,12 +460,12 @@ impl<'a> RaceScene<'a> {
                 HazardKind::Banana => SpriteKind::Banana,
                 HazardKind::BadgerShell => SpriteKind::BadgerShell,
             };
-            push_world(hazard.x_texel(), hazard.y_texel(), 8, 8, 0, kind);
+            push(cam.project(hazard.x_texel(), hazard.y_texel(), 8, 8, 0, kind));
         }
 
         // Trackside scenery props.
         for prop in self.track.props() {
-            push_world(prop.x, prop.y, 20, 26, 0, SpriteKind::Prop(prop.variant));
+            push(cam.project(prop.x, prop.y, 20, 26, 0, SpriteKind::Prop(prop.variant)));
         }
 
         // Insertion sort back-to-front (largest depth drawn first).
@@ -620,74 +659,43 @@ fn draw_billboard_sprites_row(
     tick: u32,
     dst: &mut [Color],
 ) {
+    let row_y = local_y as i32;
+    let row_x0 = local_x0 as i32;
+    let row_x1 = row_x0 + (dst.len() as i32);
+
     for spr in sprites {
+        // Ground shadow beneath karts (stays grounded at `ground_y` during hops).
+        if matches!(spr.kind, SpriteKind::Kart { .. })
+            && row_y >= spr.ground_y - 2
+            && row_y <= spr.ground_y + 1
+        {
+            let inset = (spr.half_w / 8).max(1);
+            let sx0 = (spr.sx - spr.half_w + inset).max(row_x0);
+            let sx1 = (spr.sx + spr.half_w - inset).min(row_x1);
+            for px in sx0..sx1 {
+                let i = (px - row_x0) as usize;
+                dst[i] = blend_color(dst[i], Color::rgb(12, 14, 22), 140);
+            }
+        }
+
         let top_y = spr.bottom_y - spr.height;
-        if (local_y as i32) < top_y || (local_y as i32) >= spr.bottom_y {
+        if row_y < top_y || row_y >= spr.bottom_y {
             continue;
         }
-        let sy = (local_y as i32) - top_y;
-        let x_min = (spr.sx - spr.half_w).max(local_x0 as i32);
-        let x_max = (spr.sx + spr.half_w).min((local_x0 as i32) + (dst.len() as i32));
+        let x_min = (spr.sx - spr.half_w).max(row_x0);
+        let x_max = (spr.sx + spr.half_w).min(row_x1);
         if x_min >= x_max {
             continue;
         }
         let w_full = (spr.half_w * 2).max(1);
         let h_full = spr.height.max(1);
+        let v_norm = ((row_y - top_y) * 16) / h_full;
+        let left_x = spr.sx - spr.half_w;
         for sx_px in x_min..x_max {
-            let u_norm = ((sx_px - (spr.sx - spr.half_w)) * 16) / w_full;
-            let v_norm = (sy * 16) / h_full;
+            let u_norm = ((sx_px - left_x) * 16) / w_full;
             if let Some(c) = sample_billboard_pixel(spr.kind, u_norm, v_norm, theme, tick) {
-                dst[(sx_px - (local_x0 as i32)) as usize] = c;
+                dst[(sx_px - row_x0) as usize] = c;
             }
-        }
-    }
-}
-
-fn draw_player_kart_row(
-    vp: Viewport,
-    kart: &Kart,
-    local_x0: u32,
-    local_y: u32,
-    tick: u32,
-    dst: &mut [Color],
-) {
-    let scale: i32 = if vp.w >= 280 && vp.h >= 160 { 2 } else { 1 };
-    let kart_w = 24 * scale;
-    let kart_h = 20 * scale;
-    let cx = (vp.w as i32) / 2 + i32::from(kart.drifting()) * 3 * scale;
-    let base_bottom = (vp.h as i32) - (10 * scale);
-    let hop_lift = i32::from(kart.hop_z()) * scale;
-    let top_y = base_bottom - kart_h - hop_lift;
-
-    // Ground shadow beneath kart (stays grounded during hops).
-    if (local_y as i32) >= base_bottom - 2 && (local_y as i32) <= base_bottom + 1 {
-        let sx0 = cx - kart_w / 2 + 2;
-        let sx1 = cx + kart_w / 2 - 2;
-        for px in sx0.max(local_x0 as i32)..sx1.min(local_x0 as i32 + dst.len() as i32) {
-            let i = (px - local_x0 as i32) as usize;
-            dst[i] = blend_color(dst[i], Color::rgb(12, 14, 22), 140);
-        }
-    }
-
-    if (local_y as i32) < top_y || (local_y as i32) >= top_y + kart_h {
-        return;
-    }
-
-    let v_norm = (((local_y as i32) - top_y) * 16) / kart_h.max(1);
-    let left_x = cx - kart_w / 2;
-    let x_min = left_x.max(local_x0 as i32);
-    let x_max = (left_x + kart_w).min(local_x0 as i32 + dst.len() as i32);
-    let sprite = KartSprite::from_kart(kart, tick);
-
-    for px in x_min..x_max {
-        let u_raw = ((px - left_x) * 16) / kart_w.max(1);
-        let tilt = if v_norm < 8 {
-            i32::from(kart.steer_visual())
-        } else {
-            0
-        };
-        if let Some(c) = sprite.pixel(u_raw - tilt, v_norm) {
-            dst[(px - local_x0 as i32) as usize] = c;
         }
     }
 }
@@ -700,25 +708,7 @@ fn sample_billboard_pixel(
     tick: u32,
 ) -> Option<Color> {
     match kind {
-        SpriteKind::Kart {
-            slot,
-            drifting,
-            charge,
-            boost,
-            spin,
-        } => {
-            let (body, trim) = racer_kart_colors(usize::from(slot));
-            KartSprite {
-                body,
-                trim,
-                drifting,
-                drift_charge: charge,
-                boost,
-                spin,
-                tick,
-            }
-            .pixel(u, v)
-        }
+        SpriteKind::Kart(sprite) => sprite.pixel(u, v),
         SpriteKind::ItemBox => {
             if !(2..=13).contains(&u) || !(2..=13).contains(&v) {
                 return None;
@@ -811,7 +801,7 @@ fn sample_billboard_pixel(
     }
 }
 
-/// Immutable procedural kart sprite view (eliminates 9-argument free function).
+/// Immutable procedural kart sprite view supporting rear, side, and front silhouettes.
 #[derive(Clone, Copy)]
 struct KartSprite {
     body: Color,
@@ -820,12 +810,19 @@ struct KartSprite {
     drift_charge: u8,
     boost: bool,
     spin: u8,
+    steer_tilt: i8,
+    view: KartView,
     tick: u32,
 }
 
 impl KartSprite {
-    fn from_kart(kart: &Kart, tick: u32) -> Self {
+    fn for_camera(kart: &Kart, is_player: bool, cam_angle_u8: u8, tick: u32) -> Self {
         let (body, trim) = racer_kart_colors(usize::from(kart.slot()));
+        let view = if is_player {
+            KartView::Rear
+        } else {
+            KartView::from_relative_angle(angle_diff_i8(kart.angle_u8(), cam_angle_u8))
+        };
         Self {
             body,
             trim,
@@ -833,11 +830,18 @@ impl KartSprite {
             drift_charge: kart.drift_charge(),
             boost: kart.boost_ticks() > 0,
             spin: kart.spin_ticks(),
+            steer_tilt: if is_player { kart.steer_visual() } else { 0 },
+            view,
             tick,
         }
     }
 
     fn pixel(&self, u: i32, v: i32) -> Option<Color> {
+        let u = if v < 8 {
+            u - i32::from(self.steer_tilt)
+        } else {
+            u
+        };
         if !(0..16).contains(&u) || !(0..16).contains(&v) {
             return None;
         }
@@ -862,15 +866,26 @@ impl KartSprite {
             });
         }
 
-        if (10..=14).contains(&v) && ((1..=3).contains(&u) || (12..=14).contains(&u)) {
-            let tread = ((v + (self.tick as i32)) & 1) == 0;
-            return Some(if tread {
-                Color::rgb(26, 28, 34)
-            } else {
-                Color::rgb(52, 56, 66)
-            });
+        match self.view {
+            KartView::Rear => self.pixel_rear(u, v),
+            KartView::SideRight => self.pixel_side(u, v),
+            KartView::SideLeft => self.pixel_side(15 - u, v),
+            KartView::Front => self.pixel_front(u, v),
         }
+    }
 
+    fn tire_color(&self, phase: i32) -> Color {
+        if ((phase + (self.tick as i32)) & 1) == 0 {
+            Color::rgb(26, 28, 34)
+        } else {
+            Color::rgb(52, 56, 66)
+        }
+    }
+
+    fn pixel_rear(&self, u: i32, v: i32) -> Option<Color> {
+        if (10..=14).contains(&v) && ((1..=3).contains(&u) || (12..=14).contains(&u)) {
+            return Some(self.tire_color(v));
+        }
         if self.boost && (11..=14).contains(&v) && (6..=9).contains(&u) {
             return Some(if ((self.tick + v as u32) & 1) == 0 {
                 Color::rgb(255, 236, 72)
@@ -878,9 +893,8 @@ impl KartSprite {
                 Color::rgb(255, 92, 24)
             });
         }
-
         if (8..=13).contains(&v) && (3..=12).contains(&u) {
-            if v == 12 || v == 13 {
+            if v >= 12 {
                 return Some(Color::rgb(42, 46, 56));
             }
             if v == 9 && (5..=10).contains(&u) {
@@ -888,7 +902,6 @@ impl KartSprite {
             }
             return Some(self.body);
         }
-
         if (2..=7).contains(&v) && (5..=10).contains(&u) {
             if v == 2 && (u == 5 || u == 10) {
                 return Some(Color::rgb(32, 34, 42));
@@ -900,15 +913,91 @@ impl KartSprite {
                     self.body
                 });
             }
-            if (5..=7).contains(&v) {
-                return Some(if u == 6 || u == 9 {
-                    Color::rgb(28, 30, 36)
-                } else {
-                    Color::rgb(240, 242, 246)
-                });
-            }
+            return Some(if u == 6 || u == 9 {
+                Color::rgb(28, 30, 36)
+            } else {
+                Color::rgb(240, 242, 246)
+            });
         }
+        None
+    }
 
+    /// Side profile facing screen-right (mirrored for `SideLeft`).
+    fn pixel_side(&self, u: i32, v: i32) -> Option<Color> {
+        // Rear wheel (left) and front wheel (right).
+        if (11..=14).contains(&v) && ((2..=5).contains(&u) || (10..=13).contains(&u)) {
+            let rim = (v == 12 || v == 13) && (u == 3 || u == 4 || u == 11 || u == 12);
+            return Some(if rim {
+                Color::rgb(212, 218, 228)
+            } else {
+                self.tire_color(u + v)
+            });
+        }
+        if self.boost && (10..=12).contains(&v) && (0..=2).contains(&u) {
+            return Some(if ((self.tick + u as u32) & 1) == 0 {
+                Color::rgb(255, 236, 72)
+            } else {
+                Color::rgb(255, 92, 24)
+            });
+        }
+        // Low wedge body extending from rear spoiler (u=2) to front nose (u=14).
+        if (9..=12).contains(&v) && (2..=14).contains(&u) {
+            if v == 9 && u >= 12 {
+                return None;
+            }
+            if v == 10 && (4..=12).contains(&u) {
+                return Some(self.trim);
+            }
+            return Some(self.body);
+        }
+        // Seat back + badger helmet in profile facing right.
+        if (3..=8).contains(&v) && (5..=10).contains(&u) {
+            if v == 3 && (u == 5 || u == 7) {
+                return Some(Color::rgb(32, 34, 42));
+            }
+            if (5..=6).contains(&v) && (9..=10).contains(&u) {
+                return Some(Color::rgb(26, 30, 42));
+            }
+            if v <= 5 {
+                return Some(self.body);
+            }
+            return Some(if u == 7 {
+                Color::rgb(28, 30, 36)
+            } else {
+                Color::rgb(240, 242, 246)
+            });
+        }
+        None
+    }
+
+    /// Head-on front view (when a rival spins out or faces the camera).
+    fn pixel_front(&self, u: i32, v: i32) -> Option<Color> {
+        if (10..=14).contains(&v) && ((1..=3).contains(&u) || (12..=14).contains(&u)) {
+            return Some(self.tire_color(v));
+        }
+        if (8..=13).contains(&v) && (3..=12).contains(&u) {
+            if v == 12 || v == 13 {
+                return Some(Color::rgb(212, 218, 228));
+            }
+            if v == 10 && (6..=9).contains(&u) {
+                return Some(self.trim);
+            }
+            return Some(self.body);
+        }
+        // Driver helmet + dark visor facing forward.
+        if (2..=7).contains(&v) && (5..=10).contains(&u) {
+            if v == 2 && (u == 5 || u == 10) {
+                return Some(Color::rgb(32, 34, 42));
+            }
+            if (4..=5).contains(&v) && (6..=9).contains(&u) {
+                return Some(Color::rgb(24, 30, 44));
+            }
+            return Some(if v <= 3 {
+                self.body
+            } else {
+                Color::rgb(240, 242, 246)
+            });
+        }
         None
     }
 }
@@ -1206,29 +1295,64 @@ mod tests {
             h: SURFACE_HEIGHT,
             kart_slot: 0,
         };
-        let horizon_y = (vp.h * 36) / 100;
-        let cam_x = karts[0].x_texel() - ((cos_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
-        let cam_y = karts[0].y_texel() - ((sin_a * CAMERA_TRAIL_TEXELS) >> TRIG_SHIFT);
-        let (sprites, count) =
-            scene.collect_projected_sprites(vp, cam_x, cam_y, cos_a, sin_a, horizon_y);
+        let cam = Mode7Camera::trailing(vp, &karts[0]);
+        let (sprites, count) = scene.collect_projected_sprites(cam);
 
+        let (p0_body, _) = racer_kart_colors(0);
+        let (p1_body, _) = racer_kart_colors(1);
+        let player = sprites[..count]
+            .iter()
+            .find(|s| matches!(s.kind, SpriteKind::Kart(k) if k.body == p0_body))
+            .expect("player kart must be projected through Mode7Camera");
         let rival = sprites[..count]
             .iter()
-            .find(|s| matches!(s.kind, SpriteKind::Kart { slot: 1, .. }))
+            .find(|s| matches!(s.kind, SpriteKind::Kart(k) if k.body == p1_body))
             .expect("side-by-side rival kart must be projected");
 
-        // Player kart in 1P is 48×40 with bottom_y = 160; side-by-side rival must match closely.
-        assert!((rival.height - 40).abs() <= 2, "height={}", rival.height);
-        assert!(
-            (rival.half_w * 2 - 48).abs() <= 4,
-            "width={}",
-            rival.half_w * 2
-        );
-        assert!(
-            (rival.bottom_y - 160).abs() <= 2,
-            "bottom_y={}",
-            rival.bottom_y
-        );
+        // Player and side-by-side rival share the exact same camera projection.
+        assert_eq!(rival.height, player.height);
+        assert_eq!(rival.half_w, player.half_w);
+        assert_eq!(rival.bottom_y, player.bottom_y);
+        assert_eq!(rival.ground_y, player.ground_y);
+    }
+
+    #[test]
+    fn kart_view_angles_select_and_render_distinct_silhouettes() {
+        assert_eq!(KartView::from_relative_angle(0), KartView::Rear);
+        assert_eq!(KartView::from_relative_angle(64), KartView::SideRight);
+        assert_eq!(KartView::from_relative_angle(-64), KartView::SideLeft);
+        assert_eq!(KartView::from_relative_angle(120), KartView::Front);
+
+        let render = |view| {
+            let (body, trim) = racer_kart_colors(1);
+            let spr = KartSprite {
+                body,
+                trim,
+                drifting: 0,
+                drift_charge: 0,
+                boost: false,
+                spin: 0,
+                steer_tilt: 0,
+                view,
+                tick: 0,
+            };
+            let mut buf = [None; 256];
+            for v in 0..16 {
+                for u in 0..16 {
+                    buf[(v * 16 + u) as usize] = spr.pixel(u, v);
+                }
+            }
+            buf
+        };
+
+        let rear = render(KartView::Rear);
+        let side_r = render(KartView::SideRight);
+        let side_l = render(KartView::SideLeft);
+        let front = render(KartView::Front);
+
+        assert_ne!(rear, side_r);
+        assert_ne!(side_r, side_l);
+        assert_ne!(rear, front);
     }
 
     #[test]

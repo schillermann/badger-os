@@ -3,7 +3,7 @@
 
 use badger_compositor::{Color, HudFigureColors};
 
-use crate::math::{cos_q10_fine, sin_q10_fine, POS_SHIFT, TRIG_SHIFT};
+use crate::math::{cos_q10, cos_q10_fine, isqrt_u32, sin_q10, sin_q10_fine, POS_SHIFT, TRIG_SHIFT};
 use crate::track::{TileKind, TrackMap, WAYPOINT_COUNT, WORLD_TEXELS};
 
 /// Maximum simultaneous racers (up to 4 human controllers, rest filled by CPU).
@@ -597,6 +597,44 @@ impl Kart {
     /// Nudges this kart away from another kart during bump collision.
     pub fn apply_bump(&mut self, dx_q8: i32, dy_q8: i32) {
         self.pose.apply_bump(dx_q8, dy_q8);
+    }
+
+    /// Resolves positional overlap and rear-end speed impulse between two karts; returns `true`
+    /// if a collision occurred.
+    pub fn resolve_bump_with(&mut self, other: &mut Self) -> bool {
+        const MIN_SEP_TEXELS: i32 = 14;
+        const MIN_SEP_Q8: i32 = MIN_SEP_TEXELS << POS_SHIFT;
+
+        let dx = other.pose.x_q8 - self.pose.x_q8;
+        let dy = other.pose.y_q8 - self.pose.y_q8;
+        let dx_tex = dx >> POS_SHIFT;
+        let dy_tex = dy >> POS_SHIFT;
+        if dx_tex * dx_tex + dy_tex * dy_tex >= MIN_SEP_TEXELS * MIN_SEP_TEXELS {
+            return false;
+        }
+
+        let (push_x, push_y) = if dx == 0 && dy == 0 {
+            (MIN_SEP_Q8 / 2, 0)
+        } else {
+            let dist_q8 = isqrt_u32((dx * dx + dy * dy) as u32).max(1) as i32;
+            let half_overlap = ((MIN_SEP_Q8 - dist_q8) / 2).clamp(64, 1024);
+            ((dx * half_overlap) / dist_q8, (dy * half_overlap) / dist_q8)
+        };
+        self.pose.apply_bump(-push_x, -push_y);
+        other.pose.apply_bump(push_x, push_y);
+
+        let fwd_self =
+            (dx_tex * cos_q10(self.angle_u8()) + dy_tex * sin_q10(self.angle_u8())) >> TRIG_SHIFT;
+        let fwd_other = (-dx_tex * cos_q10(other.angle_u8()) - dy_tex * sin_q10(other.angle_u8()))
+            >> TRIG_SHIFT;
+        if fwd_self > 4 && self.pose.speed_q8 > other.pose.speed_q8 {
+            self.pose.speed_q8 = (self.pose.speed_q8 - 48).clamp(-220, 1_400);
+            other.pose.speed_q8 = (other.pose.speed_q8 + 28).clamp(-220, 1_400);
+        } else if fwd_other > 4 && other.pose.speed_q8 > self.pose.speed_q8 {
+            other.pose.speed_q8 = (other.pose.speed_q8 - 48).clamp(-220, 1_400);
+            self.pose.speed_q8 = (self.pose.speed_q8 + 28).clamp(-220, 1_400);
+        }
+        true
     }
 
     /// Advances kart physics by one 30 Hz tick.

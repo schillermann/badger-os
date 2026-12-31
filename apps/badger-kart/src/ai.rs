@@ -1,7 +1,7 @@
 //! Zero-heap deterministic waypoint CPU driver object for Badger Kart.
 
 use crate::entity::{ItemKind, Kart, KartInput, MAX_PLAYERS};
-use crate::math::{angle_diff_i8, atan2_u8};
+use crate::math::{angle_diff_i8, atan2_u8, cos_q10, sin_q10, TRIG_SHIFT};
 use crate::track::{TrackMap, WAYPOINT_COUNT};
 
 /// Immutable waypoint-following CPU driver for a single simulation tick.
@@ -27,18 +27,23 @@ impl<'a> WaypointDriver<'a> {
         let wp = self.track.waypoints()[wp_idx];
 
         let lane_offset = ((slot as i32) - 1) * 10;
-        let tx = wp.x
+        let mut tx = wp.x
             + if wp_idx % 2 == 0 {
                 lane_offset
             } else {
                 -lane_offset
             };
-        let ty = wp.y
+        let mut ty = wp.y
             + if wp_idx % 2 == 1 {
                 lane_offset
             } else {
                 -lane_offset
             };
+
+        if let Some((ox, oy)) = self.overtake_target(slot, me) {
+            tx = ox;
+            ty = oy;
+        }
 
         let desired = atan2_u8(ty - me.y_texel(), tx - me.x_texel());
         let diff = angle_diff_i8(desired, me.angle_u8());
@@ -54,6 +59,48 @@ impl<'a> WaypointDriver<'a> {
         let use_item = self.should_fire_item(slot, me, diff);
 
         KartInput::new(steer, true, false, drift, use_item)
+    }
+
+    /// Returns a temporary lateral pass target `(tx, ty)` when another kart blocks the path
+    /// directly ahead, preferring the drivable road side with more clearance.
+    fn overtake_target(&self, slot: usize, me: &Kart) -> Option<(i32, i32)> {
+        let cos_a = cos_q10(me.angle_u8());
+        let sin_a = sin_q10(me.angle_u8());
+        let mut closest_fwd = i32::MAX;
+        let mut blocker_lat = 0i32;
+
+        for (other_idx, other) in self.karts.iter().enumerate() {
+            if other_idx == slot {
+                continue;
+            }
+            let dx = other.x_texel() - me.x_texel();
+            let dy = other.y_texel() - me.y_texel();
+            let fwd = (dx * cos_a + dy * sin_a) >> TRIG_SHIFT;
+            if !(6..=52).contains(&fwd) {
+                continue;
+            }
+            let lat = (-dx * sin_a + dy * cos_a) >> TRIG_SHIFT;
+            if lat.abs() < 18 && fwd < closest_fwd {
+                closest_fwd = fwd;
+                blocker_lat = lat;
+            }
+        }
+
+        if closest_fwd == i32::MAX {
+            return None;
+        }
+
+        let side: i32 = if blocker_lat >= 0 { -1 } else { 1 };
+        let ahead = closest_fwd.min(32);
+        for dir in [side, -side] {
+            let lat_shift = dir * 26;
+            let px = me.x_texel() + ((cos_a * ahead - sin_a * lat_shift) >> TRIG_SHIFT);
+            let py = me.y_texel() + ((sin_a * ahead + cos_a * lat_shift) >> TRIG_SHIFT);
+            if self.track.tile_at_texel(px, py).is_road() {
+                return Some((px, py));
+            }
+        }
+        None
     }
 
     fn should_fire_item(&self, slot: usize, me: &Kart, diff: i32) -> bool {
@@ -82,5 +129,42 @@ impl<'a> WaypointDriver<'a> {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entity::ControllerKind;
+    use crate::math::POS_SHIFT;
+    use crate::track::TrackId;
+
+    #[test]
+    fn cpu_steers_laterally_to_overtake_blocking_kart_ahead() {
+        let track = TrackMap::generate(TrackId::BadgerCircuit);
+        let mut karts = [
+            Kart::on_grid(0, ControllerKind::Keyboard, &track, 0),
+            Kart::on_grid(1, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(2, ControllerKind::Cpu, &track, 0),
+            Kart::on_grid(3, ControllerKind::Cpu, &track, 0),
+        ];
+
+        // Place CPU 1 directly 20 texels behind player 0 along the exact same line.
+        let cos_a = cos_q10(karts[0].angle_u8());
+        let sin_a = sin_q10(karts[0].angle_u8());
+        let bx = karts[0].x_texel() - ((cos_a * 20) >> TRIG_SHIFT);
+        let by = karts[0].y_texel() - ((sin_a * 20) >> TRIG_SHIFT);
+        karts[1].apply_bump(
+            (bx - karts[1].x_texel()) << POS_SHIFT,
+            (by - karts[1].y_texel()) << POS_SHIFT,
+        );
+
+        let driver = WaypointDriver::new(&karts, &track, 0);
+        let cmd = driver.drive(1);
+        assert_ne!(
+            cmd.steer(),
+            0,
+            "CPU must steer laterally around a blocking kart directly ahead"
+        );
     }
 }
