@@ -3,7 +3,7 @@
 //! Pure `#![no_std]`, `#![forbid(unsafe_code)]`, zero-heap falling-block arcade puzzle game
 //! (**Badger Fall**) for Badger OS:
 //! - Classic 10×20 well (`Playfield`) with 7 geometric 4-cell polyominoes, fair 7-bag randomizer,
-//!   wall-kick rotation, cached ghost landing shadow, lock delay, hold slot, and 2-piece preview queue.
+//!   wall-kick rotation, lock delay, hold slot, and 2-piece preview queue.
 //! - Original 3-voice integer chiptune synthesizer (`BadgerFallSynth`) implementing
 //!   [`badger_abi::AudioSource`] (`48 kHz` stereo PCM, zero-float).
 //! - Zero-framebuffer-RAM procedural [`badger_compositor::MediaSurfaceSource`] renderer +
@@ -108,16 +108,16 @@ mod tests {
     #[test]
     fn line_clear_via_gameplay_transitions_through_clearing_phase_and_updates_stats() {
         let mut game = BadgerFallSession::with_seed(LanguageTag::EN, 7);
-        let ghost = game.ghost_piece();
+        let landing = game.playfield().landing_piece(game.active_piece());
         let mut bottom_row_cols = [false; WELL_COLS];
         let mut target_row = 0usize;
-        for cell in ghost.cells() {
+        for cell in landing.cells() {
             let r = cell.row() as usize;
             if r > target_row {
                 target_row = r;
             }
         }
-        for cell in ghost.cells() {
+        for cell in landing.cells() {
             if cell.row() as usize == target_row {
                 bottom_row_cols[cell.col() as usize] = true;
             }
@@ -246,5 +246,34 @@ mod tests {
             }
         }
         assert!(moved, "gravity tick must eventually move active piece");
+    }
+
+    #[test]
+    fn renderer_leaves_landing_cells_empty_below_active_piece() {
+        let game = BadgerFallSession::new();
+        let active = game.active_piece();
+        let landing = game.playfield().landing_piece(active);
+        assert_ne!(
+            active.row(),
+            landing.row(),
+            "freshly spawned piece should be well above its landing position"
+        );
+
+        let empty_px = game.sample(
+            BADGER_FALL_SURFACE_ID,
+            WELL_ORIGIN_X + 1,
+            WELL_ORIGIN_Y + (WELL_ROWS as u32 - 1) * TILE_SIZE + 1,
+        );
+        for cell in landing.cells() {
+            let x = WELL_ORIGIN_X + (cell.col() as u32) * TILE_SIZE + 1;
+            let y = WELL_ORIGIN_Y + (cell.row() as u32) * TILE_SIZE + 1;
+            assert_eq!(
+                game.sample(BADGER_FALL_SURFACE_ID, x, y),
+                empty_px,
+                "landing cell ({}, {}) must render as empty well",
+                cell.col(),
+                cell.row()
+            );
+        }
     }
 }

@@ -296,7 +296,6 @@ pub struct BadgerFallSession {
     playfield: Playfield,
     bag: BagRandomizer,
     active: ActivePiece,
-    ghost: ActivePiece,
     queue: [PieceKind; PREVIEW_QUEUE_LEN],
     hold: Option<PieceKind>,
     hold_used: bool,
@@ -328,7 +327,6 @@ impl BadgerFallSession {
         let queue = [bag.next_piece(), bag.next_piece()];
         let playfield = Playfield::empty();
         let active = ActivePiece::spawn(first);
-        let ghost = playfield.ghost_piece(active);
         Self {
             language,
             seed,
@@ -336,7 +334,6 @@ impl BadgerFallSession {
             playfield,
             bag,
             active,
-            ghost,
             queue,
             hold: None,
             hold_used: false,
@@ -366,23 +363,16 @@ impl BadgerFallSession {
         &self.playfield
     }
 
-    /// Test-only mutable access to the playfield (refreshes cached ghost on use).
+    /// Test-only mutable access to the playfield.
     #[cfg(test)]
     pub(crate) fn set_test_cell(&mut self, col: usize, row: usize, cell: crate::board::Cell) {
         self.playfield.set_cell(col, row, cell);
-        self.sync_ghost();
     }
 
     /// Currently falling piece.
     #[must_use]
     pub const fn active_piece(&self) -> ActivePiece {
         self.active
-    }
-
-    /// Cached landing shadow for the currently falling piece (O(1) read for per-pixel rendering).
-    #[must_use]
-    pub const fn ghost_piece(&self) -> ActivePiece {
-        self.ghost
     }
 
     /// Upcoming pieces (`queue()[0]` is the immediate next piece).
@@ -511,10 +501,6 @@ impl BadgerFallSession {
         }
     }
 
-    fn sync_ghost(&mut self) {
-        self.ghost = self.playfield.ghost_piece(self.active);
-    }
-
     fn move_horizontal(&mut self, dc: i8) -> bool {
         if self.phase != GamePhase::Playing {
             return false;
@@ -533,7 +519,6 @@ impl BadgerFallSession {
         }
         if let Some(rotated) = self.playfield.try_rotate(self.active, target) {
             self.active = rotated;
-            self.sync_ghost();
             self.timers.reset_lock_if_grounded(self.is_grounded());
             self.synth.play(SoundEffect::Rotate);
             true
@@ -561,7 +546,7 @@ impl BadgerFallSession {
         if self.phase != GamePhase::Playing {
             return false;
         }
-        let target = self.ghost;
+        let target = self.playfield.landing_piece(self.active);
         let dist = target.row().saturating_sub(self.active.row()).max(0) as u32;
         self.active = target;
         self.scoreboard.add_points(dist.saturating_mul(2));
@@ -581,7 +566,6 @@ impl BadgerFallSession {
         self.hold = Some(current_kind);
         self.hold_used = true;
         self.active = ActivePiece::spawn(next_kind);
-        self.sync_ghost();
         self.timers.reset();
         self.synth.play(SoundEffect::Hold);
         if !self.playfield.fits(self.active) {
@@ -612,7 +596,6 @@ impl BadgerFallSession {
         if self.playfield.fits(candidate) {
             self.active = candidate;
             if dc != 0 {
-                self.sync_ghost();
                 self.timers.reset_lock_if_grounded(self.is_grounded());
             }
             true
@@ -658,7 +641,6 @@ impl BadgerFallSession {
     fn spawn_next(&mut self) {
         let next = self.pop_next_piece();
         self.active = ActivePiece::spawn(next);
-        self.sync_ghost();
         self.hold_used = false;
         self.timers.reset();
         if !self.playfield.fits(self.active) {

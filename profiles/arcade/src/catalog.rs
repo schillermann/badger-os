@@ -411,7 +411,7 @@ fn build_bomber_badger_screenshots() -> [BomberBadgerSession; SCREENSHOT_COUNT] 
 }
 
 fn build_badger_fall_screenshots() -> [BadgerFallSession; SCREENSHOT_COUNT] {
-    // Shot 1: Opening drop with first piece descending mid-well and ghost shadow below.
+    // Shot 1: Opening drop with first piece descending mid-well.
     let mut shot0 = BadgerFallSession::with_language(LanguageTag::EN);
     let _ = shot0.handle_input(AppInput::ArrowLeft);
     for _ in 0..4 {

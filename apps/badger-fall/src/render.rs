@@ -123,15 +123,6 @@ impl BadgerFallSession {
             }
         }
 
-        if matches!(self.phase(), GamePhase::Playing | GamePhase::Paused) {
-            let ghost = self.ghost_piece();
-            for cell in ghost.cells() {
-                if cell.col() == col as i8 && cell.row() == row as i8 {
-                    return sample_ghost_tile(ghost.kind().palette(), lx, ly, TILE_SIZE);
-                }
-            }
-        }
-
         if lx == 0 || ly == 0 {
             WELL_GRID
         } else {
@@ -230,16 +221,6 @@ fn sample_well_frame(x: u32, y: u32) -> Option<Color> {
         Some(ACCENT_CYAN)
     } else {
         Some(FRAME_MID)
-    }
-}
-
-fn sample_ghost_tile(palette: TilePalette, lx: u32, ly: u32, size: u32) -> Color {
-    if lx == 1 || ly == 1 || lx + 2 == size || ly + 2 == size {
-        palette.base()
-    } else if lx == 0 || ly == 0 || lx + 1 == size || ly + 1 == size {
-        WELL_BG
-    } else {
-        palette.shadow().lerp(WELL_BG, 3, 4)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Zero-heap 10×20 falling-block well, collision checks, ghost projection, and row-clearing
+//! Zero-heap 10×20 falling-block well, collision checks, landing projection, and row-clearing
 //! logic for Badger Fall (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use crate::piece::{ActivePiece, PieceKind};
@@ -110,9 +110,9 @@ impl Playfield {
         None
     }
 
-    /// Projects `piece` straight down to its lowest valid resting position (ghost shadow).
+    /// Projects `piece` straight down to its lowest valid resting position.
     #[must_use]
-    pub fn ghost_piece(&self, piece: ActivePiece) -> ActivePiece {
+    pub fn landing_piece(&self, piece: ActivePiece) -> ActivePiece {
         let mut cur = piece;
         loop {
             let next = cur.shifted(0, 1);
