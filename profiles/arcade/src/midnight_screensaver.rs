@@ -17,92 +17,50 @@ const MIDNIGHT_INITIAL_SEED: u32 = 0x1929_A7C0;
 /// the 4-second stereo siren audio sweep.
 const EMERGENCY_PASS_FRAMES: u16 = 80;
 
-/// Gorilla cameo timeline at 20 FPS: 3.5 s walk-in, 2.0 s center chest-beat, 3.5 s walk-out.
-const GORILLA_WALK_IN_FRAMES: u16 = 70;
-const GORILLA_BEAT_END_FRAMES: u16 = 110;
-const GORILLA_TOTAL_FRAMES: u16 = 180;
-const GORILLA_OFFSCREEN_MARGIN: i32 = 26;
+/// Parapet gorilla peek timeline at 20 FPS (6.4 s total):
+/// rise behind balustrade (1.2 s), peek over rail up to nose (4.0 s), duck back down (1.2 s).
+const PARAPET_RISE_END: u16 = 24;
+const PARAPET_HOLD_END: u16 = 104;
+const PARAPET_GORILLA_TOTAL_FRAMES: u16 = 128;
+const PARAPET_PEEK_MAX_RISE: i32 = 10;
 
-/// Horizontal travel direction for a rooftop gorilla cameo.
+/// Active gorilla cameo hidden behind the rooftop terrace, peeking its face over the back
+/// balustrade (`y = 96`) up to its nose while gripping the stone rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GorillaDirection {
-    LeftToRight,
-    RightToLeft,
-}
-
-impl GorillaDirection {
-    /// Unit facing sign (`+1` moving right, `-1` moving left).
-    #[must_use]
-    pub(crate) const fn sign(self) -> i32 {
-        match self {
-            Self::LeftToRight => 1,
-            Self::RightToLeft => -1,
-        }
-    }
-}
-
-/// Current animation pose of the visiting rooftop gorilla.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GorillaPose {
-    /// Knuckle-walking across the foreground terrace.
-    Walking,
-    /// Paused near center terrace, standing tall and beating its chest.
-    ChestBeat,
-}
-
-/// Active gorilla cameo strolling across the Manhattan rooftop party.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GorillaVisit {
+pub(crate) struct ParapetGorilla {
     age: u16,
-    direction: GorillaDirection,
+    x: i32,
 }
 
-impl GorillaVisit {
-    const fn start(direction: GorillaDirection) -> Self {
-        Self { age: 0, direction }
+impl ParapetGorilla {
+    const fn start(x: i32) -> Self {
+        Self { age: 0, x }
     }
 
-    /// Travel direction across the rooftop terrace.
-    #[must_use]
-    pub(crate) const fn direction(self) -> GorillaDirection {
-        self.direction
-    }
-
-    /// Current pose (`Walking` during entry/exit, `ChestBeat` during the center pause).
-    #[must_use]
-    pub(crate) const fn pose(self) -> GorillaPose {
-        if self.age >= GORILLA_WALK_IN_FRAMES && self.age < GORILLA_BEAT_END_FRAMES {
-            GorillaPose::ChestBeat
-        } else {
-            GorillaPose::Walking
-        }
-    }
-
-    /// Horizontal center coordinate `x` across the rooftop terrace (`-26..=346`).
+    /// Horizontal center coordinate `x` along the open center stretch of the back balustrade.
     #[must_use]
     pub(crate) const fn x(self) -> i32 {
-        let center = (VIRTUAL_WIDTH as i32) / 2;
-        let half_span = center + GORILLA_OFFSCREEN_MARGIN;
-        let walk_out_frames = (GORILLA_TOTAL_FRAMES - GORILLA_BEAT_END_FRAMES) as i32;
-        let ltr_x = if self.age < GORILLA_WALK_IN_FRAMES {
-            -GORILLA_OFFSCREEN_MARGIN
-                + ((self.age as i32) * half_span) / (GORILLA_WALK_IN_FRAMES as i32)
-        } else if self.age < GORILLA_BEAT_END_FRAMES {
-            center
+        self.x
+    }
+
+    /// Vertical rise (`0..=10` px) of the gorilla's head above the back balustrade (`y = 96`).
+    #[must_use]
+    pub(crate) const fn rise(self) -> i32 {
+        if self.age < PARAPET_RISE_END {
+            ((self.age as i32) * PARAPET_PEEK_MAX_RISE) / (PARAPET_RISE_END as i32)
+        } else if self.age < PARAPET_HOLD_END {
+            PARAPET_PEEK_MAX_RISE
         } else {
-            let out_age = (self.age - GORILLA_BEAT_END_FRAMES) as i32;
-            center + (out_age * half_span) / walk_out_frames
-        };
-        match self.direction {
-            GorillaDirection::LeftToRight => ltr_x,
-            GorillaDirection::RightToLeft => (VIRTUAL_WIDTH as i32) - ltr_x,
+            let dt = (self.age - PARAPET_HOLD_END) as i32;
+            let span = (PARAPET_GORILLA_TOTAL_FRAMES - PARAPET_HOLD_END) as i32;
+            PARAPET_PEEK_MAX_RISE - (dt * PARAPET_PEEK_MAX_RISE) / span
         }
     }
 
-    /// Advances the cameo by one frame; returns `None` once the gorilla walks off-screen.
+    /// Advances the balustrade peek by one frame; returns `None` once the gorilla ducks back down.
     const fn advance(self) -> Option<Self> {
         let next_age = self.age + 1;
-        if next_age >= GORILLA_TOTAL_FRAMES {
+        if next_age >= PARAPET_GORILLA_TOTAL_FRAMES {
             None
         } else {
             Some(Self {
@@ -113,13 +71,82 @@ impl GorillaVisit {
     }
 }
 
-/// Lifecycle of the occasional rooftop gorilla cameo director.
+/// Skyscraper gorilla climb-and-peek timeline at 20 FPS (9.0 s total):
+/// climb up (2.4 s), rise behind roof (0.7 s), peek up to nose (3.0 s), duck (0.7 s), climb down (2.2 s).
+const SKYSCRAPER_CLIMB_UP_END: u16 = 48;
+const SKYSCRAPER_PEEK_RISE_END: u16 = 62;
+const SKYSCRAPER_PEEK_HOLD_END: u16 = 122;
+const SKYSCRAPER_PEEK_DUCK_END: u16 = 136;
+const SKYSCRAPER_GORILLA_TOTAL_FRAMES: u16 = 180;
+
+/// Current animation stage of the gorilla climbing & peeking behind the Manhattan skyscraper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkyscraperGorillaPose {
+    /// Climbing hand-over-hand up or down the skyscraper wall (`y` in `48..=88`).
+    Climbing { y: i32 },
+    /// Peeking vertically from behind the skyscraper roof up to its nose (`rise` in `0..=8` px).
+    Peeking { rise: i32 },
+}
+
+/// Active gorilla cameo climbing a Manhattan skyscraper and peeking from behind it up to its nose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SkyscraperGorilla {
+    age: u16,
+}
+
+impl SkyscraperGorilla {
+    const fn start() -> Self {
+        Self { age: 0 }
+    }
+
+    /// Current climb/peek pose and vertical coordinate/rise amount.
+    #[must_use]
+    pub(crate) const fn pose(self) -> SkyscraperGorillaPose {
+        if self.age < SKYSCRAPER_CLIMB_UP_END {
+            let y = 88 - ((self.age as i32) * 40) / (SKYSCRAPER_CLIMB_UP_END as i32);
+            SkyscraperGorillaPose::Climbing { y }
+        } else if self.age < SKYSCRAPER_PEEK_RISE_END {
+            let dt = (self.age - SKYSCRAPER_CLIMB_UP_END) as i32;
+            let span = (SKYSCRAPER_PEEK_RISE_END - SKYSCRAPER_CLIMB_UP_END) as i32;
+            SkyscraperGorillaPose::Peeking {
+                rise: (dt * 8) / span,
+            }
+        } else if self.age < SKYSCRAPER_PEEK_HOLD_END {
+            SkyscraperGorillaPose::Peeking { rise: 8 }
+        } else if self.age < SKYSCRAPER_PEEK_DUCK_END {
+            let dt = (self.age - SKYSCRAPER_PEEK_HOLD_END) as i32;
+            let span = (SKYSCRAPER_PEEK_DUCK_END - SKYSCRAPER_PEEK_HOLD_END) as i32;
+            SkyscraperGorillaPose::Peeking {
+                rise: 8 - (dt * 8) / span,
+            }
+        } else {
+            let dt = (self.age - SKYSCRAPER_PEEK_DUCK_END) as i32;
+            let span = (SKYSCRAPER_GORILLA_TOTAL_FRAMES - SKYSCRAPER_PEEK_DUCK_END) as i32;
+            let y = 48 + (dt * 40) / span;
+            SkyscraperGorillaPose::Climbing { y }
+        }
+    }
+
+    /// Advances the skyscraper cameo by one frame; returns `None` once the gorilla climbs back down.
+    const fn advance(self) -> Option<Self> {
+        let next_age = self.age + 1;
+        if next_age >= SKYSCRAPER_GORILLA_TOTAL_FRAMES {
+            None
+        } else {
+            Some(Self { age: next_age })
+        }
+    }
+}
+
+/// Lifecycle of the occasional gorilla cameo director (alternating parapet peeks & skyscraper climbs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GorillaPhase {
-    /// Waiting `u16` frames before the gorilla strolls by again.
+    /// Waiting `u16` frames before the next gorilla cameo begins.
     Absent(u16),
-    /// Currently strolling across the foreground rooftop terrace.
-    Strolling(GorillaVisit),
+    /// Hidden behind the rooftop terrace, peeking its face up over the back balustrade.
+    Parapet(ParapetGorilla),
+    /// Currently climbing the Manhattan skyscraper and peeking out behind it up to its nose.
+    Skyscraper(SkyscraperGorilla),
 }
 
 /// Active street-level emergency vehicle traveling down the Manhattan canyon far below the roof.
@@ -187,6 +214,7 @@ pub(crate) struct MidnightScene {
     emergency: EmergencyPhase,
     next_vehicle: EmergencyVehicle,
     gorilla: GorillaPhase,
+    next_gorilla_climbs: bool,
     audio: MidnightAudioSynth,
 }
 
@@ -201,8 +229,9 @@ impl MidnightScene {
             // Wait ~1.5 s (30 frames) before the first distant Manhattan siren rolls through.
             emergency: EmergencyPhase::Quiet(30),
             next_vehicle: EmergencyVehicle::from_index(seed_step),
-            // Wait ~5.5 s (110 frames) before the first rooftop gorilla cameo strolls by.
+            // Wait ~5.5 s (110 frames) before the first gorilla cameo begins.
             gorilla: GorillaPhase::Absent(110),
+            next_gorilla_climbs: (seed_step & 1) == 1,
             audio: MidnightAudioSynth::with_progression(
                 (seed_step as usize) % MIDNIGHT_PROGRESSION_COUNT,
             ),
@@ -224,12 +253,21 @@ impl MidnightScene {
         }
     }
 
-    /// Active rooftop gorilla cameo, if the gorilla is currently strolling past the party.
+    /// Active balustrade gorilla cameo, if the gorilla is peeking over the rooftop parapet.
     #[must_use]
-    pub(crate) const fn gorilla_visit(&self) -> Option<GorillaVisit> {
+    pub(crate) const fn parapet_gorilla(&self) -> Option<ParapetGorilla> {
         match self.gorilla {
-            GorillaPhase::Absent(_) => None,
-            GorillaPhase::Strolling(visit) => Some(visit),
+            GorillaPhase::Parapet(peek) => Some(peek),
+            GorillaPhase::Absent(_) | GorillaPhase::Skyscraper(_) => None,
+        }
+    }
+
+    /// Active skyscraper gorilla cameo, if the gorilla is currently climbing & peeking behind a tower.
+    #[must_use]
+    pub(crate) const fn skyscraper_gorilla(&self) -> Option<SkyscraperGorilla> {
+        match self.gorilla {
+            GorillaPhase::Skyscraper(climb) => Some(climb),
+            GorillaPhase::Absent(_) | GorillaPhase::Parapet(_) => None,
         }
     }
 
@@ -269,21 +307,31 @@ impl MidnightScene {
     fn step_gorilla(&mut self) {
         match self.gorilla {
             GorillaPhase::Absent(0) => {
-                let direction = if (self.rng.next_u32() & 1) == 0 {
-                    GorillaDirection::LeftToRight
+                let climb = self.next_gorilla_climbs;
+                self.next_gorilla_climbs = !climb;
+                if climb {
+                    self.gorilla = GorillaPhase::Skyscraper(SkyscraperGorilla::start());
                 } else {
-                    GorillaDirection::RightToLeft
-                };
-                self.gorilla = GorillaPhase::Strolling(GorillaVisit::start(direction));
+                    // Pick a clear center spot along the back balustrade between pillars (x=140..=180).
+                    let x = self.rng.range_u32(140, 180) as i32;
+                    self.gorilla = GorillaPhase::Parapet(ParapetGorilla::start(x));
+                }
             }
             GorillaPhase::Absent(wait) => {
                 self.gorilla = GorillaPhase::Absent(wait - 1);
             }
-            GorillaPhase::Strolling(visit) => {
-                self.gorilla = match visit.advance() {
-                    Some(next) => GorillaPhase::Strolling(next),
-                    // Wait 13–22 seconds (260..=440 frames) before the next gorilla strolls by.
-                    None => GorillaPhase::Absent(self.rng.range_u32(260, 440) as u16),
+            GorillaPhase::Parapet(peek) => {
+                self.gorilla = match peek.advance() {
+                    Some(next) => GorillaPhase::Parapet(next),
+                    // Wait 12–20 seconds (240..=400 frames) before the next gorilla cameo.
+                    None => GorillaPhase::Absent(self.rng.range_u32(240, 400) as u16),
+                };
+            }
+            GorillaPhase::Skyscraper(climb) => {
+                self.gorilla = match climb.advance() {
+                    Some(next) => GorillaPhase::Skyscraper(next),
+                    // Wait 12–20 seconds (240..=400 frames) before the next gorilla cameo.
+                    None => GorillaPhase::Absent(self.rng.range_u32(240, 400) as u16),
                 };
             }
         }
@@ -332,55 +380,73 @@ mod tests {
     }
 
     #[test]
-    fn gorilla_occasionally_strolls_by_beats_chest_and_leaves() {
+    fn gorilla_alternates_parapet_peeks_and_skyscraper_climb_peeks() {
         let mut scene = MidnightScene::seeded(42);
         assert!(
-            scene.gorilla_visit().is_none(),
+            scene.parapet_gorilla().is_none() && scene.skyscraper_gorilla().is_none(),
             "gorilla should not start mid-visit on frame 0"
         );
 
-        let mut visits = 0u32;
-        let mut was_present = false;
-        let mut saw_walking = false;
-        let mut saw_chest_beat = false;
-        let mut min_x = i32::MAX;
-        let mut max_x = i32::MIN;
+        let mut parapet_visits = 0u32;
+        let mut climb_visits = 0u32;
+        let mut was_parapet = false;
+        let mut was_climbing = false;
+        let mut saw_parapet_full_peek = false;
+        let mut saw_sky_climb = false;
+        let mut saw_sky_peek = false;
 
         for _ in 0..1_200 {
             scene.step();
-            if let Some(visit) = scene.gorilla_visit() {
-                if !was_present {
-                    visits += 1;
-                    was_present = true;
+            if let Some(peek) = scene.parapet_gorilla() {
+                if !was_parapet {
+                    parapet_visits += 1;
+                    was_parapet = true;
                 }
-                match visit.pose() {
-                    GorillaPose::Walking => saw_walking = true,
-                    GorillaPose::ChestBeat => saw_chest_beat = true,
-                }
-                let x = visit.x();
-                if x < min_x {
-                    min_x = x;
-                }
-                if x > max_x {
-                    max_x = x;
+                assert!(
+                    (140..=180).contains(&peek.x()),
+                    "parapet gorilla must peek in the open center balustrade stretch"
+                );
+                if peek.rise() == PARAPET_PEEK_MAX_RISE {
+                    saw_parapet_full_peek = true;
                 }
             } else {
-                was_present = false;
+                was_parapet = false;
+            }
+
+            if let Some(climb) = scene.skyscraper_gorilla() {
+                if !was_climbing {
+                    climb_visits += 1;
+                    was_climbing = true;
+                }
+                match climb.pose() {
+                    SkyscraperGorillaPose::Climbing { .. } => saw_sky_climb = true,
+                    SkyscraperGorillaPose::Peeking { rise: 8 } => saw_sky_peek = true,
+                    SkyscraperGorillaPose::Peeking { .. } => {}
+                }
+            } else {
+                was_climbing = false;
             }
         }
 
         assert!(
-            visits >= 2,
-            "gorilla should visit repeatedly over 60 seconds (got {visits})"
-        );
-        assert!(saw_walking, "gorilla must knuckle-walk across the rooftop");
-        assert!(
-            saw_chest_beat,
-            "gorilla must pause in the center to beat its chest"
+            parapet_visits >= 1,
+            "gorilla should peek up over the rooftop parapet (got {parapet_visits})"
         );
         assert!(
-            min_x < 0 && max_x > VIRTUAL_WIDTH as i32,
-            "gorilla must enter and exit cleanly across the full rooftop width ({min_x}..={max_x})"
+            climb_visits >= 1,
+            "gorilla should climb and peek behind the skyscraper (got {climb_visits})"
+        );
+        assert!(
+            saw_parapet_full_peek,
+            "gorilla must rise behind the rooftop parapet up to its nose"
+        );
+        assert!(
+            saw_sky_climb,
+            "gorilla must climb up and down the skyscraper wall"
+        );
+        assert!(
+            saw_sky_peek,
+            "gorilla must peek from behind the skyscraper up to its nose"
         );
     }
 }
