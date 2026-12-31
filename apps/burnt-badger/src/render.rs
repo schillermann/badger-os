@@ -9,8 +9,7 @@ use badger_compositor::{
 
 use crate::engine::{BurntBadgerSession, PROGRESS_FIRE, PROGRESS_WARN};
 use crate::levels::{
-    level_camera_viewport, TileKind, GRID_H, GRID_W, HUD_H, LEVELS, SURFACE_HEIGHT, SURFACE_WIDTH,
-    TILE_PX,
+    TileKind, GRID_H, GRID_W, HUD_H, LEVELS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_PX,
 };
 use crate::model::{
     CarryItem, ChefCharacter, GamePhase, Ingredient, LEVEL_COUNT, MAX_ORDERS, MAX_PLAYERS,
@@ -373,10 +372,8 @@ impl BurntBadgerSession {
         }
 
         let level = self.current_level();
-        let (cam_x, cam_y, cam_w, cam_h) = level_camera_viewport(self.selected_level());
-        let view_h = (SURFACE_HEIGHT - HUD_H) as i32;
-        let kx = cam_x + (px * cam_w) / SURFACE_WIDTH as i32;
-        let ky = cam_y + ((py - HUD_H as i32) * cam_h) / view_h;
+        let kx = px;
+        let ky = py - HUD_H as i32;
         let tp = TilePixel {
             tx: (kx / TILE_PX as i32).clamp(0, GRID_W as i32 - 1),
             ty: (ky / TILE_PX as i32).clamp(0, GRID_H as i32 - 1),

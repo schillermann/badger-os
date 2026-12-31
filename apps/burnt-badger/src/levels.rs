@@ -161,67 +161,6 @@ impl LevelDef {
             self.grid[ty as usize * GRID_W + tx as usize]
         }
     }
-
-    /// Active kitchen camera viewport `(x0, y0, w, h)` in kitchen-local pixels (`320 × 160`).
-    /// Compact kitchens automatically zoom in uniformly while preserving a 1:1 pixel aspect ratio.
-    #[must_use]
-    pub const fn camera_viewport(&self) -> (i32, i32, i32, i32) {
-        let mut min_x = GRID_W as i32;
-        let mut max_x = -1i32;
-        let mut min_y = GRID_H as i32;
-        let mut max_y = -1i32;
-        let mut y = 0i32;
-        while y < GRID_H as i32 {
-            let mut x = 0i32;
-            while x < GRID_W as i32 {
-                if !matches!(self.tile_at(x, y), TileKind::Wall) {
-                    if x < min_x {
-                        min_x = x;
-                    }
-                    if x > max_x {
-                        max_x = x;
-                    }
-                    if y < min_y {
-                        min_y = y;
-                    }
-                    if y > max_y {
-                        max_y = y;
-                    }
-                }
-                x += 1;
-            }
-            y += 1;
-        }
-        let view_w = SURFACE_WIDTH as i32;
-        let view_h = (SURFACE_HEIGHT - HUD_H) as i32;
-        if max_x < min_x || max_y < min_y {
-            return (0, 0, view_w, view_h);
-        }
-        let box_w = (max_x - min_x + 1) * TILE_PX as i32;
-        let box_h = (max_y - min_y + 1) * TILE_PX as i32;
-        let (cam_w, cam_h) = if box_w * view_h >= box_h * view_w {
-            (box_w, (box_w * view_h) / view_w)
-        } else {
-            ((box_h * view_w) / view_h, box_h)
-        };
-        let cx = min_x * TILE_PX as i32 + box_w / 2;
-        let cy = min_y * TILE_PX as i32 + box_h / 2;
-        let mut x0 = cx - cam_w / 2;
-        let mut y0 = cy - cam_h / 2;
-        if x0 < 0 {
-            x0 = 0;
-        }
-        if y0 < 0 {
-            y0 = 0;
-        }
-        if x0 + cam_w > view_w {
-            x0 = view_w - cam_w;
-        }
-        if y0 + cam_h > view_h {
-            y0 = view_h - cam_h;
-        }
-        (x0, y0, cam_w, cam_h)
-    }
 }
 
 const fn parse_tile(ch: u8) -> TileKind {
@@ -524,18 +463,6 @@ pub const LEVELS: [LevelDef; LEVEL_COUNT] = [
     },
 ];
 
-/// Precomputed camera viewports for all 8 kitchens (`O(1)` lookup per pixel at runtime).
-const LEVEL_CAMERAS: [(i32, i32, i32, i32); LEVEL_COUNT] = [
-    LEVELS[0].camera_viewport(),
-    LEVELS[1].camera_viewport(),
-    LEVELS[2].camera_viewport(),
-    LEVELS[3].camera_viewport(),
-    LEVELS[4].camera_viewport(),
-    LEVELS[5].camera_viewport(),
-    LEVELS[6].camera_viewport(),
-    LEVELS[7].camera_viewport(),
-];
-
 /// Returns the [`LevelDef`] for `index` (clamped safely to `0..LEVEL_COUNT`).
 #[must_use]
 pub const fn level_def(index: usize) -> &'static LevelDef {
@@ -545,15 +472,4 @@ pub const fn level_def(index: usize) -> &'static LevelDef {
         LEVEL_COUNT - 1
     };
     &LEVELS[idx]
-}
-
-/// Returns the precomputed auto-zoom camera viewport `(x0, y0, w, h)` for `index`.
-#[must_use]
-pub const fn level_camera_viewport(index: usize) -> (i32, i32, i32, i32) {
-    let idx = if index < LEVEL_COUNT {
-        index
-    } else {
-        LEVEL_COUNT - 1
-    };
-    LEVEL_CAMERAS[idx]
 }

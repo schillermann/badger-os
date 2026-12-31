@@ -149,7 +149,13 @@ pub(crate) fn sample_kitchen_tile_25d(
 ) -> Color {
     match level.tile_at(tp.tx, tp.ty) {
         TileKind::Floor => sample_floor_25d(level, tp),
-        TileKind::Wall => sample_wall_25d(level.biome, tp.lx, tp.ly),
+        TileKind::Wall => {
+            if is_exterior_wall(level, tp.tx, tp.ty) {
+                sample_biome_exterior(level, tp, tick)
+            } else {
+                sample_wall_25d(level.biome, tp.lx, tp.ly)
+            }
+        }
         TileKind::Counter => {
             CounterPalette::from_base(level.biome.counter_color()).sample(tp.lx, tp.ly, true)
         }
@@ -202,6 +208,79 @@ fn sample_floor_25d(level: &LevelDef, tp: TilePixel) -> Color {
         c = darken(c, 18);
     }
     c
+}
+
+fn is_exterior_wall(level: &LevelDef, tx: i32, ty: i32) -> bool {
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if (dx != 0 || dy != 0) && !matches!(level.tile_at(tx + dx, ty + dy), TileKind::Wall) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn sample_biome_exterior(level: &LevelDef, tp: TilePixel, tick: u32) -> Color {
+    // Soft exterior cast shadow when directly below or right of the kitchen perimeter wall.
+    let shadow = !is_exterior_wall(level, tp.tx, tp.ty - 1) && tp.ly < 3
+        || !is_exterior_wall(level, tp.tx - 1, tp.ty) && tp.lx < 2;
+    let base = match level.biome {
+        Biome::Meadow => {
+            // Lush meadow grass with subtle blades, bushes, and occasional wildflowers.
+            let hash = (tp.tx * 17 + tp.ty * 31) & 15;
+            if hash == 2 && (6..=8).contains(&tp.lx) && (6..=8).contains(&tp.ly) {
+                if tp.lx == 7 && tp.ly == 7 {
+                    TEXT_GOLD
+                } else {
+                    TEXT_WHITE
+                }
+            } else if hash == 9 && (5..=10).contains(&tp.lx) && (5..=10).contains(&tp.ly) {
+                if tp.ly <= 6 {
+                    Color::rgb(0x38, 0x8E, 0x3A)
+                } else {
+                    Color::rgb(0x28, 0x6E, 0x2C)
+                }
+            } else if (tp.lx + tp.ly * 3 + tp.tx * 5) % 11 == 0 {
+                Color::rgb(0x5E, 0xB4, 0x52)
+            } else if (tp.tx + tp.ty) % 2 == 0 {
+                Color::rgb(0x4E, 0x9E, 0x46)
+            } else {
+                Color::rgb(0x46, 0x94, 0x40)
+            }
+        }
+        Biome::Harbor => {
+            let wave = (tp.lx + (tick as i32 / 3) + tp.ty * 5) & 7;
+            if wave == 0 && (tp.ly == 4 || tp.ly == 11) {
+                Color::rgb(0x8E, 0xD4, 0xF4)
+            } else if (tp.tx + tp.ty) % 2 == 0 {
+                Color::rgb(0x24, 0x6E, 0xAA)
+            } else {
+                Color::rgb(0x20, 0x64, 0x9C)
+            }
+        }
+        Biome::Volcano => {
+            if ((tp.lx + tp.ly * 2 + tp.tx * 7 + (tick as i32 / 5)) % 17) == 0 {
+                Color::rgb(0xFF, 0x6E, 0x24)
+            } else {
+                Color::rgb(0x3A, 0x28, 0x2C)
+            }
+        }
+        Biome::Glacier => {
+            if (tp.lx + tp.ly + tp.tx * 3) % 13 == 0 {
+                TEXT_WHITE
+            } else if (tp.tx + tp.ty) % 2 == 0 {
+                Color::rgb(0xB8, 0xDC, 0xF2)
+            } else {
+                Color::rgb(0xA8, 0xD0, 0xEA)
+            }
+        }
+    };
+    if shadow {
+        darken(base, 26)
+    } else {
+        base
+    }
 }
 
 fn sample_wall_25d(biome: Biome, lx: i32, ly: i32) -> Color {

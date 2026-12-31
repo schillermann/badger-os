@@ -335,9 +335,23 @@ mod tests {
             "DeluxeBurger must visibly show lettuce and tomato"
         );
 
-        // 5. Compact Level 1-1 zooms in uniformly; full-size Level 1-2 uses 1:1 viewport.
-        assert_eq!(level_def(0).camera_viewport(), (64, 32, 192, 96));
-        assert_eq!(level_def(1).camera_viewport(), (0, 0, 320, 160));
+        // 5. Outer tiles around compact Level 1-1 render green Meadow exterior scenery
+        //    at consistent 1:1 scale (no chef size jumps across levels).
+        let exterior = sprites::sample_kitchen_tile_25d(
+            lvl,
+            sprites::TilePixel {
+                tx: 1,
+                ty: 1,
+                lx: 4,
+                ly: 4,
+            },
+            0,
+            sprites::StoveState::Idle,
+        );
+        assert!(
+            exterior.green() > exterior.red() && exterior.green() > exterior.blue(),
+            "exterior tile around Level 1-1 should render green meadow scenery"
+        );
     }
 
     #[test]
