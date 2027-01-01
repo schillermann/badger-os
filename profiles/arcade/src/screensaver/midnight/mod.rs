@@ -4,12 +4,17 @@
 //! (Fire Truck, Ambulance, Police), occasional rooftop gorilla cameos, and live stereo midnight
 //! jazz + siren audio.
 
-use badger_abi::AudioSource;
+mod audio;
+mod render;
 
-use crate::midnight_audio::{
-    EmergencyVehicle, MidnightAudioSynth, StreetDirection, MIDNIGHT_PROGRESSION_COUNT,
-};
-use crate::screensaver::{Rng32, VIRTUAL_WIDTH};
+use badger_abi::AudioSource;
+use badger_compositor::Framebuffer;
+
+use audio::{EmergencyVehicle, MidnightAudioSynth, StreetDirection, MIDNIGHT_PROGRESSION_COUNT};
+
+use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
+use super::particles::Rng32;
+use super::ScreensaverScene;
 
 const MIDNIGHT_INITIAL_SEED: u32 = 0x1929_A7C0;
 
@@ -211,7 +216,7 @@ enum EmergencyPhase {
 
 /// Hardware-blind, zero-heap New York High-Society Midnight Party screensaver simulation state.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MidnightScene {
+pub(super) struct MidnightScene {
     frame: u32,
     rng: Rng32,
     emergency: EmergencyPhase,
@@ -224,7 +229,7 @@ pub(crate) struct MidnightScene {
 impl MidnightScene {
     /// Code-free primary constructor seeded deterministically from `seed_ms`.
     #[must_use]
-    pub(crate) const fn seeded(seed_ms: u64) -> Self {
+    pub(super) const fn seeded(seed_ms: u64) -> Self {
         let seed_step = seed_ms / 1_000;
         Self {
             frame: 0,
@@ -241,15 +246,9 @@ impl MidnightScene {
         }
     }
 
-    /// Current animation frame counter (increments at 20 FPS).
-    #[must_use]
-    pub(crate) const fn frame(&self) -> u32 {
-        self.frame
-    }
-
     /// Active distant street-level emergency vehicle pass, if one is currently driving below.
     #[must_use]
-    pub(crate) const fn emergency_pass(&self) -> Option<EmergencyPass> {
+    const fn emergency_pass(&self) -> Option<EmergencyPass> {
         match self.emergency {
             EmergencyPhase::Quiet(_) => None,
             EmergencyPhase::Passing(pass) => Some(pass),
@@ -258,7 +257,7 @@ impl MidnightScene {
 
     /// Active balustrade gorilla cameo, if the gorilla is peeking over the rooftop parapet.
     #[must_use]
-    pub(crate) const fn parapet_gorilla(&self) -> Option<ParapetGorilla> {
+    const fn parapet_gorilla(&self) -> Option<ParapetGorilla> {
         match self.gorilla {
             GorillaPhase::Parapet(peek) => Some(peek),
             GorillaPhase::Absent(_) | GorillaPhase::Skyscraper(_) => None,
@@ -267,18 +266,11 @@ impl MidnightScene {
 
     /// Active skyscraper gorilla cameo, if the gorilla is currently climbing & peeking behind a tower.
     #[must_use]
-    pub(crate) const fn skyscraper_gorilla(&self) -> Option<SkyscraperGorilla> {
+    const fn skyscraper_gorilla(&self) -> Option<SkyscraperGorilla> {
         match self.gorilla {
             GorillaPhase::Skyscraper(climb) => Some(climb),
             GorillaPhase::Absent(_) | GorillaPhase::Parapet(_) => None,
         }
-    }
-
-    /// Advances the rooftop midnight party simulation, gorilla cameo, and NYC street director by 1 frame.
-    pub(crate) fn step(&mut self) {
-        self.frame = self.frame.wrapping_add(1);
-        self.step_emergency();
-        self.step_gorilla();
     }
 
     fn step_emergency(&mut self) {
@@ -341,9 +333,23 @@ impl MidnightScene {
     }
 }
 
-impl AudioSource for MidnightScene {
-    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+impl ScreensaverScene for MidnightScene {
+    fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    fn step(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+        self.step_emergency();
+        self.step_gorilla();
+    }
+
+    fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
         self.audio.mix_stereo_i16(out);
+    }
+
+    fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        self.draw_scene(canvas);
     }
 }
 

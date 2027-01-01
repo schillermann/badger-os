@@ -9,8 +9,8 @@
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
-use crate::screensaver::Rng32;
-use crate::screensaver_audio::{StereoPan, WAVE_TRI};
+use super::super::dsp::{freq_u32_to_inc, StereoPan, StereoSample, WaveTable};
+use super::super::particles::Rng32;
 
 /// Number of rotating late-night Tokyo Lo-Fi chord progressions.
 pub(crate) const TOKYO_TRACK_COUNT: usize = 3;
@@ -116,16 +116,13 @@ const TOKYO_TRACKS: [[LofiBar; BARS_PER_TRACK]; TOKYO_TRACK_COUNT] = [
 /// Converts a frequency in Hz into a 32-bit phase increment at `48 kHz`.
 #[inline]
 const fn phase_inc_hz(hz: u32) -> u32 {
-    if hz == 0 {
-        return 0;
-    }
-    (((hz as u64) << 32) / (AUDIO_SAMPLE_RATE_HZ as u64)) as u32
+    freq_u32_to_inc(hz)
 }
 
 /// Samples the warm 32-entry sine-like wavetable from the upper 5 bits of `phase`.
 #[inline]
 const fn sample_tri(phase: u32) -> i32 {
-    WAVE_TRI[(phase >> 27) as usize] as i32
+    WaveTable::TRI.sample(phase)
 }
 
 /// One warm Lo-Fi Rhodes electric piano chord voice with gentle tine bell attack & smooth decay.
@@ -586,9 +583,7 @@ impl AudioSource for TokyoAudioSynth {
             }
 
             // Soft gain scaling & clamping into 16-bit stereo PCM.
-            let out_l = (left * 6).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            let out_r = (right * 6).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            *frame = [out_l, out_r];
+            *frame = StereoSample::new(left * 6, right * 6).clamp_i16();
         }
     }
 }

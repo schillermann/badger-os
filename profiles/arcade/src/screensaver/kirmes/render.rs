@@ -9,10 +9,9 @@
 
 use badger_compositor::{Color, Framebuffer};
 
-use crate::kirmes_screensaver::{GrillPuff, KirmesEvent, KirmesScene, MidwayVisitor, VisitorProp};
-use crate::screensaver::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
-
-use super::screensaver::{scale_color, PixelCanvas};
+use super::super::canvas::{scale_color, PixelCanvas, SkyBands, VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
+use super::super::particles::RisingPuff;
+use super::{KirmesEvent, KirmesScene, MidwayVisitor, VisitorProp};
 
 /// Deep twilight-to-midnight fairground night sky gradient (`y = 0..112`, 8 bands of 14 px).
 const SKY_BANDS: [Color; 8] = [
@@ -48,14 +47,6 @@ const STARS: [(i32, i32, u32); 20] = [
     (216, 46, 2),
     (132, 56, 7),
     (306, 48, 15),
-];
-
-/// 64-step unit circle cosine table scaled by 256 (`cos(2π·i/64) * 256`).
-const COS_64: [i32; 64] = [
-    256, 255, 251, 245, 237, 226, 213, 198, 181, 162, 142, 121, 98, 74, 50, 25, 0, -25, -50, -74,
-    -98, -121, -142, -162, -181, -198, -213, -226, -237, -245, -251, -255, -256, -255, -251, -245,
-    -237, -226, -213, -198, -181, -162, -142, -121, -98, -74, -50, -25, 0, 25, 50, 74, 98, 121,
-    142, 162, 181, 198, 213, 226, 237, 245, 251, 255,
 ];
 
 /// Festive fairground marquee & fairy-light bulb palette.
@@ -104,6 +95,14 @@ const SPARK_DIRS_12: [(i32, i32); 12] = [
     (222, -128),
 ];
 
+/// 64-step unit circle cosine table scaled by 256 (`cos(2π·i/64) * 256`).
+const COS_64: [i32; 64] = [
+    256, 255, 251, 245, 237, 226, 213, 198, 181, 162, 142, 121, 98, 74, 50, 25, 0, -25, -50, -74,
+    -98, -121, -142, -162, -181, -198, -213, -226, -237, -245, -251, -255, -256, -255, -251, -245,
+    -237, -226, -213, -198, -181, -162, -142, -121, -98, -74, -50, -25, 0, 25, 50, 74, 98, 121,
+    142, 162, 181, 198, 213, 226, 237, 245, 251, 255,
+];
+
 #[inline]
 const fn cos64(idx: usize) -> i32 {
     COS_64[idx & 63]
@@ -114,30 +113,32 @@ const fn sin64(idx: usize) -> i32 {
     COS_64[idx.wrapping_sub(16) & 63]
 }
 
-/// Stateless per-frame pixel renderer for [`KirmesScene`].
-pub(super) struct KirmesRenderer<'a, 'fb, F: Framebuffer> {
+impl KirmesScene {
+    pub(super) fn draw_scene<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        KirmesPaint {
+            canvas,
+            frame: self.frame,
+        }
+        .draw(self);
+    }
+}
+
+struct KirmesPaint<'a, 'fb, F: Framebuffer> {
     canvas: &'a mut PixelCanvas<'fb, F>,
     frame: u32,
 }
 
-impl<'a, 'fb, F: Framebuffer> KirmesRenderer<'a, 'fb, F> {
-    pub(super) const fn new(canvas: &'a mut PixelCanvas<'fb, F>, scene: &KirmesScene) -> Self {
-        Self {
-            canvas,
-            frame: scene.frame(),
-        }
-    }
-
-    pub(super) fn draw(&mut self, scene: &KirmesScene) {
+impl<'a, 'fb, F: Framebuffer> KirmesPaint<'a, 'fb, F> {
+    fn draw(&mut self, scene: &KirmesScene) {
         self.canvas.clear_black();
         self.draw_sky_and_spotlights();
-        self.draw_coaster_ridge(scene.active_event());
+        self.draw_coaster_ridge(scene.active_event);
         if let Some(KirmesEvent::SparklerBurst {
             cx,
             cy,
             age,
             palette,
-        }) = scene.active_event()
+        }) = scene.active_event
         {
             self.draw_sparkler_burst(cx, cy, age, palette);
         }
@@ -145,10 +146,10 @@ impl<'a, 'fb, F: Framebuffer> KirmesRenderer<'a, 'fb, F> {
         self.draw_carousel();
         self.draw_drop_tower(scene.drop_tower_height());
         self.draw_string_lights();
-        self.draw_midway_stalls(scene.grill_puffs());
+        self.draw_midway_stalls(&scene.grill_puffs);
         self.draw_midway_ground();
-        self.draw_visitors(scene.visitors());
-        match scene.active_event() {
+        self.draw_visitors(&scene.visitors);
+        match scene.active_event {
             Some(KirmesEvent::BadgerStroll {
                 x,
                 from_left,
@@ -162,10 +163,7 @@ impl<'a, 'fb, F: Framebuffer> KirmesRenderer<'a, 'fb, F> {
     }
 
     fn draw_sky_and_spotlights(&mut self) {
-        for (i, &color) in SKY_BANDS.iter().enumerate() {
-            self.canvas
-                .rect(0, (i as i32) * 14, VIRTUAL_WIDTH as i32, 14, color);
-        }
+        SkyBands::new(0, 14, &SKY_BANDS).draw(self.canvas);
 
         // Warm fairground horizon glow (`y = 104..122`).
         self.canvas.rect(
@@ -601,7 +599,7 @@ impl<'a, 'fb, F: Framebuffer> KirmesRenderer<'a, 'fb, F> {
         }
     }
 
-    fn draw_midway_stalls(&mut self, grill_puffs: &[GrillPuff]) {
+    fn draw_midway_stalls(&mut self, grill_puffs: &[RisingPuff]) {
         // 1. Left Stall: Zuckerwatte & Gebrannte Mandeln (`x = 12..82, y = 114..148`).
         self.draw_striped_stall(
             12,
@@ -721,9 +719,7 @@ impl<'a, 'fb, F: Framebuffer> KirmesRenderer<'a, 'fb, F> {
 
         // Rising savory steam puffs from the Bratwurst grill!
         for puff in grill_puffs {
-            let col = scale_color(Color::rgb(0xF2, 0xEA, 0xDC), puff.alpha());
-            self.canvas.rect(puff.x(), puff.y(), 3, 2, col);
-            self.canvas.px(puff.x() + 1, puff.y() - 1, col);
+            puff.draw(self.canvas, Color::rgb(0xF2, 0xEA, 0xDC), 0);
         }
     }
 

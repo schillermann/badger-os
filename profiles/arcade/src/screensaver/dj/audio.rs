@@ -3,11 +3,11 @@
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
-use crate::screensaver::Rng32;
-use crate::screensaver_audio::{freq_to_inc, StereoPan, WAVE_TRI};
+use super::super::dsp::{freq_to_inc, KickVoice, StereoPan, StereoSample, WAVE_TRI};
+use super::super::particles::Rng32;
 
 /// Number of distinct party tracks the DJ mixes through automatically.
-pub(crate) const DJ_TRACK_COUNT: usize = 5;
+pub(super) const DJ_TRACK_COUNT: usize = 5;
 
 /// Number of 8th-note steps per party groove loop (`16` steps = 2 bars of 4/4).
 const PATTERN_STEPS: usize = 16;
@@ -298,8 +298,7 @@ pub(crate) struct DjAudioSynth {
     stab_hz: u16,
     stab_remaining: u32,
     bass_phase: u32,
-    kick_phase: u32,
-    kick_remaining: u32,
+    kick: KickVoice,
     perc_kind: PartyPerc,
     perc_remaining: u32,
     scratch_phase: u32,
@@ -323,8 +322,7 @@ impl DjAudioSynth {
             stab_hz: 220,
             stab_remaining: 0,
             bass_phase: 0,
-            kick_phase: 0,
-            kick_remaining: 0,
+            kick: KickVoice::new(KICK_SAMPLES, 46, 114),
             perc_kind: PartyPerc::None,
             perc_remaining: 0,
             scratch_phase: 0,
@@ -355,8 +353,7 @@ impl DjAudioSynth {
         let step = track.steps[self.step_index];
         self.step_remaining = track.step_samples;
         if step.kick {
-            self.kick_remaining = KICK_SAMPLES;
-            self.kick_phase = 0;
+            self.kick.trigger();
         }
         if step.stab_hz > 0 {
             self.stab_hz = step.stab_hz;
@@ -412,17 +409,9 @@ impl DjAudioSynth {
         }
 
         // 4. Punchy 4-on-the-floor club kick drum.
-        if self.kick_remaining > 0 {
-            let rem = self.kick_remaining;
-            self.kick_remaining -= 1;
-            let hz = 46 + ((114 * rem) / KICK_SAMPLES) as u16;
-            self.kick_phase = self.kick_phase.wrapping_add(freq_to_inc(hz));
-            let env = (rem * 256) / KICK_SAMPLES;
-            let wave = i32::from(WAVE_TRI[(self.kick_phase >> 27) as usize]);
-            let kick = (wave * env as i32 * 34) >> 8;
-            left += kick;
-            right += kick;
-        }
+        let kick = self.kick.next_sample(34);
+        left += kick;
+        right += kick;
 
         // 5. Crisp clap & hi-hat percussion.
         if self.perc_remaining > 0 {
@@ -476,10 +465,7 @@ impl DjAudioSynth {
             }
         }
 
-        [
-            left.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            right.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-        ]
+        StereoSample::new(left, right).clamp_i16()
     }
 }
 

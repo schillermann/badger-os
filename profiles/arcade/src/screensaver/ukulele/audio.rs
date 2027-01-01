@@ -8,8 +8,8 @@
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
-use crate::screensaver::Rng32;
-use crate::screensaver_audio::{freq_to_inc, StereoPan, WAVE_TRI};
+use super::super::dsp::{freq_to_inc, StereoPan, StereoSample, WAVE_TRI};
+use super::super::particles::Rng32;
 
 /// Number of rotating sections of *"Aloha ʻOe"* (0 = Chorus, 1 = Verse).
 pub(crate) const UKULELE_SONG_COUNT: usize = 2;
@@ -588,8 +588,7 @@ impl AudioSource for UkuleleAudioSynth {
                 self.fx = if fx.is_active() { Some(fx) } else { None };
             }
 
-            frame[0] = left.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-            frame[1] = right.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            *frame = StereoSample::new(left, right).clamp_i16();
         }
     }
 }

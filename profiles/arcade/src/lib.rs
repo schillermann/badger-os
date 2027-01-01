@@ -14,27 +14,12 @@
 #![forbid(unsafe_code)]
 
 pub mod catalog;
-mod circus_audio;
-mod circus_screensaver;
-mod dj_audio;
-mod dj_screensaver;
 pub mod help;
-mod kirmes_audio;
-mod kirmes_screensaver;
 pub mod layout;
-mod miami_audio;
-mod miami_screensaver;
-mod midnight_audio;
-mod midnight_screensaver;
 pub mod screen;
 mod screensaver;
-mod screensaver_audio;
 pub mod session;
 pub mod storage;
-mod tokyo_audio;
-mod tokyo_screensaver;
-mod ukulele_audio;
-mod ukulele_screensaver;
 
 pub use badger_maze::{
     HighScoreEntry, HighScoreTable, PlayerName, HIGH_SCORE_SLOTS, HIGH_SCORE_WIRE_BYTES,

@@ -3,10 +3,11 @@
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
-use crate::screensaver::{Rng32, VIRTUAL_WIDTH};
+use super::super::dsp::{freq_to_inc, KickVoice, StereoPan, StereoSample, WaveTable, WAVE_TRI};
+use super::super::particles::Rng32;
 
 /// Number of distinct retro disco grooves that rotate automatically while the screensaver runs.
-pub(crate) const DISCO_TRACK_COUNT: usize = 4;
+pub(super) const DISCO_TRACK_COUNT: usize = 4;
 
 /// Number of 8th-note steps per disco pattern bar loop (`16` steps = 2 bars of 4/4).
 const PATTERN_STEPS: usize = 16;
@@ -36,12 +37,6 @@ const HAT_SAMPLES: u32 = (AUDIO_SAMPLE_RATE_HZ * 55) / 1000;
 const WAVE_PULSE: [i16; 32] = [
     96, 96, 96, 96, 96, 96, 96, 96, -32, -32, -32, -32, -32, -32, -32, -32, -32, -32, -32, -32,
     -32, -32, -32, -32, -32, -32, -32, -32, -32, -32, -32, -32,
-];
-
-/// 32-entry smooth sine-like wave table shared across screensaver synths (`-127..=127`).
-pub(crate) const WAVE_TRI: [i16; 32] = [
-    0, 24, 48, 70, 90, 106, 118, 125, 127, 125, 118, 106, 90, 70, 48, 24, 0, -24, -48, -70, -90,
-    -106, -118, -125, -127, -125, -118, -106, -90, -70, -48, -24,
 ];
 
 /// Percussion accent triggered on a disco step.
@@ -180,45 +175,6 @@ const DISCO_TRACKS: [DiscoTrack; DISCO_TRACK_COUNT] = [
     },
 ];
 
-/// Converts frequency in Hz into a 32-bit phase accumulator increment at [`AUDIO_SAMPLE_RATE_HZ`].
-#[inline]
-pub(crate) const fn freq_to_inc(hz: u16) -> u32 {
-    (((hz as u64) << 32) / (AUDIO_SAMPLE_RATE_HZ as u64)) as u32
-}
-
-/// Immutable stereo pan position in `0..=256` (`0` = left, `128` = center, `256` = right).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StereoPan(u16);
-
-impl StereoPan {
-    /// Clamps a raw `0..=256` pan value into the valid stereo range.
-    #[inline]
-    pub(crate) const fn clamped(raw: u16) -> Self {
-        Self(if raw > 256 { 256 } else { raw })
-    }
-
-    /// Maps a virtual screen `x` coordinate (`0..VIRTUAL_WIDTH`) into stereo pan space.
-    #[inline]
-    pub(crate) const fn from_virtual_x(x: i32) -> Self {
-        let clamped_x = if x < 0 {
-            0
-        } else if x > VIRTUAL_WIDTH as i32 {
-            VIRTUAL_WIDTH as i32
-        } else {
-            x
-        };
-        Self::clamped(((clamped_x * 256) / (VIRTUAL_WIDTH as i32)) as u16)
-    }
-
-    /// Pans a mono sample into a balanced `[left, right]` stereo pair.
-    #[inline]
-    pub(crate) const fn apply(self, mono: i32) -> [i32; 2] {
-        let right_gain = 96 + (self.0 >> 1) as i32;
-        let left_gain = 224 - (self.0 >> 1) as i32;
-        [(mono * left_gain) >> 8, (mono * right_gain) >> 8]
-    }
-}
-
 /// One polyphonic New Year's Eve firework explosion bang voice with stereo pan.
 #[derive(Clone, Copy, Debug)]
 struct FireworkBangVoice {
@@ -296,8 +252,7 @@ pub(crate) struct DiscoAudioSynth {
     step_remaining: u32,
     lead_phase: u32,
     bass_phase: u32,
-    kick_phase: u32,
-    kick_remaining: u32,
+    kick: KickVoice,
     perc_kind: Perc,
     perc_remaining: u32,
     noise_rng: Rng32,
@@ -307,7 +262,7 @@ pub(crate) struct DiscoAudioSynth {
 impl DiscoAudioSynth {
     /// Code-free primary constructor starting on `initial_track` with silent bang slots.
     #[must_use]
-    pub(crate) const fn with_track(initial_track: usize) -> Self {
+    pub(super) const fn with_track(initial_track: usize) -> Self {
         Self {
             track_index: initial_track % DISCO_TRACK_COUNT,
             step_index: 0,
@@ -315,8 +270,7 @@ impl DiscoAudioSynth {
             step_remaining: 0,
             lead_phase: 0,
             bass_phase: 0,
-            kick_phase: 0,
-            kick_remaining: 0,
+            kick: KickVoice::new(KICK_SAMPLES, 48, 92),
             perc_kind: Perc::None,
             perc_remaining: 0,
             noise_rng: Rng32::new(0xACE1_2026),
@@ -326,12 +280,12 @@ impl DiscoAudioSynth {
 
     /// Secondary constructor starting on Track 0.
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self::with_track(0)
     }
 
     /// Triggers a stereo-panned New Year's Eve firework explosion bang.
-    pub(crate) fn trigger_firework_bang(&mut self, pan: StereoPan, variant: u8) {
+    pub(super) fn trigger_firework_bang(&mut self, pan: StereoPan, variant: u8) {
         let voice = FireworkBangVoice::start(pan, variant);
         for slot in &mut self.bangs {
             if slot.is_none() {
@@ -363,8 +317,7 @@ impl DiscoAudioSynth {
         let step = track.steps[self.step_index];
         self.step_remaining = track.step_samples;
         if step.kick {
-            self.kick_remaining = KICK_SAMPLES;
-            self.kick_phase = 0;
+            self.kick.trigger();
         }
         if step.perc != Perc::None {
             self.perc_kind = step.perc;
@@ -386,21 +339,13 @@ impl DiscoAudioSynth {
 
         if step.lead_hz > 0 && self.step_remaining > step_len / 5 {
             self.lead_phase = self.lead_phase.wrapping_add(freq_to_inc(step.lead_hz));
-            disco_mix += i32::from(WAVE_PULSE[(self.lead_phase >> 27) as usize]) * 20;
+            disco_mix += WaveTable::new(&WAVE_PULSE).sample(self.lead_phase) * 20;
         }
         if step.bass_hz > 0 && self.step_remaining > step_len / 8 {
             self.bass_phase = self.bass_phase.wrapping_add(freq_to_inc(step.bass_hz));
-            disco_mix += i32::from(WAVE_TRI[(self.bass_phase >> 27) as usize]) * 24;
+            disco_mix += WaveTable::TRI.sample(self.bass_phase) * 24;
         }
-        if self.kick_remaining > 0 {
-            let rem = self.kick_remaining;
-            self.kick_remaining -= 1;
-            let hz = 48 + ((92 * rem) / KICK_SAMPLES) as u16;
-            self.kick_phase = self.kick_phase.wrapping_add(freq_to_inc(hz));
-            let env = (rem * 256) / KICK_SAMPLES;
-            let wave = i32::from(WAVE_TRI[(self.kick_phase >> 27) as usize]);
-            disco_mix += (wave * env as i32 * 30) >> 8;
-        }
+        disco_mix += self.kick.next_sample(30);
         if self.perc_remaining > 0 {
             let rem = self.perc_remaining;
             self.perc_remaining -= 1;
@@ -434,10 +379,7 @@ impl DiscoAudioSynth {
             }
         }
 
-        [
-            left.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            right.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-        ]
+        StereoSample::new(left, right).clamp_i16()
     }
 }
 

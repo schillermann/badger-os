@@ -10,8 +10,8 @@
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
-use crate::screensaver::Rng32;
-use crate::screensaver_audio::{freq_to_inc, StereoPan, WAVE_TRI};
+use super::super::dsp::{freq_to_inc, KickVoice, StereoPan, StereoSample, WAVE_TRI};
+use super::super::particles::Rng32;
 
 /// Number of rotating Kirmes fairground organ tunes (0 = Carousel Waltz, 1 = Volksfest Polka).
 pub(crate) const KIRMES_TRACK_COUNT: usize = 2;
@@ -347,8 +347,7 @@ pub(crate) struct KirmesAudioSynth {
     bell_inc: u32,
     bell_env: u32,
 
-    kick_env: u32,
-    kick_phase: u32,
+    kick: KickVoice,
     snare_env: u32,
 
     // Subtle warm fairground crowd murmur low-pass filter state.
@@ -384,8 +383,7 @@ impl KirmesAudioSynth {
             bell_phase: 0,
             bell_inc: 0,
             bell_env: 0,
-            kick_env: 0,
-            kick_phase: 0,
+            kick: KickVoice::new(KICK_SAMPLES, 58, 64),
             snare_env: 0,
             crowd_lp_l: 0,
             crowd_lp_r: 0,
@@ -424,8 +422,7 @@ impl KirmesAudioSynth {
         }
         match step.perc {
             FairPerc::BassDrum => {
-                self.kick_env = KICK_SAMPLES;
-                self.kick_phase = 0;
+                self.kick.trigger();
             }
             FairPerc::Snare => {
                 self.snare_env = SNARE_SAMPLES;
@@ -507,16 +504,9 @@ impl AudioSource for KirmesAudioSynth {
             }
 
             // 5. Light fairground bass drum & wooden snare tap.
-            if self.kick_env > 0 {
-                let env = ((self.kick_env as u64 * 256) / u64::from(KICK_SAMPLES)) as i32;
-                let hz = (58 + ((self.kick_env * 64) / KICK_SAMPLES)) as u16;
-                self.kick_phase = self.kick_phase.wrapping_add(freq_to_inc(hz));
-                let k = i32::from(WAVE_TRI[(self.kick_phase >> 27) as usize]);
-                let val = (k * 16 * env) >> 8;
-                mix_l += val;
-                mix_r += val;
-                self.kick_env -= 1;
-            }
+            let kick = self.kick.next_sample(16);
+            mix_l += kick;
+            mix_r += kick;
             if self.snare_env > 0 {
                 let env = ((self.snare_env as u64 * 256) / u64::from(SNARE_SAMPLES)) as i32;
                 let n = ((self.rng.next_noise_i32() >> 5) * env) >> 8;
@@ -544,10 +534,7 @@ impl AudioSource for KirmesAudioSynth {
                 }
             }
 
-            *frame = [
-                mix_l.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-                mix_r.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            ];
+            *frame = StereoSample::new(mix_l, mix_r).clamp_i16();
         }
     }
 }

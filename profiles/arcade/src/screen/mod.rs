@@ -1,19 +1,11 @@
 //! Pure `#![no_std]`, zero-heap TV console pixel compositor composing [`HomeScreen`],
 //! [`GameViewport`], and [`ModalOverlay`] onto any hardware-blind [`Framebuffer`].
 
-mod circus_screensaver;
-mod dj_screensaver;
 mod home;
-mod kirmes_screensaver;
 mod label;
-mod miami_screensaver;
-mod midnight_screensaver;
 mod overlay;
-mod palette;
-mod screensaver;
+pub(crate) mod palette;
 mod surface;
-mod tokyo_screensaver;
-mod ukulele_screensaver;
 mod viewport;
 
 use badger_compositor::{Drawable, Framebuffer};
@@ -24,7 +16,6 @@ use crate::session::{ConsoleModal, ConsoleMode, ConsoleSession, RenderDirty};
 use home::{GameTile, HomeScreen, SelectedGameBanner};
 use overlay::ModalOverlay;
 use palette::BG_BLACK;
-use screensaver::ScreensaverScreen;
 use viewport::GameViewport;
 
 /// Stateless Badger Arcade TV desktop compositor operating on `&mut dyn Framebuffer`.
@@ -44,7 +35,7 @@ impl ConsoleCompositor {
     pub fn render<F: Framebuffer + ?Sized>(&self, session: &ConsoleSession, fb: &mut F) {
         let mut fb_ref = fb;
         if session.is_screensaver_active() {
-            ScreensaverScreen::new(session.screensaver()).draw(&mut fb_ref);
+            session.screensaver().draw(&mut fb_ref);
             return;
         }
         let layout = ConsoleLayout::for_screen(fb_ref.width(), fb_ref.height());
@@ -70,7 +61,7 @@ impl ConsoleCompositor {
         }
         let mut fb_ref = fb;
         if session.is_screensaver_active() {
-            ScreensaverScreen::new(session.screensaver()).draw(&mut fb_ref);
+            session.screensaver().draw(&mut fb_ref);
             return;
         }
         let layout = ConsoleLayout::for_screen(fb_ref.width(), fb_ref.height());

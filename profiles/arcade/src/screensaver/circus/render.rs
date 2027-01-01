@@ -11,15 +11,10 @@
 
 use badger_compositor::{Color, Framebuffer};
 
-use crate::circus_screensaver::{
+use super::super::canvas::{scale_color, PixelCanvas, Wave16, VIRTUAL_WIDTH};
+use super::{
     CheerBurst, CheerIcon, CircusAct, CircusScene, ConfettiPiece, MAX_CHEER_BURSTS, MAX_CONFETTI,
 };
-use crate::screensaver::VIRTUAL_WIDTH;
-
-use super::screensaver::{scale_color, PixelCanvas};
-
-/// 16-entry smooth integer wave (`-4..=4`) for trapeze swing, juggling arcs, and spotlight sweeps.
-const WAVE_16: [i32; 16] = [0, 2, 3, 4, 4, 4, 3, 2, 0, -2, -3, -4, -4, -4, -3, -2];
 
 // Big-Top Tent & Architecture Palette
 const TENT_RED: Color = Color::rgb(0xC6, 0x1E, 0x2E);
@@ -85,21 +80,23 @@ const HAIR_COLORS: [Color; 6] = [
     Color::rgb(0xD8, 0xD4, 0xCC), // Silver
 ];
 
-/// Stateless per-frame pixel renderer for [`CircusScene`].
-pub(super) struct CircusRenderer<'a, 'fb, F: Framebuffer> {
+impl CircusScene {
+    pub(super) fn draw_scene<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        CircusPaint {
+            canvas,
+            frame: self.frame,
+        }
+        .draw(self);
+    }
+}
+
+struct CircusPaint<'a, 'fb, F: Framebuffer> {
     canvas: &'a mut PixelCanvas<'fb, F>,
     frame: u32,
 }
 
-impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
-    pub(super) const fn new(canvas: &'a mut PixelCanvas<'fb, F>, scene: &CircusScene) -> Self {
-        Self {
-            canvas,
-            frame: scene.frame(),
-        }
-    }
-
-    pub(super) fn draw(&mut self, scene: &CircusScene) {
+impl<'a, 'fb, F: Framebuffer> CircusPaint<'a, 'fb, F> {
+    fn draw(&mut self, scene: &CircusScene) {
         self.canvas.clear_black();
         self.draw_big_top_canopy();
         self.draw_arena_backdrop();
@@ -109,9 +106,9 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
         self.draw_grandstands_and_spectators(scene);
         self.draw_manege(scene);
         self.draw_spotlight_beams();
-        self.draw_ring_performers(scene.act());
-        self.draw_cheer_bursts(scene.cheers());
-        self.draw_confetti(scene.confetti());
+        self.draw_ring_performers(scene.act);
+        self.draw_cheer_bursts(&scene.cheers);
+        self.draw_confetti(&scene.confetti);
     }
 
     /// 1. Classic radial red-and-ivory striped big-top tent roof (`y = 0..54`).
@@ -206,7 +203,7 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
 
     /// 4. Overhead swinging trapeze bar & tiny acrobat swaying near the big-top peak.
     fn draw_trapeze(&mut self) {
-        let swing = WAVE_16[((self.frame / 2) as usize) % WAVE_16.len()] * 4;
+        let swing = Wave16::STANDARD.at((self.frame / 2) as usize) * 4;
         let bar_x = 160 + swing;
         let bar_y = 32 - (swing.abs() / 5);
 
@@ -435,7 +432,7 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
         // Occasional charming circus spectator props: bobbing balloon, mini flag, or popcorn!
         if id % 7 == 1 {
             // Floating circus balloon bobbing gently above the right hand.
-            let sway = WAVE_16[((self.frame / 3 + id as u32) as usize) % WAVE_16.len()] / 2;
+            let sway = Wave16::STANDARD.at((self.frame / 3 + id as u32) as usize) / 2;
             let bx = cx + 6 + sway;
             let by = seat_y - 17;
             let balloon = FESTIVE_COLORS[(id + 2) % FESTIVE_COLORS.len()];
@@ -525,9 +522,9 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
         }
 
         // 3) Golden sawdust arena floor (`Sägemehl`) with subtle concentric raked texture.
-        let spot_l_x = 128 + WAVE_16[((self.frame / 3) as usize) % WAVE_16.len()] * 5;
-        let spot_r_x = 192 - WAVE_16[((self.frame / 3 + 4) as usize) % WAVE_16.len()] * 5;
-        let finale_glow = matches!(scene.act(), CircusAct::GrandFinale { .. });
+        let spot_l_x = 128 + Wave16::STANDARD.at((self.frame / 3) as usize) * 5;
+        let spot_r_x = 192 - Wave16::STANDARD.at((self.frame / 3 + 4) as usize) * 5;
+        let finale_glow = matches!(scene.act, CircusAct::GrandFinale { .. });
 
         for dy in -inner_ry..=inner_ry {
             let y = cy + dy;
@@ -572,8 +569,8 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
 
     /// 8. Twin sweeping golden circus spotlight cones from the upper tent toward the ring.
     fn draw_spotlight_beams(&mut self) {
-        let spot_l_x = 128 + WAVE_16[((self.frame / 3) as usize) % WAVE_16.len()] * 5;
-        let spot_r_x = 192 - WAVE_16[((self.frame / 3 + 4) as usize) % WAVE_16.len()] * 5;
+        let spot_l_x = 128 + Wave16::STANDARD.at((self.frame / 3) as usize) * 5;
+        let spot_r_x = 192 - Wave16::STANDARD.at((self.frame / 3 + 4) as usize) * 5;
         let beam_color = Color::rgb(0xFF, 0xEC, 0xA6);
 
         for &(src_x, dst_x) in &[(76i32, spot_l_x), (244i32, spot_r_x)] {
@@ -624,7 +621,7 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
     /// Dapper Ringmaster (`Zirkusdirektor`) in crimson tailcoat, gold epaulettes, and black top hat.
     fn draw_ringmaster(&mut self, cx: i32, feet_y: i32, bowing: bool) {
         let bow = if bowing { 2 } else { 0 };
-        let gesture = WAVE_16[((self.frame / 3) as usize) % WAVE_16.len()] / 2;
+        let gesture = Wave16::STANDARD.at((self.frame / 3) as usize) / 2;
 
         // Ground shadow on sawdust.
         self.canvas.rect(cx - 8, feet_y - 1, 16, 3, SAWDUST_DEEP);
@@ -711,7 +708,7 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
         self.canvas.rect(cx - 6, cy - 26, 12, 3, TENT_CREAM);
 
         // Juggling arms moving rhythmically up & down.
-        let arm_l = WAVE_16[(age as usize) % WAVE_16.len()] / 2;
+        let arm_l = Wave16::STANDARD.at(age as usize) / 2;
         let arm_r = -arm_l;
         self.canvas.rect(cx - 12, cy - 22 + arm_l, 5, 3, suit);
         self.canvas.rect(cx - 14, cy - 23 + arm_l, 3, 3, TENT_CREAM);
@@ -742,8 +739,8 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
         // 4 colorful juggling balls orbiting smoothly in an arc overhead!
         for (b, &color) in FESTIVE_COLORS.iter().enumerate().take(4) {
             let phase = (age as usize + b * 4) % 16;
-            let bx = cx + WAVE_16[phase] * 4;
-            let arc_h = 20 - (WAVE_16[phase].abs() * 3);
+            let bx = cx + Wave16::STANDARD.at(phase) * 4;
+            let arc_h = 20 - (Wave16::STANDARD.at(phase).abs() * 3);
             let by = cy - 26 - arc_h;
             self.canvas.rect(bx - 2, by - 2, 4, 4, color);
             self.canvas.px(bx - 1, by - 1, TENT_CREAM);
@@ -797,8 +794,8 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
 
         // 16 points around a vertical perspective ellipse (rx = 8, ry = 16).
         for idx in 0..16usize {
-            let dx = WAVE_16[(idx + 4) % 16] * 2; // -8..=8
-            let dy = WAVE_16[idx] * 4; // -16..=16
+            let dx = Wave16::STANDARD.at(idx + 4) * 2; // -8..=8
+            let dy = Wave16::STANDARD.at(idx) * 4; // -16..=16
             if back_half && dx > 0 {
                 continue;
             }
@@ -865,7 +862,7 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
 
     /// Agile acrobat riding a tall unicycle across the Manege while spinning golden plates.
     fn draw_unicycle_act(&mut self, age: u16) {
-        let travel = WAVE_16[((age / 4) as usize) % WAVE_16.len()] * 14;
+        let travel = Wave16::STANDARD.at((age / 4) as usize) * 14;
         let cx = 174 + travel;
         let wheel_y = 148i32;
 
@@ -903,7 +900,7 @@ impl<'a, 'fb, F: Framebuffer> CircusRenderer<'a, 'fb, F> {
         self.canvas.rect(cx - 1, torso_y - 10, 2, 3, TENT_GOLD);
 
         // Outstretched arms holding tall poles with spinning plates!
-        let wobble = WAVE_16[(age as usize) % WAVE_16.len()] / 2;
+        let wobble = Wave16::STANDARD.at(age as usize) / 2;
         self.canvas.rect(cx - 13, torso_y + 2, 9, 2, suit);
         self.canvas.rect(cx + 4, torso_y + 2, 9, 2, suit);
         // Left & right spinning plate poles.

@@ -2,11 +2,18 @@
 //! Rooftop Festival DJ Party screensaver: DJ performance poses, rotating stage effects
 //! (lasers, CO2 cryo jets, confetti bursts, sky searchlights), and live multi-track party audio.
 
-use badger_abi::AudioSource;
+mod audio;
+mod render;
 
-use crate::dj_audio::{DjAudioSynth, StageFxKind, DJ_TRACK_COUNT};
-use crate::screensaver::Rng32;
-use crate::screensaver_audio::StereoPan;
+use badger_abi::AudioSource;
+use badger_compositor::Framebuffer;
+
+use audio::{DjAudioSynth, StageFxKind, DJ_TRACK_COUNT};
+
+use super::canvas::PixelCanvas;
+use super::dsp::StereoPan;
+use super::particles::Rng32;
+use super::ScreensaverScene;
 
 const DJ_INITIAL_SEED: u32 = 0x50A7_D15C;
 
@@ -125,7 +132,7 @@ pub(crate) enum DjPose {
 
 /// Hardware-blind, zero-heap Rooftop Festival DJ Party screensaver simulation state.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DjScene {
+pub(super) struct DjScene {
     frame: u32,
     rng: Rng32,
     stage_effect: StageEffect,
@@ -136,7 +143,7 @@ impl DjScene {
     /// Code-free primary constructor seeded deterministically from `seed_ms` with an immediate
     /// laser show so the first rendered frames burst with rooftop club atmosphere.
     #[must_use]
-    pub(crate) const fn seeded(seed_ms: u64) -> Self {
+    pub(super) const fn seeded(seed_ms: u64) -> Self {
         Self {
             frame: 0,
             rng: Rng32::new(DJ_INITIAL_SEED ^ (seed_ms as u32)),
@@ -149,27 +156,9 @@ impl DjScene {
         }
     }
 
-    /// Current animation frame counter (increments at 20 FPS).
-    #[must_use]
-    pub(crate) const fn frame(&self) -> u32 {
-        self.frame
-    }
-
-    /// Currently active party song index (`0..DJ_TRACK_COUNT`) driving club lighting themes.
-    #[must_use]
-    pub(crate) const fn track_index(&self) -> usize {
-        self.audio.track_index()
-    }
-
-    /// Active rooftop festival stage effect for rendering.
-    #[must_use]
-    pub(crate) const fn stage_effect(&self) -> StageEffect {
-        self.stage_effect
-    }
-
     /// Current DJ performance pose synchronized to the beat and active stage drop.
     #[must_use]
-    pub(crate) const fn dj_pose(&self) -> DjPose {
+    const fn dj_pose(&self) -> DjPose {
         if matches!(
             self.stage_effect,
             StageEffect::CryoJets { .. } | StageEffect::ConfettiBurst { .. }
@@ -184,19 +173,26 @@ impl DjScene {
             _ => DjPose::ScratchRight,
         }
     }
+}
 
-    /// Advances the DJ party scene and stage effect director by one animation frame.
-    pub(crate) fn step(&mut self) {
+impl ScreensaverScene for DjScene {
+    fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    fn step(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         if let Some((fx, pan)) = self.stage_effect.step(&mut self.rng) {
             self.audio.trigger_stage_fx(fx, pan);
         }
     }
-}
 
-impl AudioSource for DjScene {
-    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+    fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
         self.audio.mix_stereo_i16(out);
+    }
+
+    fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        self.draw_scene(canvas);
     }
 }
 
@@ -217,7 +213,7 @@ mod tests {
 
         for _ in 0..800 {
             scene.step();
-            match scene.stage_effect() {
+            match scene.stage_effect {
                 StageEffect::LaserShow { .. } => saw_lasers = true,
                 StageEffect::CryoJets { .. } => saw_cryo = true,
                 StageEffect::ConfettiBurst { .. } => saw_confetti = true,

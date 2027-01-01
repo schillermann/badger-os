@@ -5,13 +5,10 @@
 
 use badger_compositor::{Color, Framebuffer};
 
-use crate::dj_screensaver::{DjPose, DjScene, StageEffect};
-use crate::screensaver::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
-
-use super::screensaver::{scale_color, PixelCanvas};
-
-/// 16-entry smooth integer wave (`-4..=4`) for laser sweeps, glowstick sway, and crowd bounce.
-const WAVE_16: [i32; 16] = [0, 2, 3, 4, 4, 4, 3, 2, 0, -2, -3, -4, -4, -4, -3, -2];
+use super::super::canvas::{
+    scale_color, PixelCanvas, SkyBands, Starfield, Wave16, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+};
+use super::{DjPose, DjScene, StageEffect};
 
 /// Night rooftop festival sky gradient (`y = 0..88`, 8 px per band).
 const NIGHT_SKY_BANDS: [Color; 11] = [
@@ -271,45 +268,45 @@ const CONFETTI_COLORS: [Color; 6] = [
     Color::rgb(0xFF, 0x78, 0x32),
 ];
 
-/// Stateless per-frame pixel-art renderer for [`DjScene`].
-pub(super) struct DjRenderer<'a, 'fb, F: Framebuffer> {
+impl DjScene {
+    pub(super) fn draw_scene<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        let track_index = self.audio.track_index();
+        let theme = PARTY_THEMES[track_index % PARTY_THEMES.len()];
+        DjPaint {
+            canvas,
+            frame: self.frame,
+            theme,
+        }
+        .draw(track_index, self.stage_effect, self.dj_pose());
+    }
+}
+
+struct DjPaint<'a, 'fb, F: Framebuffer> {
     canvas: &'a mut PixelCanvas<'fb, F>,
     frame: u32,
     theme: PartyTheme,
 }
 
-impl<'a, 'fb, F: Framebuffer> DjRenderer<'a, 'fb, F> {
-    pub(super) fn new(canvas: &'a mut PixelCanvas<'fb, F>, scene: &DjScene) -> Self {
-        let theme = PARTY_THEMES[scene.track_index() % PARTY_THEMES.len()];
-        Self {
-            canvas,
-            frame: scene.frame(),
-            theme,
-        }
-    }
-
-    pub(super) fn draw(&mut self, scene: &DjScene) {
+impl<'a, 'fb, F: Framebuffer> DjPaint<'a, 'fb, F> {
+    fn draw(&mut self, track_index: usize, stage_effect: StageEffect, dj_pose: DjPose) {
         self.draw_night_sky();
         self.draw_moon_and_stars();
-        if let StageEffect::SpotlightSweep { age, color_idx, .. } = scene.stage_effect() {
+        if let StageEffect::SpotlightSweep { age, color_idx, .. } = stage_effect {
             self.draw_sky_searchlights(age, color_idx);
         }
         self.draw_city_skyline();
         self.draw_stage_truss();
-        self.draw_led_visualizer_wall(scene.track_index());
+        self.draw_led_visualizer_wall(track_index);
         self.draw_speaker_stacks();
-        self.draw_dj(scene.dj_pose());
+        self.draw_dj(dj_pose);
         self.draw_dj_booth();
         self.draw_dancefloor();
-        self.draw_stage_effect_foreground(scene.stage_effect());
+        self.draw_stage_effect_foreground(stage_effect);
         self.draw_crowd();
     }
 
     fn draw_night_sky(&mut self) {
-        for (idx, &color) in NIGHT_SKY_BANDS.iter().enumerate() {
-            self.canvas
-                .rect(0, (idx as i32) * 8, VIRTUAL_WIDTH as i32, 8, color);
-        }
+        SkyBands::new(0, 8, &NIGHT_SKY_BANDS).draw(self.canvas);
         // Subtle horizon neon wash tinted by the active party song theme.
         let horizon_glow = scale_color(self.theme.secondary, 52);
         self.canvas
@@ -317,16 +314,13 @@ impl<'a, 'fb, F: Framebuffer> DjRenderer<'a, 'fb, F> {
     }
 
     fn draw_moon_and_stars(&mut self) {
-        // Twinkling stars.
-        for &(x, y, phase) in &NIGHT_STARS {
-            let cycle = (self.frame / 4 + phase) % 16;
-            let color = match cycle {
-                0 => Color::rgb(0xFF, 0xFF, 0xFF),
-                1 | 15 => Color::rgb(0x98, 0xA8, 0xD8),
-                _ => Color::rgb(0x48, 0x52, 0x7A),
-            };
-            self.canvas.px(x, y, color);
-        }
+        Starfield::new(
+            &NIGHT_STARS,
+            Color::rgb(0xFF, 0xFF, 0xFF),
+            Color::rgb(0x98, 0xA8, 0xD8),
+            Color::rgb(0x48, 0x52, 0x7A),
+        )
+        .draw(self.canvas, self.frame);
 
         // Crisp glowing crescent moon in the upper-left rooftop sky.
         let mx = 36i32;
@@ -346,7 +340,7 @@ impl<'a, 'fb, F: Framebuffer> DjRenderer<'a, 'fb, F> {
     }
 
     fn draw_sky_searchlights(&mut self, age: u16, color_idx: u8) {
-        let sweep = WAVE_16[((age as usize) / 2) % WAVE_16.len()];
+        let sweep = Wave16::STANDARD.at((age as usize) / 2);
         let beam_color = scale_color(
             PARTY_THEMES[(color_idx as usize) % PARTY_THEMES.len()].primary,
             78,
@@ -521,9 +515,8 @@ impl<'a, 'fb, F: Framebuffer> DjRenderer<'a, 'fb, F> {
 
         for idx in 0..bar_count {
             let dist_from_center = (idx * 2 - (bar_count - 1)).abs();
-            let wave_idx =
-                ((self.frame as usize) / 2 + (idx as usize) * 3 + track_index * 5) % WAVE_16.len();
-            let wave_val = (WAVE_16[wave_idx] + 4) * 3; // 0..24
+            let wave_idx = (self.frame as usize) / 2 + (idx as usize) * 3 + track_index * 5;
+            let wave_val = (Wave16::STANDARD.at(wave_idx) + 4) * 3; // 0..24
             let bass_boost = if dist_from_center >= 10 {
                 beat_kick
             } else {
@@ -804,7 +797,7 @@ impl<'a, 'fb, F: Framebuffer> DjRenderer<'a, 'fb, F> {
     }
 
     fn draw_laser_beams(&mut self, age: u16, pattern: u8) {
-        let wave = WAVE_16[((age as usize) / 2) % WAVE_16.len()];
+        let wave = Wave16::STANDARD.at((age as usize) / 2);
         let origins = [88i32, 160i32, 232i32];
 
         for (idx, &ox) in origins.iter().enumerate() {
@@ -851,7 +844,7 @@ impl<'a, 'fb, F: Framebuffer> DjRenderer<'a, 'fb, F> {
             for step in 0..grow {
                 let y = 122 - step;
                 let width = 3 + step / 5;
-                let jitter = WAVE_16[((self.frame as usize) + (step as usize)) % WAVE_16.len()] / 2;
+                let jitter = Wave16::STANDARD.at((self.frame as usize) + (step as usize)) / 2;
                 let x = nx + (drift_dir * step) / 4 + jitter - width / 2;
                 self.canvas.rect(x, y, width, 2, cyan_mist);
                 if width > 3 {
@@ -868,8 +861,8 @@ impl<'a, 'fb, F: Framebuffer> DjRenderer<'a, 'fb, F> {
                 .wrapping_add(idx.wrapping_mul(1_013_904_223));
             let start_x = 24 + ((h >> 8) % 272) as i32;
             let fall_speed = 1 + ((h >> 16) % 2) as i32;
-            let sway_phase = ((age as usize) + (idx as usize) * 3) % WAVE_16.len();
-            let x = start_x + WAVE_16[sway_phase] * 2;
+            let sway_phase = (age as usize) + (idx as usize) * 3;
+            let x = start_x + Wave16::STANDARD.at(sway_phase) * 2;
             let y = 18 + ((i32::from(age) * fall_speed + ((h >> 20) % 40) as i32) % 146);
             let color = CONFETTI_COLORS[(idx as usize) % CONFETTI_COLORS.len()];
             let w = if (age + idx as u16) % 2 == 0 { 2 } else { 1 };
@@ -908,8 +901,7 @@ impl<'a, 'fb, F: Framebuffer> DjRenderer<'a, 'fb, F> {
             let base_y = VIRTUAL_HEIGHT as i32;
             let head_y = base_y - member.height - 8 + bounce;
             let body_y = head_y + 9;
-            let sway =
-                WAVE_16[((self.frame as usize) / 2 + member.phase as usize) % WAVE_16.len()] / 2;
+            let sway = Wave16::STANDARD.at((self.frame as usize) / 2 + member.phase as usize) / 2;
 
             // Left & right raised arms.
             let left_hand_x = member.x - 10 + sway;

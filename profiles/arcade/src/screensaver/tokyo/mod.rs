@@ -7,13 +7,23 @@
 //!   and playful stray alley cat / little Badger mascot cameos sniffing by the ramen counter
 //! - Live Lo-Fi Rhodes & stereo rainfall audio via [`TokyoAudioSynth`].
 
-use badger_abi::AudioSource;
+mod audio;
+mod render;
 
-use crate::screensaver::{Rng32, VIRTUAL_WIDTH};
-use crate::screensaver_audio::StereoPan;
-use crate::tokyo_audio::{TokyoAudioSynth, TokyoFxKind, TOKYO_TRACK_COUNT};
+use badger_abi::AudioSource;
+use badger_compositor::Framebuffer;
+
+use audio::{TokyoAudioSynth, TokyoFxKind, TOKYO_TRACK_COUNT};
+
+use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
+use super::dsp::StereoPan;
+use super::particles::{PuffProfile, RisingPuff, Rng32};
+use super::ScreensaverScene;
 
 const TOKYO_INITIAL_SEED: u32 = 0x70C7_04AF;
+
+/// Spawn geometry & lifetime profile for rising ramen steam puffs.
+const RAMEN_STEAM_PROFILE: PuffProfile = PuffProfile::new(5, 26, 18);
 
 /// Fixed number of rising ramen steam puffs (zero-heap).
 pub(crate) const MAX_STEAM_PUFFS: usize = 8;
@@ -32,67 +42,6 @@ pub(crate) enum ChefPose {
     LadlingBroth,
     /// Nodding happily to the late-night Lo-Fi groove.
     Nodding,
-}
-
-/// One rising wispy steam puff drifting upward from the ramen pot or counter bowls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SteamPuff {
-    x: i32,
-    y: i32,
-    age: u16,
-    max_age: u16,
-    drift_phase: u8,
-}
-
-impl SteamPuff {
-    fn spawn(origin_x: i32, origin_y: i32, rng: &mut Rng32) -> Self {
-        let jitter = (rng.next_u32() % 5) as i32 - 2;
-        Self {
-            x: origin_x + jitter,
-            y: origin_y,
-            age: 0,
-            max_age: 26 + (rng.next_u32() % 18) as u16,
-            drift_phase: (rng.next_u32() & 0x0F) as u8,
-        }
-    }
-
-    fn step(&mut self, origin_x: i32, origin_y: i32, rng: &mut Rng32) {
-        self.age += 1;
-        if self.age >= self.max_age {
-            *self = Self::spawn(origin_x, origin_y, rng);
-            return;
-        }
-        if self.age % 2 == 0 {
-            self.y -= 1;
-        }
-        if self.age % 5 == 0 {
-            let sway = ((self.age as u8).wrapping_add(self.drift_phase) / 4) & 3;
-            match sway {
-                0 => self.x += 1,
-                2 => self.x -= 1,
-                _ => {}
-            }
-        }
-    }
-
-    /// Virtual `x` coordinate of the steam puff.
-    #[must_use]
-    pub(crate) const fn x(self) -> i32 {
-        self.x
-    }
-
-    /// Virtual `y` coordinate of the steam puff.
-    #[must_use]
-    pub(crate) const fn y(self) -> i32 {
-        self.y
-    }
-
-    /// Remaining brightness fraction (`0..=255`) as the steam rises and dissipates.
-    #[must_use]
-    pub(crate) fn alpha(self) -> u16 {
-        let rem = self.max_age.saturating_sub(self.age);
-        ((rem * 255) / self.max_age.max(1)).min(255)
-    }
 }
 
 /// One expanding raindrop puddle ripple on the wet neon street (`y = 152..176`).
@@ -281,11 +230,11 @@ const STEAM_ORIGINS: [(i32, i32); MAX_STEAM_PUFFS] = [
 
 /// Hardware-blind, zero-heap Tokyo Rain & Neon Ramen Stand screensaver simulation state.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct TokyoScene {
+pub(super) struct TokyoScene {
     frame: u32,
     rng: Rng32,
     event: AlleyEvent,
-    steam: [SteamPuff; MAX_STEAM_PUFFS],
+    steam: [RisingPuff; MAX_STEAM_PUFFS],
     ripples: [PuddleRipple; MAX_PUDDLE_RIPPLES],
     audio: TokyoAudioSynth,
 }
@@ -293,39 +242,21 @@ pub(crate) struct TokyoScene {
 impl TokyoScene {
     /// Seeds a deterministic Tokyo Rain & Neon Ramen Stand scene from monotonic `seed_ms`.
     #[must_use]
-    pub(crate) fn seeded(seed_ms: u64) -> Self {
+    pub(super) fn seeded(seed_ms: u64) -> Self {
         let seed = TOKYO_INITIAL_SEED ^ (seed_ms as u32) ^ ((seed_ms >> 32) as u32);
         let mut rng = Rng32::new(seed);
         let track = (seed as usize) % TOKYO_TRACK_COUNT;
 
-        let mut steam = [SteamPuff {
-            x: 144,
-            y: 108,
-            age: 0,
-            max_age: 30,
-            drift_phase: 0,
-        }; MAX_STEAM_PUFFS];
-        for (i, puff) in steam.iter_mut().enumerate() {
+        let steam = core::array::from_fn(|i| {
             let (ox, oy) = STEAM_ORIGINS[i];
-            let mut p = SteamPuff::spawn(ox, oy, &mut rng);
-            // Stagger initial steam ages so plumes are already rising gracefully on frame 0.
-            let pre_age = ((i as u16) * 4) % p.max_age.max(1);
-            p.age = pre_age;
-            p.y -= (pre_age as i32) / 2;
-            *puff = p;
-        }
+            RisingPuff::spawn_staggered(ox, oy, RAMEN_STEAM_PROFILE, (i as u16) * 4, &mut rng)
+        });
 
-        let mut ripples = [PuddleRipple {
-            x: 160,
-            y: 162,
-            age: 0,
-            max_age: 16,
-        }; MAX_PUDDLE_RIPPLES];
-        for (i, ripple) in ripples.iter_mut().enumerate() {
+        let ripples = core::array::from_fn(|i| {
             let mut r = PuddleRipple::spawn(&mut rng);
             r.age = ((i as u8) * 3) % r.max_age.max(1);
-            *ripple = r;
-        }
+            r
+        });
 
         let mut audio = TokyoAudioSynth::with_track(track);
         let initial_event = AlleyEvent::ElevatedTrain {
@@ -345,33 +276,9 @@ impl TokyoScene {
         }
     }
 
-    /// Monotonic 20 FPS animation frame counter.
-    #[must_use]
-    pub(crate) const fn frame(&self) -> u32 {
-        self.frame
-    }
-
-    /// Currently active Tokyo alleyway background/midground event.
-    #[must_use]
-    pub(crate) const fn event(&self) -> AlleyEvent {
-        self.event
-    }
-
-    /// Rising wispy steam plumes above the ramen pot and counter bowls.
-    #[must_use]
-    pub(crate) const fn steam(&self) -> &[SteamPuff; MAX_STEAM_PUFFS] {
-        &self.steam
-    }
-
-    /// Expanding rain puddle ripples on the wet neon street.
-    #[must_use]
-    pub(crate) const fn ripples(&self) -> &[PuddleRipple; MAX_PUDDLE_RIPPLES] {
-        &self.ripples
-    }
-
     /// Current animated ramen chef pose synchronized to the late-night beat.
     #[must_use]
-    pub(crate) const fn chef_pose(&self) -> ChefPose {
+    const fn chef_pose(&self) -> ChefPose {
         if matches!(self.event, AlleyEvent::WokFlare { .. }) {
             return ChefPose::LadlingBroth;
         }
@@ -382,14 +289,19 @@ impl TokyoScene {
             _ => ChefPose::Nodding,
         }
     }
+}
 
-    /// Advances the Tokyo Rain & Neon Ramen Stand simulation by one 20 FPS frame.
-    pub(crate) fn step(&mut self) {
+impl ScreensaverScene for TokyoScene {
+    fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    fn step(&mut self) {
         self.frame = self.frame.wrapping_add(1);
 
         for (i, puff) in self.steam.iter_mut().enumerate() {
             let (ox, oy) = STEAM_ORIGINS[i];
-            puff.step(ox, oy, &mut self.rng);
+            puff.step(ox, oy, RAMEN_STEAM_PROFILE, &mut self.rng);
         }
 
         for ripple in &mut self.ripples {
@@ -400,11 +312,13 @@ impl TokyoScene {
             self.audio.trigger_fx(fx, pan);
         }
     }
-}
 
-impl AudioSource for TokyoScene {
-    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+    fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
         self.audio.mix_stereo_i16(out);
+    }
+
+    fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        self.draw_scene(canvas);
     }
 }
 
@@ -419,7 +333,7 @@ mod tests {
         let mut saw_other_event = false;
 
         for _ in 0..320 {
-            match scene.event() {
+            match scene.event {
                 AlleyEvent::ElevatedTrain { .. } => saw_train = true,
                 AlleyEvent::UmbrellaWalk { .. }
                 | AlleyEvent::CounterVisitor { .. }
@@ -435,7 +349,7 @@ mod tests {
         );
 
         let mut pcm = [[0i16; 2]; 256];
-        scene.mix_stereo_i16(&mut pcm);
+        scene.mix_audio(&mut pcm);
         let peak = pcm
             .iter()
             .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))

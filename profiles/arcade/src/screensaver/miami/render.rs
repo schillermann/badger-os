@@ -6,13 +6,13 @@
 
 use badger_compositor::{Color, Framebuffer};
 
-use crate::miami_screensaver::{MiamiScene, OceanAction, SkyAction};
-use crate::screensaver::VIRTUAL_WIDTH;
+use super::super::canvas::{scale_color, PixelCanvas, SkyBands, Wave16, VIRTUAL_WIDTH};
+use super::{MiamiScene, OceanAction, SkyAction};
 
-use super::screensaver::{scale_color, PixelCanvas};
-
-/// 16-entry smooth integer sine wave (`-4..=4`) for hair ripple, palm sway, and dolphin arcs.
-const WAVE_16: [i32; 16] = [0, 2, 3, 4, 4, 4, 3, 2, 0, -2, -3, -4, -4, -4, -3, -2];
+#[inline]
+const fn wave16(idx: usize) -> i32 {
+    Wave16::STANDARD.at(idx)
+}
 
 /// Miami sunset sky horizontal color bands (`y = 0..88`, 8 px per band).
 const SKY_BANDS: [Color; 11] = [
@@ -188,27 +188,30 @@ const PIER_RAYS: [(i32, i32); 12] = [
     (222, -128),
 ];
 
-/// Cohesive pixel-art renderer for the `320 × 180` Miami Sunset Convertible scene.
-pub(super) struct MiamiRenderer<'a, 'b, F: Framebuffer> {
+impl MiamiScene {
+    pub(super) fn draw_scene<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        MiamiPaint {
+            canvas,
+            frame: self.frame,
+        }
+        .draw(self.sky_action, self.ocean_action);
+    }
+}
+
+struct MiamiPaint<'a, 'b, F: Framebuffer> {
     canvas: &'a mut PixelCanvas<'b, F>,
     frame: u32,
 }
 
-impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
-    /// Code-free primary constructor binding the target pixel canvas and animation frame.
-    pub(super) fn new(canvas: &'a mut PixelCanvas<'b, F>, frame: u32) -> Self {
-        Self { canvas, frame }
-    }
-
-    /// Renders all Miami sunset layers back-to-front onto the bound canvas.
-    pub(super) fn draw(mut self, scene: &MiamiScene) {
+impl<'a, 'b, F: Framebuffer> MiamiPaint<'a, 'b, F> {
+    fn draw(mut self, sky_action: SkyAction, ocean_action: OceanAction) {
         self.canvas.clear_black();
         self.draw_sunset_sky();
         self.draw_sunset_sun();
-        self.draw_sky_action(scene.sky_action());
+        self.draw_sky_action(sky_action);
         self.draw_miami_skyline();
         self.draw_atlantic_ocean();
-        self.draw_ocean_action(scene.ocean_action());
+        self.draw_ocean_action(ocean_action);
         self.draw_beach_and_promenade();
         self.draw_coastal_road();
         self.draw_convertible_and_driver();
@@ -216,10 +219,7 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
     }
 
     fn draw_sunset_sky(&mut self) {
-        for (idx, &color) in SKY_BANDS.iter().enumerate() {
-            self.canvas
-                .rect(0, (idx as i32) * 8, VIRTUAL_WIDTH as i32, 8, color);
-        }
+        SkyBands::new(0, 8, &SKY_BANDS).draw(self.canvas);
 
         for star in &TWILIGHT_STARS {
             let cycle = (self.frame / 5 + star.phase) % 16;
@@ -359,7 +359,7 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
         };
 
         for seg in 0..24i32 {
-            let wy = py - 2 + (WAVE_16[((self.frame as i32 + seg / 3) & 15) as usize] / 3);
+            let wy = py - 2 + (wave16(((self.frame as i32 + seg / 3) & 15) as usize) / 3);
             let col = if seg == 0 || seg == 23 {
                 accent
             } else {
@@ -369,7 +369,7 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
         }
 
         // Crisp mini pixel lettering "MIAMI" on the fluttering banner.
-        let text_y = py - 1 + (WAVE_16[((self.frame as i32 + 2) & 15) as usize] / 3);
+        let text_y = py - 1 + (wave16(((self.frame as i32 + 2) & 15) as usize) / 3);
         self.canvas.rect(banner_x + 2, text_y, 1, 5, banner_ink);
         self.canvas.px(banner_x + 3, text_y + 1, banner_ink);
         self.canvas.rect(banner_x + 4, text_y, 1, 5, banner_ink);
@@ -456,7 +456,7 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
 
         let sun_cx = 186i32;
         for row in 0..15i32 {
-            let ripple = WAVE_16[((self.frame as i32 / 2 + row * 3) & 15) as usize];
+            let ripple = wave16(((self.frame as i32 / 2 + row * 3) & 15) as usize);
             let half_w = (22 - row).max(4) + (ripple.abs() / 2);
             let color = if row < 5 {
                 Color::rgb(0xFF, 0xD8, 0x68)
@@ -478,7 +478,7 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
 
         let foam_color = Color::rgb(0xE8, 0xF8, 0xFC);
         for seg in (0..VIRTUAL_WIDTH as i32).step_by(8) {
-            let swell = WAVE_16[((self.frame as i32 / 3 + seg / 16) & 15) as usize] / 3;
+            let swell = wave16(((self.frame as i32 / 3 + seg / 16) & 15) as usize) / 3;
             self.canvas.rect(seg, 120 + swell, 6, 1, foam_color);
         }
     }
@@ -651,7 +651,7 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
     fn draw_palm_tree(&mut self, base_x: i32, base_y: i32, variant: i32) {
         let trunk_dark = Color::rgb(0x36, 0x1A, 0x36);
         let trunk_lit = Color::rgb(0x64, 0x30, 0x48);
-        let sway = WAVE_16[((self.frame as i32 / 4 + variant * 5) & 15) as usize] / 2;
+        let sway = wave16(((self.frame as i32 / 4 + variant * 5) & 15) as usize) / 2;
 
         let mut top_x = base_x;
         let top_y = base_y - 34;
@@ -842,7 +842,7 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
             Color::rgb(0x20, 0x18, 0x26),
         );
 
-        let scarf_wave = WAVE_16[((self.frame as i32 * 2) & 15) as usize] / 3;
+        let scarf_wave = wave16(((self.frame as i32 * 2) & 15) as usize) / 3;
         let scarf_color = Color::rgb(0xFF, 0xD6, 0x58);
         self.canvas
             .rect(driver_x - 3, driver_y + 5, 4, 2, scarf_color);
@@ -922,7 +922,7 @@ impl<'a, 'b, F: Framebuffer> MiamiRenderer<'a, 'b, F> {
         for strand in &HAIR_STRANDS {
             for seg in 1..=strand.length {
                 let wave_idx = ((self.frame as i32 * 2 + seg + strand.phase) & 15) as usize;
-                let amp = (WAVE_16[wave_idx] * seg) / 24;
+                let amp = (wave16(wave_idx) * seg) / 24;
                 let lift = if seg < 10 { -1 } else { 0 };
                 let hx = head_x - seg;
                 let hy = head_y + strand.y_off + lift + amp;

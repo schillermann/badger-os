@@ -11,13 +11,11 @@
 
 use badger_compositor::{Color, Framebuffer};
 
-use crate::screensaver::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
-use crate::tokyo_screensaver::{AlleyEvent, ChefPose, PuddleRipple, SteamPuff, TokyoScene};
-
-use super::screensaver::{scale_color, PixelCanvas};
-
-/// 16-entry smooth integer wave (`-3..=3`) for lantern sway, noren flutter, and reflections.
-const SWAY_16: [i32; 16] = [0, 1, 2, 3, 3, 3, 2, 1, 0, -1, -2, -3, -3, -3, -2, -1];
+use super::super::canvas::{
+    scale_color, PixelCanvas, SkyBands, Wave16, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
+};
+use super::super::particles::RisingPuff;
+use super::{AlleyEvent, ChefPose, PuddleRipple, TokyoScene};
 
 /// Deep rainy midnight Tokyo sky gradient (`y = 0..72`, 8 bands of 9 px).
 const NIGHT_SKY: [Color; 8] = [
@@ -39,42 +37,47 @@ const UMBRELLA_COLORS: [(Color, Color); 4] = [
     (Color::rgb(0xE8, 0x58, 0xD8), Color::rgb(0xFF, 0xAE, 0xF6)), // Shibuya pink
 ];
 
-/// Stateless per-frame pixel renderer for [`TokyoScene`].
-pub(super) struct TokyoRenderer<'a, 'fb, F: Framebuffer> {
+impl TokyoScene {
+    pub(super) fn draw_scene<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        TokyoPaint {
+            canvas,
+            frame: self.frame,
+        }
+        .draw(self);
+    }
+}
+
+struct TokyoPaint<'a, 'fb, F: Framebuffer> {
     canvas: &'a mut PixelCanvas<'fb, F>,
     frame: u32,
 }
 
-impl<'a, 'fb, F: Framebuffer> TokyoRenderer<'a, 'fb, F> {
-    pub(super) const fn new(canvas: &'a mut PixelCanvas<'fb, F>, scene: &TokyoScene) -> Self {
-        Self {
-            canvas,
-            frame: scene.frame(),
-        }
-    }
-
-    pub(super) fn draw(&mut self, scene: &TokyoScene) {
+impl<'a, 'fb, F: Framebuffer> TokyoPaint<'a, 'fb, F> {
+    fn draw(&mut self, scene: &TokyoScene) {
         self.canvas.clear_black();
         self.draw_night_sky();
         self.draw_distant_skyline();
-        self.draw_elevated_viaduct(scene.event());
+        self.draw_elevated_viaduct(scene.event);
         self.draw_alley_buildings();
         self.draw_power_lines();
-        self.draw_wet_street(scene.ripples());
-        self.draw_ramen_stall(scene.chef_pose(), scene.event());
-        self.draw_steam_puffs(scene.steam(), scene.event());
-        self.draw_counter_visitor(scene.event());
-        self.draw_umbrella_pedestrian(scene.event());
+        self.draw_wet_street(&scene.ripples);
+        self.draw_ramen_stall(scene.chef_pose(), scene.event);
+        self.draw_steam_puffs(&scene.steam, scene.event);
+        self.draw_counter_visitor(scene.event);
+        self.draw_umbrella_pedestrian(scene.event);
         self.draw_rain_streaks();
     }
 
     fn draw_night_sky(&mut self) {
-        let w = VIRTUAL_WIDTH as i32;
-        for (i, &color) in NIGHT_SKY.iter().enumerate() {
-            self.canvas.rect(0, (i as i32) * 9, w, 9, color);
-        }
+        SkyBands::new(0, 9, &NIGHT_SKY).draw(self.canvas);
         // Dark rainy backdrop behind the alleyway down to street level.
-        self.canvas.rect(0, 72, w, 74, Color::rgb(0x12, 0x15, 0x28));
+        self.canvas.rect(
+            0,
+            72,
+            VIRTUAL_WIDTH as i32,
+            74,
+            Color::rgb(0x12, 0x15, 0x28),
+        );
     }
 
     fn draw_distant_skyline(&mut self) {
@@ -391,7 +394,7 @@ impl<'a, 'fb, F: Framebuffer> TokyoRenderer<'a, 'fb, F> {
     }
 
     fn draw_power_lines(&mut self) {
-        let sway = SWAY_16[((self.frame / 8) as usize) & 15] / 2;
+        let sway = Wave16::GENTLE.at((self.frame / 8) as usize) / 2;
         let wire_col = Color::rgb(0x0B, 0x0E, 0x1A);
         for x in 72..248 {
             let dx = x - 160;
@@ -414,7 +417,7 @@ impl<'a, 'fb, F: Framebuffer> TokyoRenderer<'a, 'fb, F> {
         self.canvas.rect(0, 144, w, 2, Color::rgb(0x1C, 0x22, 0x36));
 
         // Vertical shimmering neon & warm lantern reflections across the wet pavement.
-        let shimmer = SWAY_16[((self.frame / 3) as usize) & 15];
+        let shimmer = Wave16::GENTLE.at((self.frame / 3) as usize);
         let reflections: [(i32, i32, Color); 7] = [
             (12, 16, Color::rgb(0x9C, 0x20, 0x62)),  // Left magenta neon
             (34, 16, Color::rgb(0x12, 0x86, 0xA8)),  // Left cyan neon
@@ -530,7 +533,7 @@ impl<'a, 'fb, F: Framebuffer> TokyoRenderer<'a, 'fb, F> {
             .rect(sx + sw - 9, 85, 5, 61, Color::rgb(0x56, 0x32, 0x1A));
 
         // Fluttering crimson Noren curtains hanging under the awning (`y = 85..97`).
-        let noren_sway = SWAY_16[((self.frame / 6) as usize) & 15] / 2;
+        let noren_sway = Wave16::GENTLE.at((self.frame / 6) as usize) / 2;
         for panel in 0..5 {
             let nx = sx + 12 + panel * 25;
             let nh = 12
@@ -594,7 +597,7 @@ impl<'a, 'fb, F: Framebuffer> TokyoRenderer<'a, 'fb, F> {
         self.draw_customer(124, 106);
 
         // Twin glowing swaying red Chochin paper lanterns hanging on both corners.
-        let lantern_sway = SWAY_16[((self.frame / 7) as usize) & 15] / 2;
+        let lantern_sway = Wave16::GENTLE.at((self.frame / 7) as usize) / 2;
         self.draw_chochin_lantern(sx - 2 + lantern_sway, 86);
         self.draw_chochin_lantern(sx + sw - 8 + lantern_sway, 86);
     }
@@ -721,19 +724,14 @@ impl<'a, 'fb, F: Framebuffer> TokyoRenderer<'a, 'fb, F> {
             .rect(x, y + 11, 10, 1, Color::rgb(0xA8, 0x22, 0x18));
     }
 
-    fn draw_steam_puffs(&mut self, steam: &[SteamPuff], event: AlleyEvent) {
+    fn draw_steam_puffs(&mut self, steam: &[RisingPuff], event: AlleyEvent) {
         let boost = if matches!(event, AlleyEvent::WokFlare { .. }) {
             40u16
         } else {
             0u16
         };
         for puff in steam {
-            let alpha = puff.alpha().saturating_add(boost).min(255);
-            let col = scale_color(Color::rgb(0xE8, 0xEE, 0xF8), alpha);
-            self.canvas.rect(puff.x(), puff.y(), 3, 2, col);
-            if alpha > 120 {
-                self.canvas.px(puff.x() + 1, puff.y() - 1, col);
-            }
+            puff.draw(self.canvas, Color::rgb(0xE8, 0xEE, 0xF8), boost);
         }
     }
 

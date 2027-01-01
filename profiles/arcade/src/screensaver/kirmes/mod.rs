@@ -9,78 +9,29 @@
 //!   cluster, Badger mascot strolling the midway with cotton candy, and Volksfest sparkler bursts
 //! - Live fairground street-organ & stereo Kirmes FX via [`KirmesAudioSynth`].
 
-use badger_abi::AudioSource;
+mod audio;
+mod render;
 
-use crate::kirmes_audio::{KirmesAudioSynth, KirmesFxKind, KIRMES_TRACK_COUNT};
-use crate::screensaver::{Rng32, VIRTUAL_WIDTH};
-use crate::screensaver_audio::StereoPan;
+use badger_abi::AudioSource;
+use badger_compositor::Framebuffer;
+
+use audio::{KirmesAudioSynth, KirmesFxKind, KIRMES_TRACK_COUNT};
+
+use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
+use super::dsp::StereoPan;
+use super::particles::{PuffProfile, RisingPuff, Rng32};
+use super::ScreensaverScene;
 
 const KIRMES_INITIAL_SEED: u32 = 0x4B1A_FE57;
+
+/// Spawn geometry & lifetime profile for rising Bratwurst grill puffs.
+const GRILL_PUFF_PROFILE: PuffProfile = PuffProfile::new(9, 24, 16);
 
 /// Fixed number of rising Bratwurst grill steam puffs (zero-heap).
 pub(crate) const MAX_GRILL_PUFFS: usize = 6;
 
 /// Fixed number of strolling Kirmes midway visitors (zero-heap).
 pub(crate) const MAX_VISITORS: usize = 5;
-
-/// Rising savory smoke/steam puff drifting up from the Bratwurst & Brezel grill stall.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct GrillPuff {
-    x: i32,
-    y: i32,
-    age: u16,
-    max_age: u16,
-    drift_phase: u8,
-}
-
-impl GrillPuff {
-    fn spawn(origin_x: i32, origin_y: i32, rng: &mut Rng32) -> Self {
-        let jitter = (rng.next_u32() % 9) as i32 - 4;
-        Self {
-            x: origin_x + jitter,
-            y: origin_y,
-            age: 0,
-            max_age: 24 + (rng.next_u32() % 16) as u16,
-            drift_phase: (rng.next_u32() & 0x0F) as u8,
-        }
-    }
-
-    fn step(&mut self, origin_x: i32, origin_y: i32, rng: &mut Rng32) {
-        self.age += 1;
-        if self.age >= self.max_age {
-            *self = Self::spawn(origin_x, origin_y, rng);
-            return;
-        }
-        if self.age % 2 == 0 {
-            self.y -= 1;
-        }
-        if self.age % 5 == 0 {
-            let sway = ((self.age as u8).wrapping_add(self.drift_phase) / 4) & 3;
-            match sway {
-                0 => self.x += 1,
-                2 => self.x -= 1,
-                _ => {}
-            }
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn x(self) -> i32 {
-        self.x
-    }
-
-    #[must_use]
-    pub(crate) const fn y(self) -> i32 {
-        self.y
-    }
-
-    /// Remaining brightness fraction (`0..=255`) as the grill puff dissipates.
-    #[must_use]
-    pub(crate) fn alpha(self) -> u16 {
-        let rem = self.max_age.saturating_sub(self.age);
-        ((rem * 255) / self.max_age.max(1)).min(255)
-    }
-}
 
 /// Accessory carried by a strolling Kirmes visitor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,10 +237,10 @@ impl KirmesEvent {
 
 /// Hardware-blind, zero-heap German Kirmes (Funfair / Volksfest) screensaver simulation state.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct KirmesScene {
+pub(super) struct KirmesScene {
     frame: u32,
     rng: Rng32,
-    grill_puffs: [GrillPuff; MAX_GRILL_PUFFS],
+    grill_puffs: [RisingPuff; MAX_GRILL_PUFFS],
     visitors: [MidwayVisitor; MAX_VISITORS],
     active_event: Option<KirmesEvent>,
     event_cooldown: u16,
@@ -300,21 +251,17 @@ pub(crate) struct KirmesScene {
 impl KirmesScene {
     /// Seeds a deterministic Kirmes Funfair scene from monotonic `seed_ms`.
     #[must_use]
-    pub(crate) fn seeded(seed_ms: u64) -> Self {
+    pub(super) fn seeded(seed_ms: u64) -> Self {
         let mut rng = Rng32::new(KIRMES_INITIAL_SEED ^ (seed_ms as u32));
-        let mut grill_puffs = [GrillPuff::spawn(258, 128, &mut rng); MAX_GRILL_PUFFS];
-        for (idx, puff) in grill_puffs.iter_mut().enumerate() {
-            let mut p = GrillPuff::spawn(258, 128, &mut rng);
+        let grill_puffs = core::array::from_fn(|idx| {
+            let mut p = RisingPuff::spawn(258, 128, GRILL_PUFF_PROFILE, &mut rng);
             for _ in 0..(idx * 4) {
-                p.step(258, 128, &mut rng);
+                p.step(258, 128, GRILL_PUFF_PROFILE, &mut rng);
             }
-            *puff = p;
-        }
+            p
+        });
 
-        let mut visitors = [MidwayVisitor::spawn(0, &mut rng); MAX_VISITORS];
-        for (slot, visitor) in visitors.iter_mut().enumerate() {
-            *visitor = MidwayVisitor::spawn(slot, &mut rng);
-        }
+        let visitors = core::array::from_fn(|slot| MidwayVisitor::spawn(slot, &mut rng));
 
         let track = ((seed_ms / 1_000) as usize) % KIRMES_TRACK_COUNT;
         let audio = KirmesAudioSynth::with_track(track);
@@ -331,30 +278,10 @@ impl KirmesScene {
         }
     }
 
-    #[must_use]
-    pub(crate) const fn frame(&self) -> u32 {
-        self.frame
-    }
-
-    #[must_use]
-    pub(crate) const fn grill_puffs(&self) -> &[GrillPuff; MAX_GRILL_PUFFS] {
-        &self.grill_puffs
-    }
-
-    #[must_use]
-    pub(crate) const fn visitors(&self) -> &[MidwayVisitor; MAX_VISITORS] {
-        &self.visitors
-    }
-
-    #[must_use]
-    pub(crate) const fn active_event(&self) -> Option<KirmesEvent> {
-        self.active_event
-    }
-
     /// Computes the freefall thrill tower passenger carriage Y offset (`0` = bottom, `74` = top)
     /// over a smooth 120-frame climb / pause / thrilling drop cycle.
     #[must_use]
-    pub(crate) const fn drop_tower_height(&self) -> i32 {
+    const fn drop_tower_height(&self) -> i32 {
         let phase = (self.frame % 120) as i32;
         if phase < 66 {
             // Steady climb to the top
@@ -371,13 +298,18 @@ impl KirmesScene {
             0
         }
     }
+}
 
-    /// Advances the Kirmes Funfair simulation by one 20 FPS frame.
-    pub(crate) fn step(&mut self) {
+impl ScreensaverScene for KirmesScene {
+    fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    fn step(&mut self) {
         self.frame = self.frame.wrapping_add(1);
 
         for puff in &mut self.grill_puffs {
-            puff.step(258, 128, &mut self.rng);
+            puff.step(258, 128, GRILL_PUFF_PROFILE, &mut self.rng);
         }
         for visitor in &mut self.visitors {
             visitor.step();
@@ -400,11 +332,13 @@ impl KirmesScene {
             self.active_event = Some(ev);
         }
     }
-}
 
-impl AudioSource for KirmesScene {
-    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+    fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
         self.audio.mix_stereo_i16(out);
+    }
+
+    fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        self.draw_scene(canvas);
     }
 }
 
@@ -424,7 +358,7 @@ mod tests {
         for _ in 0..760 {
             scene.step();
             max_tower_h = max_tower_h.max(scene.drop_tower_height());
-            match scene.active_event() {
+            match scene.active_event {
                 Some(KirmesEvent::RollercoasterPass { .. }) => saw_coaster = true,
                 Some(KirmesEvent::BalloonRelease { .. }) => saw_balloons = true,
                 Some(KirmesEvent::BadgerStroll { .. }) => saw_badger = true,
@@ -440,7 +374,7 @@ mod tests {
         assert_eq!(max_tower_h, 74, "drop tower must climb to summit");
 
         let mut pcm = [[0i16; 2]; 256];
-        scene.mix_stereo_i16(&mut pcm);
+        scene.mix_audio(&mut pcm);
         let peak = pcm
             .iter()
             .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))

@@ -3,21 +3,10 @@
 //! firework rockets exploding in the background, illuminated 70s/80s disco floor, and five
 //! animated retro-look disco dancers.
 
-use badger_compositor::{Color, Drawable, Framebuffer, Rect};
+use badger_compositor::{Color, Framebuffer};
 
-use crate::screensaver::{
-    ActiveScreensaverScene, ArcadeScreensaver, AscendingRocket, BurstStyle, DiscoScene, Explosion,
-    RocketPhase, FP_SHIFT, VIRTUAL_HEIGHT, VIRTUAL_WIDTH,
-};
-
-use super::circus_screensaver::CircusRenderer;
-use super::dj_screensaver::DjRenderer;
-use super::kirmes_screensaver::KirmesRenderer;
-use super::miami_screensaver::MiamiRenderer;
-use super::midnight_screensaver::MidnightRenderer;
-use super::palette::BG_BLACK;
-use super::tokyo_screensaver::TokyoRenderer;
-use super::ukulele_screensaver::UkuleleRenderer;
+use super::super::canvas::{scale_color, PixelCanvas, Starfield, FP_SHIFT, VIRTUAL_WIDTH};
+use super::{AscendingRocket, BurstStyle, DiscoScene, Explosion, RocketPhase};
 
 /// Precomputed 16-ray unit circle directions scaled by 256 (`(cos θ * 256, sin θ * 256)`).
 const RAY_DIRS_16: [(i32, i32); 16] = [
@@ -313,98 +302,22 @@ const DANCERS: [Dancer; 5] = [
     },
 ];
 
-/// Scales RGB channels by `num / 256` without floating point.
-#[inline]
-pub(super) const fn scale_color(c: Color, num: u16) -> Color {
-    Color::rgb(
-        ((c.red() as u16 * num) >> 8) as u8,
-        ((c.green() as u16 * num) >> 8) as u8,
-        ((c.blue() as u16 * num) >> 8) as u8,
-    )
-}
-
-/// Crisp integer-scaled `320 × 180` retro pixel canvas centered on any framebuffer.
-pub(super) struct PixelCanvas<'a, F: Framebuffer> {
-    fb: &'a mut F,
-    ox: u32,
-    oy: u32,
-    scale: u32,
-}
-
-impl<'a, F: Framebuffer> PixelCanvas<'a, F> {
-    pub(super) fn new(fb: &'a mut F) -> Self {
-        let w = fb.width();
-        let h = fb.height();
-        let scale = (w / VIRTUAL_WIDTH).min(h / VIRTUAL_HEIGHT).max(1);
-        let used_w = VIRTUAL_WIDTH.saturating_mul(scale);
-        let used_h = VIRTUAL_HEIGHT.saturating_mul(scale);
-        let ox = w.saturating_sub(used_w) / 2;
-        let oy = h.saturating_sub(used_h) / 2;
-        Self { fb, ox, oy, scale }
-    }
-
-    pub(super) fn clear_black(&mut self) {
-        let rect = Rect::new(0, 0, self.fb.width(), self.fb.height());
-        self.fb.fill_rect(rect, BG_BLACK);
-    }
-
-    pub(super) fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + w).min(VIRTUAL_WIDTH as i32);
-        let y1 = (y + h).min(VIRTUAL_HEIGHT as i32);
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        let rx = self.ox + (x0 as u32) * self.scale;
-        let ry = self.oy + (y0 as u32) * self.scale;
-        let rw = ((x1 - x0) as u32) * self.scale;
-        let rh = ((y1 - y0) as u32) * self.scale;
-        self.fb.fill_rect(Rect::new(rx, ry, rw, rh), color);
-    }
-
-    #[inline]
-    pub(super) fn px(&mut self, x: i32, y: i32, color: Color) {
-        self.rect(x, y, 1, 1, color);
-    }
-}
-
-/// Fullscreen Badger Arcade screensaver view dispatching to the active theme
-/// (`Disco`, `Miami`, `Dj`, or `Midnight`).
-pub(crate) struct ScreensaverScreen<'a> {
-    state: &'a ArcadeScreensaver,
-}
-
-impl<'a> ScreensaverScreen<'a> {
-    /// Code-free primary constructor.
-    pub(crate) const fn new(state: &'a ArcadeScreensaver) -> Self {
-        Self { state }
-    }
-
-    fn draw_disco<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, disco: &DiscoScene) {
+impl DiscoScene {
+    pub(super) fn draw_scene<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
         canvas.clear_black();
-        Self::draw_stars(canvas, disco.frame());
-        Self::draw_disco_ball(canvas, disco.frame());
-        Self::draw_fireworks(canvas, disco);
-        Self::draw_disco_floor(canvas, disco.frame());
-        let beat = disco.frame() / 6;
+        Starfield::new(
+            &STARS,
+            Color::rgb(0xC8, 0xD8, 0xF8),
+            Color::rgb(0x64, 0x72, 0x90),
+            Color::rgb(0x28, 0x30, 0x44),
+        )
+        .draw(canvas, self.frame);
+        Self::draw_disco_ball(canvas, self.frame);
+        self.draw_fireworks(canvas);
+        Self::draw_disco_floor(canvas, self.frame);
+        let beat = self.frame / 6;
         for dancer in &DANCERS {
             dancer.draw(canvas, beat);
-        }
-    }
-
-    fn draw_stars<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, frame: u32) {
-        for &(x, y, phase) in &STARS {
-            let cycle = (frame / 4 + phase) % 16;
-            let color = match cycle {
-                0 => Color::rgb(0xC8, 0xD8, 0xF8),
-                1 | 15 => Color::rgb(0x64, 0x72, 0x90),
-                _ => Color::rgb(0x28, 0x30, 0x44),
-            };
-            canvas.px(x, y, color);
         }
     }
 
@@ -438,8 +351,8 @@ impl<'a> ScreensaverScreen<'a> {
         canvas.px(cx + gx, cy + gy, Color::rgb(0xE8, 0xF4, 0xFF));
     }
 
-    fn draw_fireworks<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, disco: &DiscoScene) {
-        for &phase in disco.rockets() {
+    fn draw_fireworks<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        for &phase in &self.rockets {
             match phase {
                 RocketPhase::Dormant(_) => {}
                 RocketPhase::Ascending(rocket) => draw_ascending_rocket(canvas, rocket),
@@ -578,36 +491,6 @@ fn draw_explosion<F: Framebuffer>(canvas: &mut PixelCanvas<'_, F>, exp: Explosio
                 exp.cy + (dy * inner_dist) / 256 + gravity,
                 scale_color(base_color, brightness),
             );
-        }
-    }
-}
-
-impl Drawable for ScreensaverScreen<'_> {
-    fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let mut canvas = PixelCanvas::new(fb);
-        match self.state.scene() {
-            ActiveScreensaverScene::Disco(disco) => Self::draw_disco(&mut canvas, disco),
-            ActiveScreensaverScene::Miami(miami) => {
-                MiamiRenderer::new(&mut canvas, miami.frame()).draw(miami);
-            }
-            ActiveScreensaverScene::Dj(dj) => {
-                DjRenderer::new(&mut canvas, dj).draw(dj);
-            }
-            ActiveScreensaverScene::Midnight(midnight) => {
-                MidnightRenderer::new(&mut canvas, midnight).draw();
-            }
-            ActiveScreensaverScene::Ukulele(ukulele) => {
-                UkuleleRenderer::new(&mut canvas, ukulele).draw(ukulele);
-            }
-            ActiveScreensaverScene::Circus(circus) => {
-                CircusRenderer::new(&mut canvas, circus).draw(circus);
-            }
-            ActiveScreensaverScene::Tokyo(tokyo) => {
-                TokyoRenderer::new(&mut canvas, tokyo).draw(tokyo);
-            }
-            ActiveScreensaverScene::Kirmes(kirmes) => {
-                KirmesRenderer::new(&mut canvas, kirmes).draw(kirmes);
-            }
         }
     }
 }

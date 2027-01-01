@@ -10,8 +10,8 @@
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
-use crate::screensaver::Rng32;
-use crate::screensaver_audio::{freq_to_inc, StereoPan, WAVE_TRI};
+use super::super::dsp::{freq_to_inc, KickVoice, StereoPan, StereoSample, WAVE_TRI};
+use super::super::particles::Rng32;
 
 /// Number of rotating circus songs (0 = Classic Circus March, 1 = Big-Top Carousel Polka).
 pub(crate) const CIRCUS_SONG_COUNT: usize = 2;
@@ -343,8 +343,7 @@ pub(crate) struct CircusAudioSynth {
     chord_phase_b: u32,
     chord_inc_b: u32,
     chord_age: u32,
-    kick_age: u32,
-    kick_phase: u32,
+    kick: KickVoice,
     snare_age: u32,
     vibrato_phase: u32,
     fx: CircusFxVoice,
@@ -371,8 +370,7 @@ impl CircusAudioSynth {
             chord_phase_b: 0,
             chord_inc_b: 0,
             chord_age: CHORD_DECAY_SAMPLES,
-            kick_age: KICK_SAMPLES,
-            kick_phase: 0,
+            kick: KickVoice::new(KICK_SAMPLES, 54, 90),
             snare_age: SNARE_SAMPLES,
             vibrato_phase: 0,
             fx: CircusFxVoice::inactive(),
@@ -410,8 +408,7 @@ impl CircusAudioSynth {
         }
         match step.perc {
             MarchPerc::BassDrum => {
-                self.kick_age = 0;
-                self.kick_phase = 0;
+                self.kick.trigger();
             }
             MarchPerc::Snare => {
                 self.snare_age = 0;
@@ -479,17 +476,7 @@ impl CircusAudioSynth {
         };
 
         // 4. Marching Bass Drum & Snare.
-        let kick = if self.kick_age < KICK_SAMPLES {
-            let rem = KICK_SAMPLES - self.kick_age;
-            let env = ((rem * 255) / KICK_SAMPLES) as i32;
-            let hz = 54 + ((rem * 90) / KICK_SAMPLES) as u16;
-            self.kick_age += 1;
-            self.kick_phase = self.kick_phase.wrapping_add(freq_to_inc(hz));
-            let raw = i32::from(WAVE_TRI[(self.kick_phase >> 27) as usize]);
-            (raw * env * 10) >> 8
-        } else {
-            0
-        };
+        let kick = self.kick.next_sample(10);
 
         let snare = if self.snare_age < SNARE_SAMPLES {
             let rem = SNARE_SAMPLES - self.snare_age;
@@ -508,10 +495,7 @@ impl CircusAudioSynth {
         let left = ((lead * 140) >> 7) + bass + ((chord * 116) >> 7) + kick + snare + fx_l;
         let right = ((lead * 116) >> 7) + bass + ((chord * 140) >> 7) + kick + snare + fx_r;
 
-        [
-            left.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            right.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-        ]
+        StereoSample::new(left, right).clamp_i16()
     }
 }
 

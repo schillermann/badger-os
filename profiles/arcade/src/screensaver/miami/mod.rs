@@ -2,11 +2,18 @@
 //! Miami Sunset Convertible screensaver: coastal highway parallax, convertible motion,
 //! wind-blown hair dynamics, and rotating ocean & sky background action events.
 
-use badger_abi::AudioSource;
+mod audio;
+mod render;
 
-use crate::miami_audio::{MiamiAudioSynth, MIAMI_PROGRESSION_COUNT};
-use crate::screensaver::{Rng32, VIRTUAL_WIDTH};
-use crate::screensaver_audio::StereoPan;
+use badger_abi::AudioSource;
+use badger_compositor::Framebuffer;
+
+use audio::{MiamiAudioSynth, MIAMI_PROGRESSION_COUNT};
+
+use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
+use super::dsp::StereoPan;
+use super::particles::Rng32;
+use super::ScreensaverScene;
 
 const MIAMI_INITIAL_SEED: u32 = 0x305F_CAFE;
 
@@ -271,7 +278,7 @@ impl SkyAction {
 
 /// Hardware-blind, zero-heap Miami Sunset Convertible screensaver simulation state.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MiamiScene {
+pub(super) struct MiamiScene {
     frame: u32,
     rng: Rng32,
     ocean_action: OceanAction,
@@ -283,7 +290,7 @@ impl MiamiScene {
     /// Code-free primary constructor seeded deterministically from `seed_ms` with immediate
     /// ocean & sky action so the first rendered frames feel alive.
     #[must_use]
-    pub(crate) const fn seeded(seed_ms: u64) -> Self {
+    pub(super) const fn seeded(seed_ms: u64) -> Self {
         Self {
             frame: 0,
             rng: Rng32::new(MIAMI_INITIAL_SEED ^ (seed_ms as u32)),
@@ -303,38 +310,27 @@ impl MiamiScene {
             ),
         }
     }
+}
 
-    /// Current animation frame counter (increments at 20 FPS).
-    #[must_use]
-    pub(crate) const fn frame(&self) -> u32 {
+impl ScreensaverScene for MiamiScene {
+    fn frame(&self) -> u32 {
         self.frame
     }
 
-    /// Current background ocean action event for rendering.
-    #[must_use]
-    pub(crate) const fn ocean_action(&self) -> OceanAction {
-        self.ocean_action
-    }
-
-    /// Current background sky action event for rendering.
-    #[must_use]
-    pub(crate) const fn sky_action(&self) -> SkyAction {
-        self.sky_action
-    }
-
-    /// Advances the Miami convertible cruise & background action director by one frame.
-    pub(crate) fn step(&mut self) {
+    fn step(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         if let Some(pan) = self.ocean_action.step(&mut self.rng) {
             self.audio.trigger_ocean_splash(pan);
         }
         self.sky_action.step(&mut self.rng);
     }
-}
 
-impl AudioSource for MiamiScene {
-    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+    fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
         self.audio.mix_stereo_i16(out);
+    }
+
+    fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        self.draw_scene(canvas);
     }
 }
 
@@ -353,14 +349,14 @@ mod tests {
 
         for _ in 0..600 {
             scene.step();
-            match scene.ocean_action() {
+            match scene.ocean_action {
                 OceanAction::DolphinPod { .. } => saw_dolphins = true,
                 OceanAction::Speedboat { .. }
                 | OceanAction::JetSki { .. }
                 | OceanAction::Sailboat { .. } => saw_other_ocean = true,
                 OceanAction::Calm(_) => {}
             }
-            match scene.sky_action() {
+            match scene.sky_action {
                 SkyAction::Seaplane { .. } => saw_seaplane = true,
                 SkyAction::BirdFlock { .. }
                 | SkyAction::ShootingStar { .. }

@@ -9,13 +9,8 @@
 
 use badger_compositor::{Color, Framebuffer};
 
-use crate::screensaver::VIRTUAL_WIDTH;
-use crate::ukulele_screensaver::{DolphinJump, FloatingNote, IslandEvent, StrumPose, UkuleleScene};
-
-use super::screensaver::{scale_color, PixelCanvas};
-
-/// 16-entry smooth integer wave (`-4..=4`) for palm sway, ocean shimmer, and musical bobbing.
-const WAVE_16: [i32; 16] = [0, 2, 3, 4, 4, 4, 3, 2, 0, -2, -3, -4, -4, -4, -3, -2];
+use super::super::canvas::{scale_color, PixelCanvas, Wave16, VIRTUAL_WIDTH};
+use super::{DolphinJump, FloatingNote, IslandEvent, StrumPose, UkuleleScene};
 
 /// Warm Hawaiian golden-hour sunset sky gradient (`y = 0..92`, ~8 px per band).
 const TROPICAL_SKY: [Color; 12] = [
@@ -59,38 +54,40 @@ const NOTE_COLORS: [Color; 4] = [
     Color::rgb(0xFF, 0xFA, 0xE8), // Pearl cream
 ];
 
-/// Stateless per-frame pixel renderer for [`UkuleleScene`].
-pub(super) struct UkuleleRenderer<'a, 'fb, F: Framebuffer> {
+impl UkuleleScene {
+    pub(super) fn draw_scene<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        UkulelePaint {
+            canvas,
+            frame: self.frame,
+        }
+        .draw(self);
+    }
+}
+
+struct UkulelePaint<'a, 'fb, F: Framebuffer> {
     canvas: &'a mut PixelCanvas<'fb, F>,
     frame: u32,
 }
 
-impl<'a, 'fb, F: Framebuffer> UkuleleRenderer<'a, 'fb, F> {
-    pub(super) const fn new(canvas: &'a mut PixelCanvas<'fb, F>, scene: &UkuleleScene) -> Self {
-        Self {
-            canvas,
-            frame: scene.frame(),
-        }
-    }
-
-    pub(super) fn draw(&mut self, scene: &UkuleleScene) {
+impl<'a, 'fb, F: Framebuffer> UkulelePaint<'a, 'fb, F> {
+    fn draw(&mut self, scene: &UkuleleScene) {
         self.canvas.clear_black();
         self.draw_sunset_sky();
-        self.draw_rainbow(scene.event());
+        self.draw_rainbow(scene.event);
         self.draw_setting_sun();
         self.draw_clouds();
         self.draw_volcano_island();
-        self.draw_tropical_birds(scene.event());
-        self.draw_ocean(scene.event());
-        self.draw_dolphins(scene.dolphins());
+        self.draw_tropical_birds(scene.event);
+        self.draw_ocean(scene.event);
+        self.draw_dolphins(&scene.dolphins);
         self.draw_sandy_beach();
         self.draw_beach_crab();
-        self.draw_tiki_torch(scene.event());
-        self.draw_palm_trees(scene.event());
+        self.draw_tiki_torch(scene.event);
+        self.draw_palm_trees(scene.event);
         self.draw_beach_mat();
         self.draw_ukulele_man(scene.strum_pose());
-        self.draw_floating_notes(scene.notes());
-        self.draw_breeze_petals(scene.event());
+        self.draw_floating_notes(&scene.notes);
+        self.draw_breeze_petals(scene.event);
     }
 
     fn draw_sunset_sky(&mut self) {
@@ -273,7 +270,7 @@ impl<'a, 'fb, F: Framebuffer> UkuleleRenderer<'a, 'fb, F> {
         let dir = if from_left { 1 } else { -1 };
         for (idx, &(ox, oy)) in offsets.iter().enumerate() {
             let bx = lead_x + ox * dir;
-            let by = 36 + oy + WAVE_16[((self.frame / 5) as usize + idx * 3) % 16] / 2;
+            let by = 36 + oy + Wave16::STANDARD.at((self.frame / 5) as usize + idx * 3) / 2;
             let flap = if (idx % 2 == 0) == wing_up { -1 } else { 1 };
             self.canvas.px(bx, by, bird_col);
             self.canvas.px(bx - 1, by + flap, bird_col);
@@ -296,7 +293,7 @@ impl<'a, 'fb, F: Framebuffer> UkuleleRenderer<'a, 'fb, F> {
         for row in 0..18i32 {
             let y = 93 + row * 2;
             let half_w = 18 - (row / 2).min(12) + (row % 3);
-            let sway = WAVE_16[((self.frame / 3) as usize + (row as usize) * 2) % 16] / 2;
+            let sway = Wave16::STANDARD.at((self.frame / 3) as usize + (row as usize) * 2) / 2;
             let col = if row < 6 {
                 Color::rgb(0xFF, 0xE6, 0x84)
             } else if row < 12 {
@@ -322,12 +319,12 @@ impl<'a, 'fb, F: Framebuffer> UkuleleRenderer<'a, 'fb, F> {
         } else {
             0
         };
-        let surf_phase = WAVE_16[((self.frame / 4) as usize) % 16] / 2;
+        let surf_phase = Wave16::STANDARD.at((self.frame / 4) as usize) / 2;
         let foam_y = 128 + (surf_phase / 2);
         let foam_bright = Color::rgb(0xE8, 0xFA, 0xF8);
         let foam_soft = Color::rgb(0x98, 0xD8, 0xD4);
         for x in (0..w).step_by(8) {
-            let local = WAVE_16[((x / 8) as usize + (self.frame / 5) as usize) % 16] / 3;
+            let local = Wave16::STANDARD.at((x / 8) as usize + (self.frame / 5) as usize) / 3;
             self.canvas
                 .rect(x, foam_y + local, 7, 2 + breeze_extra / 2, foam_bright);
             self.canvas.rect(x + 2, foam_y + local + 2, 5, 1, foam_soft);
@@ -617,7 +614,7 @@ impl<'a, 'fb, F: Framebuffer> UkuleleRenderer<'a, 'fb, F> {
             .rect(tx - 2, 104, 7, 1, Color::rgb(0x4E, 0x2C, 0x14));
 
         // Animated flickering flame.
-        let flick = WAVE_16[((self.frame / 2) as usize) % 16] / 2;
+        let flick = Wave16::STANDARD.at((self.frame / 2) as usize) / 2;
         let tall = 6 + (((self.frame / 3) % 3) as i32);
         self.canvas
             .rect(tx - 1, 102 - tall, 5, tall, Color::rgb(0xFF, 0x5E, 0x1E));
@@ -654,7 +651,7 @@ impl<'a, 'fb, F: Framebuffer> UkuleleRenderer<'a, 'fb, F> {
         } else {
             1
         };
-        let sway = (WAVE_16[((self.frame / 5) as usize) % 16] * sway_mult) / 2;
+        let sway = (Wave16::STANDARD.at((self.frame / 5) as usize) * sway_mult) / 2;
 
         // Left curving palm tree framing the beach.
         self.draw_palm(18, 166, 1, sway);
@@ -763,11 +760,11 @@ impl<'a, 'fb, F: Framebuffer> UkuleleRenderer<'a, 'fb, F> {
 
     fn draw_ukulele_man(&mut self, pose: StrumPose) {
         // Rhythmic gentle sway & happy belly bounce in sync with the island strum.
-        let sway_x = WAVE_16[((self.frame / 6) as usize) % 16] / 3;
+        let sway_x = Wave16::STANDARD.at((self.frame / 6) as usize) / 3;
         let bounce_y: i32 = match pose {
             StrumPose::DownStrum => 1,
             StrumPose::UpStrum => -1,
-            StrumPose::JoyfulSing => WAVE_16[((self.frame / 4) as usize) % 16] / 4,
+            StrumPose::JoyfulSing => Wave16::STANDARD.at((self.frame / 4) as usize) / 4,
             StrumPose::SwayRest => 0,
         };
 
@@ -1113,7 +1110,8 @@ impl<'a, 'fb, F: Framebuffer> UkuleleRenderer<'a, 'fb, F> {
             if !note.is_active() {
                 continue;
             }
-            let sway = WAVE_16[((self.frame / 4) as usize + usize::from(note.age / 3)) % 16] / 2;
+            let sway =
+                Wave16::STANDARD.at((self.frame / 4) as usize + usize::from(note.age / 3)) / 2;
             let nx = i32::from(note.x) + sway;
             let ny = i32::from(note.y);
 
@@ -1151,7 +1149,8 @@ impl<'a, 'fb, F: Framebuffer> UkuleleRenderer<'a, 'fb, F> {
         ];
         for i in 0..8i32 {
             let px = (i * 43 + i32::from(age) * 3) % (VIRTUAL_WIDTH as i32);
-            let py = 104 + (i * 11) % 58 + WAVE_16[((self.frame / 3) as usize + i as usize) % 16];
+            let py =
+                104 + (i * 11) % 58 + Wave16::STANDARD.at((self.frame / 3) as usize + i as usize);
             let col = petal_colors[(i as usize) % petal_colors.len()];
             self.canvas.rect(px, py, 2, 1, col);
         }

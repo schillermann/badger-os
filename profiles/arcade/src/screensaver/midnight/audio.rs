@@ -4,11 +4,11 @@
 
 use badger_abi::{AudioSource, AUDIO_SAMPLE_RATE_HZ};
 
-use crate::screensaver::Rng32;
-use crate::screensaver_audio::{freq_to_inc, StereoPan, WAVE_TRI};
+use super::super::dsp::{freq_to_inc, StereoPan, StereoSample, WAVE_TRI};
+use super::super::particles::Rng32;
 
 /// Number of rotating New York midnight lounge jazz progressions.
-pub(crate) const MIDNIGHT_PROGRESSION_COUNT: usize = 3;
+pub(super) const MIDNIGHT_PROGRESSION_COUNT: usize = 3;
 
 /// Number of chords per jazz progression (4 bars).
 const CHORDS_PER_PROGRESSION: usize = 4;
@@ -509,10 +509,7 @@ impl MidnightAudioSynth {
             }
         }
 
-        [
-            left.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-            right.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
-        ]
+        StereoSample::new(left, right).clamp_i16()
     }
 }
 

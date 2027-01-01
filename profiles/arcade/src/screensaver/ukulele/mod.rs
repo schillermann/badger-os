@@ -5,11 +5,18 @@
 //! gliding seabirds, glowing tiki sparks, warm ocean breeze), and live 4-string nylon ukulele
 //! stereo audio.
 
-use badger_abi::AudioSource;
+mod audio;
+mod render;
 
-use crate::screensaver::{Rng32, VIRTUAL_WIDTH};
-use crate::screensaver_audio::StereoPan;
-use crate::ukulele_audio::{IslandFxKind, UkuleleAudioSynth};
+use badger_abi::AudioSource;
+use badger_compositor::Framebuffer;
+
+use audio::{IslandFxKind, UkuleleAudioSynth};
+
+use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
+use super::dsp::StereoPan;
+use super::particles::Rng32;
+use super::ScreensaverScene;
 
 const UKULELE_INITIAL_SEED: u32 = 0xA10F_4BCE;
 
@@ -269,7 +276,7 @@ impl DolphinJump {
 
 /// Hardware-blind, zero-heap Hawaiian Ukulele Beach screensaver simulation state.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct UkuleleScene {
+pub(super) struct UkuleleScene {
     frame: u32,
     rng: Rng32,
     event: IslandEvent,
@@ -281,7 +288,7 @@ pub(crate) struct UkuleleScene {
 impl UkuleleScene {
     /// Code-free primary constructor seeded deterministically from `seed_ms`.
     #[must_use]
-    pub(crate) const fn seeded(seed_ms: u64) -> Self {
+    pub(super) const fn seeded(seed_ms: u64) -> Self {
         Self {
             frame: 0,
             rng: Rng32::new(UKULELE_INITIAL_SEED ^ (seed_ms as u32)),
@@ -303,33 +310,9 @@ impl UkuleleScene {
         }
     }
 
-    /// Current animation frame counter (increments at 20 FPS).
-    #[must_use]
-    pub(crate) const fn frame(&self) -> u32 {
-        self.frame
-    }
-
-    /// Active tropical island background event for rendering.
-    #[must_use]
-    pub(crate) const fn event(&self) -> IslandEvent {
-        self.event
-    }
-
-    /// Floating musical note particles drifting upward from the ukulele.
-    #[must_use]
-    pub(crate) const fn notes(&self) -> &[FloatingNote; MAX_FLOATING_NOTES] {
-        &self.notes
-    }
-
-    /// Playful dolphins leaping out of the background Pacific lagoon.
-    #[must_use]
-    pub(crate) const fn dolphins(&self) -> &[DolphinJump; MAX_DOLPHINS] {
-        &self.dolphins
-    }
-
     /// Current strumming & singing pose synchronized to the Hawaiian island strum groove.
     #[must_use]
-    pub(crate) const fn strum_pose(&self) -> StrumPose {
+    const fn strum_pose(&self) -> StrumPose {
         // Every 4th bar, close eyes happily while singing along during the warm chorus swell.
         let bar = self.frame / 48;
         if bar % 4 == 3 && (self.frame % 48) >= 16 && (self.frame % 48) < 36 {
@@ -342,9 +325,14 @@ impl UkuleleScene {
             _ => StrumPose::SwayRest,
         }
     }
+}
 
-    /// Advances the ukulele beach scene, floating notes, leaping dolphins, and island event director.
-    pub(crate) fn step(&mut self) {
+impl ScreensaverScene for UkuleleScene {
+    fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    fn step(&mut self) {
         self.frame = self.frame.wrapping_add(1);
         for note in &mut self.notes {
             note.step(&mut self.rng);
@@ -359,11 +347,13 @@ impl UkuleleScene {
             self.audio.trigger_island_fx(fx, pan);
         }
     }
-}
 
-impl AudioSource for UkuleleScene {
-    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+    fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
         self.audio.mix_stereo_i16(out);
+    }
+
+    fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        self.draw_scene(canvas);
     }
 }
 
@@ -388,7 +378,7 @@ mod tests {
 
         for _ in 0..900 {
             scene.step();
-            match scene.event() {
+            match scene.event {
                 IslandEvent::RainbowShimmer { .. } => saw_rainbow = true,
                 IslandEvent::TropicalBirds { .. } => saw_birds = true,
                 IslandEvent::TikiSparks { .. } => saw_sparks = true,
@@ -400,13 +390,13 @@ mod tests {
                 StrumPose::JoyfulSing => saw_sing = true,
                 StrumPose::SwayRest => {}
             }
-            if scene.notes().iter().any(FloatingNote::is_active) {
+            if scene.notes.iter().any(FloatingNote::is_active) {
                 saw_note = true;
             }
-            if scene.dolphins()[0].is_active() {
+            if scene.dolphins[0].is_active() {
                 saw_dolphin_right = true;
             }
-            if scene.dolphins()[1].is_active() {
+            if scene.dolphins[1].is_active() {
                 saw_dolphin_left = true;
             }
         }

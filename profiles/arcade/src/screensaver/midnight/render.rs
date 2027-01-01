@@ -8,16 +8,11 @@
 
 use badger_compositor::{Color, Framebuffer};
 
-use crate::midnight_audio::EmergencyVehicle;
-use crate::midnight_screensaver::{
+use super::super::canvas::{scale_color, PixelCanvas, SkyBands, Wave16, VIRTUAL_WIDTH};
+use super::audio::EmergencyVehicle;
+use super::{
     EmergencyPass, MidnightScene, ParapetGorilla, SkyscraperGorilla, SkyscraperGorillaPose,
 };
-use crate::screensaver::VIRTUAL_WIDTH;
-
-use super::screensaver::{scale_color, PixelCanvas};
-
-/// 16-entry smooth integer wave (`-4..=4`) for searchlight sweeps, jazz sway, and shimmer.
-const WAVE_16: [i32; 16] = [0, 2, 3, 4, 4, 4, 3, 2, 0, -2, -3, -4, -4, -4, -3, -2];
 
 /// Midnight Manhattan sky gradient (`y = 0..96`, 8 px per band).
 const NYC_SKY_BANDS: [Color; 12] = [
@@ -338,7 +333,7 @@ struct PartyGuest {
 
 impl PartyGuest {
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>, frame: u32) {
-        let sway = WAVE_16[((frame / 7 + self.phase) as usize) % 16] / 3;
+        let sway = Wave16::STANDARD.at((frame / 7 + self.phase) as usize) / 3;
         let toasting = ((frame / 14 + self.phase) % 5) == 0;
         let cx = self.x + sway;
         let fy = self.feet_y;
@@ -533,7 +528,7 @@ struct DancingCouple {
 impl DancingCouple {
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>, frame: u32) {
         let t = frame + self.phase * 13;
-        let glide = WAVE_16[((t / 6) as usize) % 16] * 2;
+        let glide = Wave16::STANDARD.at((t / 6) as usize) * 2;
         let beat = (t / 5) % 4;
         let bob = match beat {
             1 | 3 => -1,
@@ -578,7 +573,7 @@ impl DancingCouple {
         canvas.rect(px - 3, p_head_y + 5, 6, 6, self.partner_gown);
         let flare = if twirling { 2 } else { 0 };
         let skirt_shift = if twirling {
-            WAVE_16[((t / 2) as usize) % 16] / 2
+            Wave16::STANDARD.at((t / 2) as usize) / 2
         } else {
             step
         };
@@ -669,24 +664,29 @@ const DANCING_COUPLES: [DancingCouple; 3] = [
     },
 ];
 
-/// Stateless retro pixel-art renderer for the New York High-Society Midnight Party scene.
-pub(super) struct MidnightRenderer<'a, 'b, F: Framebuffer> {
+impl MidnightScene {
+    pub(super) fn draw_scene<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        MidnightPaint {
+            canvas,
+            scene: self,
+        }
+        .draw();
+    }
+}
+
+struct MidnightPaint<'a, 'b, F: Framebuffer> {
     canvas: &'a mut PixelCanvas<'b, F>,
     scene: &'a MidnightScene,
 }
 
-impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
-    pub(super) const fn new(canvas: &'a mut PixelCanvas<'b, F>, scene: &'a MidnightScene) -> Self {
-        Self { canvas, scene }
-    }
-
+impl<'a, 'b, F: Framebuffer> MidnightPaint<'a, 'b, F> {
     #[inline]
     const fn frame(&self) -> u32 {
-        self.scene.frame()
+        self.scene.frame
     }
 
     /// Renders the complete 3D New York penthouse rooftop Midnight Party frame.
-    pub(super) fn draw(&mut self) {
+    fn draw(&mut self) {
         self.canvas.clear_black();
         self.draw_sky_and_moon();
         self.draw_searchlights();
@@ -720,10 +720,7 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
     }
 
     fn draw_sky_and_moon(&mut self) {
-        for (i, &color) in NYC_SKY_BANDS.iter().enumerate() {
-            self.canvas
-                .rect(0, (i as i32) * 8, VIRTUAL_WIDTH as i32, 8, color);
-        }
+        SkyBands::new(0, 8, &NYC_SKY_BANDS).draw(self.canvas);
 
         // Twinkling midnight stars.
         let frame = self.frame();
@@ -761,8 +758,8 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
 
     fn draw_searchlights(&mut self) {
         let frame = self.frame();
-        let sway_a = WAVE_16[((frame / 6) as usize) % 16] * 7;
-        let sway_b = WAVE_16[((frame / 7 + 6) as usize) % 16] * 8;
+        let sway_a = Wave16::STANDARD.at((frame / 6) as usize) * 7;
+        let sway_b = Wave16::STANDARD.at((frame / 7 + 6) as usize) * 8;
         self.draw_searchlight_beam(88, 66, 88 + sway_a, 0, Color::rgb(0x4E, 0x46, 0x62));
         self.draw_searchlight_beam(236, 66, 236 + sway_b, 0, Color::rgb(0x44, 0x48, 0x66));
     }
@@ -785,7 +782,7 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
         if !(0..VIRTUAL_WIDTH as i32).contains(&hx) {
             return;
         }
-        let hy = 24 + (WAVE_16[((frame / 8) as usize) % 16] / 3);
+        let hy = 24 + (Wave16::STANDARD.at((frame / 8) as usize) / 3);
         let body = Color::rgb(0x28, 0x2C, 0x44);
         self.canvas.rect(hx, hy, 6, 2, body);
         self.canvas.rect(hx - 4, hy, 4, 1, body);
@@ -1137,7 +1134,7 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
 
         // Swaying jazz saxophonist in black tuxedo & fedora.
         let frame = self.frame();
-        let sway = WAVE_16[((frame / 5) as usize) % 16] / 2;
+        let sway = Wave16::STANDARD.at((frame / 5) as usize) / 2;
         let sx = jx - 2 + sway;
         let sy = jy - 8;
         self.canvas
@@ -1423,8 +1420,9 @@ impl<'a, 'b, F: Framebuffer> MidnightRenderer<'a, 'b, F> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::canvas::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
+    use super::super::super::ScreensaverScene;
     use super::*;
-    use crate::screensaver::{VIRTUAL_HEIGHT, VIRTUAL_WIDTH};
 
     struct TestFb {
         pixels: [Color; (VIRTUAL_WIDTH * VIRTUAL_HEIGHT) as usize],
@@ -1468,7 +1466,7 @@ mod tests {
         let mut fb_a = TestFb::new();
         {
             let mut canvas = PixelCanvas::new(&mut fb_a);
-            MidnightRenderer::new(&mut canvas, &scene).draw();
+            scene.draw_scene(&mut canvas);
         }
 
         // Advance several frames so dancing couples glide & step across the marble floor.
@@ -1478,7 +1476,7 @@ mod tests {
         let mut fb_b = TestFb::new();
         {
             let mut canvas = PixelCanvas::new(&mut fb_b);
-            MidnightRenderer::new(&mut canvas, &scene).draw();
+            scene.draw_scene(&mut canvas);
         }
 
         // Verify pixels in the left-center dance floor region changed due to dancing couples.
@@ -1511,7 +1509,7 @@ mod tests {
         let mut fb_parapet = TestFb::new();
         {
             let mut canvas = PixelCanvas::new(&mut fb_parapet);
-            MidnightRenderer::new(&mut canvas, &scene).draw();
+            scene.draw_scene(&mut canvas);
         }
 
         // Colossal gorilla nose pixels must appear right above the balustrade (y=76..96) while the
@@ -1555,7 +1553,7 @@ mod tests {
         let mut fb_peek = TestFb::new();
         {
             let mut canvas = PixelCanvas::new(&mut fb_peek);
-            MidnightRenderer::new(&mut canvas, &scene).draw();
+            scene.draw_scene(&mut canvas);
         }
         let mut nose_pixels = 0u32;
         for y in 34..48 {

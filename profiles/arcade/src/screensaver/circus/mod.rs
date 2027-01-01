@@ -7,11 +7,18 @@
 //! - Sweeping golden circus spotlights, overhead trapeze swing, fluttering confetti cannons, and
 //!   live calliope / brass band / crowd applause stereo audio.
 
-use badger_abi::AudioSource;
+mod audio;
+mod render;
 
-use crate::circus_audio::{CircusAudioSynth, CircusFxKind, CIRCUS_SONG_COUNT};
-use crate::screensaver::{Rng32, VIRTUAL_WIDTH};
-use crate::screensaver_audio::StereoPan;
+use badger_abi::AudioSource;
+use badger_compositor::Framebuffer;
+
+use audio::{CircusAudioSynth, CircusFxKind, CIRCUS_SONG_COUNT};
+
+use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
+use super::dsp::StereoPan;
+use super::particles::Rng32;
+use super::ScreensaverScene;
 
 const CIRCUS_INITIAL_SEED: u32 = 0xB167_0C12;
 
@@ -306,7 +313,7 @@ impl ConfettiPiece {
 
 /// Hardware-blind, zero-heap Big-Top Circus screensaver simulation state.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct CircusScene {
+pub(super) struct CircusScene {
     frame: u32,
     rng: Rng32,
     act: CircusAct,
@@ -320,7 +327,7 @@ pub(crate) struct CircusScene {
 impl CircusScene {
     /// Creates a deterministically seeded Big-Top Circus scene.
     #[must_use]
-    pub(crate) fn seeded(seed_ms: u64) -> Self {
+    pub(super) fn seeded(seed_ms: u64) -> Self {
         let seed = CIRCUS_INITIAL_SEED ^ (seed_ms as u32);
         let mut rng = Rng32::new(seed);
         let song_idx = ((seed_ms / 1_000) as usize) % CIRCUS_SONG_COUNT;
@@ -352,39 +359,38 @@ impl CircusScene {
         scene
     }
 
-    #[must_use]
-    pub(crate) const fn frame(&self) -> u32 {
-        self.frame
-    }
-
-    #[must_use]
-    pub(crate) const fn act(&self) -> CircusAct {
-        self.act
-    }
-
     /// Current spectator enthusiasm level (`0..=100`); high values trigger standing jumps & rapid claps.
     #[must_use]
-    pub(crate) const fn crowd_excitement(&self) -> u8 {
+    const fn crowd_excitement(&self) -> u8 {
         self.crowd_excitement
     }
 
     /// Returns `true` when the grandstand audience is performing a sweeping La-Ola wave.
     #[must_use]
-    pub(crate) const fn is_wave_active(&self) -> bool {
+    const fn is_wave_active(&self) -> bool {
         self.wave_active_frames > 0
     }
 
-    #[must_use]
-    pub(crate) const fn cheers(&self) -> &[CheerBurst; MAX_CHEER_BURSTS] {
-        &self.cheers
+    fn launch_confetti_burst(&mut self) {
+        let mut spawned = 0usize;
+        for (idx, piece) in self.confetti.iter_mut().enumerate() {
+            if !piece.active {
+                piece.launch(idx % 2 == 0, &mut self.rng);
+                spawned += 1;
+                if spawned >= 10 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+impl ScreensaverScene for CircusScene {
+    fn frame(&self) -> u32 {
+        self.frame
     }
 
-    #[must_use]
-    pub(crate) const fn confetti(&self) -> &[ConfettiPiece; MAX_CONFETTI] {
-        &self.confetti
-    }
-
-    pub(crate) fn step(&mut self) {
+    fn step(&mut self) {
         self.frame = self.frame.wrapping_add(1);
 
         let (fx, surge) = self.act.step(&mut self.rng);
@@ -416,23 +422,12 @@ impl CircusScene {
         }
     }
 
-    fn launch_confetti_burst(&mut self) {
-        let mut spawned = 0usize;
-        for (idx, piece) in self.confetti.iter_mut().enumerate() {
-            if !piece.active {
-                piece.launch(idx % 2 == 0, &mut self.rng);
-                spawned += 1;
-                if spawned >= 10 {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-impl AudioSource for CircusScene {
-    fn mix_stereo_i16(&mut self, out: &mut [[i16; 2]]) {
+    fn mix_audio(&mut self, out: &mut [[i16; 2]]) {
         self.audio.mix_stereo_i16(out);
+    }
+
+    fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
+        self.draw_scene(canvas);
     }
 }
 
@@ -451,13 +446,13 @@ mod tests {
         let mut saw_wave = false;
 
         for _ in 0..600 {
-            match scene.act() {
+            match scene.act {
                 CircusAct::JugglingClown { .. } => saw_clown = true,
                 CircusAct::FlamingHoopLeap { .. } => saw_hoop = true,
                 CircusAct::UnicycleBalance { .. } => saw_unicycle = true,
                 CircusAct::GrandFinale { .. } => saw_finale = true,
             }
-            if scene.cheers().iter().any(CheerBurst::is_active) {
+            if scene.cheers.iter().any(CheerBurst::is_active) {
                 saw_cheer_burst = true;
             }
             if scene.is_wave_active() {
