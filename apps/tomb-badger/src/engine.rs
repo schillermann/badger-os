@@ -11,7 +11,7 @@ use crate::chamber::{
     ChamberId, ChamberSpec, CELL_PIT, CELL_WALL, MAX_GUARDIANS, MAX_LEVERS, MAX_RELICS, STEP_Y_Q8,
 };
 use crate::math::{cos_q8, sin_q8};
-use crate::render::{rebuild_scene, SceneCache};
+use crate::scene_cache::SceneCache;
 use crate::sound::{TombBadgerSynth, TombSfx};
 
 /// Fixed simulation tick interval (`33 ms` ≈ 30 FPS — classic Tomb Raider 1 cadence).
@@ -338,9 +338,7 @@ impl TombBadgerSession {
 
     /// Rebuilds the cached projected 3D triangle list for the current frame.
     pub fn rebuild_scene_cache(&mut self) {
-        let mut next = SceneCache::empty();
-        rebuild_scene(self, &mut next);
-        self.scene = next;
+        self.scene = SceneCache::rebuild_from(self);
     }
 
     #[inline]

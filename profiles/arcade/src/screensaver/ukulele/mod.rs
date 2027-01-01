@@ -6,12 +6,13 @@
 //! stereo audio.
 
 mod audio;
-mod render;
+mod stage;
 
 use badger_abi::AudioSource;
 use badger_compositor::Framebuffer;
 
 use audio::{IslandFxKind, UkuleleAudioSynth};
+use stage::UkuleleStage;
 
 use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
 use super::dsp::StereoPan;
@@ -353,7 +354,7 @@ impl ScreensaverScene for UkuleleScene {
     }
 
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        self.draw_scene(canvas);
+        UkuleleStage::new(self).draw(canvas);
     }
 }
 

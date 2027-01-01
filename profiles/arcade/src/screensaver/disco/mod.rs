@@ -2,12 +2,13 @@
 //! New Year's Eve fireworks screensaver scene.
 
 mod audio;
-mod render;
+mod stage;
 
 use badger_abi::AudioSource;
 use badger_compositor::Framebuffer;
 
 use audio::{DiscoAudioSynth, DISCO_TRACK_COUNT};
+use stage::DiscoStage;
 
 use super::canvas::{PixelCanvas, FP_SHIFT, VIRTUAL_WIDTH};
 use super::dsp::StereoPan;
@@ -222,6 +223,6 @@ impl ScreensaverScene for DiscoScene {
     }
 
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        self.draw_scene(canvas);
+        DiscoStage::new(self).draw(canvas);
     }
 }

@@ -3,12 +3,13 @@
 //! wind-blown hair dynamics, and rotating ocean & sky background action events.
 
 mod audio;
-mod render;
+mod stage;
 
 use badger_abi::AudioSource;
 use badger_compositor::Framebuffer;
 
 use audio::{MiamiAudioSynth, MIAMI_PROGRESSION_COUNT};
+use stage::MiamiStage;
 
 use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
 use super::dsp::StereoPan;
@@ -330,7 +331,7 @@ impl ScreensaverScene for MiamiScene {
     }
 
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        self.draw_scene(canvas);
+        MiamiStage::new(self).draw(canvas);
     }
 }
 

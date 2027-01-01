@@ -15,7 +15,7 @@ use crate::engine::{
 };
 use crate::gamepad_sketch::{GAMEPAD_SURFACE_HEIGHT, GAMEPAD_SURFACE_ID, GAMEPAD_SURFACE_WIDTH};
 use crate::maze::{SURFACE_HEIGHT, SURFACE_WIDTH};
-use crate::render::BADGER_MAZE_SURFACE_ID;
+use crate::surface::BADGER_MAZE_SURFACE_ID;
 
 const EN_HINTS: &[KeyHint] = &[
     KeyHint::new("Arrows / WASD", "Move"),

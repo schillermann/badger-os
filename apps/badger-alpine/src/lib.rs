@@ -20,8 +20,8 @@
 pub mod course;
 pub mod engine;
 pub mod math;
-pub mod render;
 pub mod sound;
+mod surface;
 
 pub use course::{
     CourseId, CourseObject, ObjectKind, DRAW_DISTANCE_M, MAX_OBJECTS, OUTER_WALL_Q8,
@@ -29,8 +29,8 @@ pub use course::{
 };
 pub use engine::{BadgerAlpineSession, GamePhase, STEP_INTERVAL_MS};
 pub use math::{cos_q8, sin_q8, SURFACE_HEIGHT, SURFACE_WIDTH};
-pub use render::BADGER_ALPINE_SURFACE_ID;
 pub use sound::{AlpineSfx, BadgerAlpineSynth, SoundToggle};
+pub use surface::BADGER_ALPINE_SURFACE_ID;
 
 #[cfg(test)]
 mod tests {

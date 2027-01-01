@@ -17,8 +17,8 @@
 pub mod engine;
 pub mod entity;
 pub mod level;
-pub mod render;
 pub mod sound;
+mod surface;
 pub mod world_map;
 
 pub use engine::{
@@ -33,8 +33,8 @@ pub use level::{
     EnemySpawn, EnemySpawnKind, PlatformSpawn, StageId, StageMap, StageTheme, Tile, LEVEL_COLS,
     LEVEL_ROWS, MAX_PLATFORMS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE,
 };
-pub use render::SUPER_BADGER_SURFACE_ID;
 pub use sound::{MusicTrack, SoundToggle, SuperBadgerSfx, SuperBadgerSynth};
+pub use surface::SUPER_BADGER_SURFACE_ID;
 pub use world_map::{
     MapDir, MapEdge, MapNode, WorldMapState, MAP_EDGES, MAP_NODES, MAP_NODE_COUNT, MAP_WALK_TICKS,
 };

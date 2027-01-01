@@ -10,12 +10,13 @@
 //! - Live fairground street-organ & stereo Kirmes FX via [`KirmesAudioSynth`].
 
 mod audio;
-mod render;
+mod stage;
 
 use badger_abi::AudioSource;
 use badger_compositor::Framebuffer;
 
 use audio::{KirmesAudioSynth, KirmesFxKind, KIRMES_TRACK_COUNT};
+use stage::KirmesStage;
 
 use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
 use super::dsp::StereoPan;
@@ -338,7 +339,7 @@ impl ScreensaverScene for KirmesScene {
     }
 
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        self.draw_scene(canvas);
+        KirmesStage::new(self).draw(canvas);
     }
 }
 

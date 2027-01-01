@@ -21,21 +21,23 @@
 
 pub mod engine;
 pub mod math;
-pub mod render;
 pub mod sound;
+mod sprites;
 pub mod stage;
+mod surface;
+mod viewport;
 
 pub use engine::{
     BadgerSunsetSession, ControllerKind, DriverState, GamePhase, MAX_PLAYERS, STEP_INTERVAL_MS,
 };
 pub use math::{cos_q8, sin_q8, SURFACE_HEIGHT, SURFACE_WIDTH};
-pub use render::BADGER_SUNSET_SURFACE_ID;
 pub use sound::{BadgerSunsetSynth, RadioStation, SoundToggle, SunsetSfx};
 pub use stage::{
     BiomeKind, BiomePalette, CarKind, PropKind, RoadProp, StageNode, TrafficCar, DRAW_DISTANCE_M,
     FORK_ZONE_M, MAX_PROPS, MAX_TRAFFIC, OUTER_SHOULDER_Q8, ROAD_HALF_WIDTH_Q8, STAGE_LENGTH_M,
     TOTAL_TIERS,
 };
+pub use surface::BADGER_SUNSET_SURFACE_ID;
 
 #[cfg(test)]
 mod tests {

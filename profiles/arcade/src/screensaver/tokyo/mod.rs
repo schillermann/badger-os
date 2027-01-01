@@ -8,12 +8,13 @@
 //! - Live Lo-Fi Rhodes & stereo rainfall audio via [`TokyoAudioSynth`].
 
 mod audio;
-mod render;
+mod stage;
 
 use badger_abi::AudioSource;
 use badger_compositor::Framebuffer;
 
 use audio::{TokyoAudioSynth, TokyoFxKind, TOKYO_TRACK_COUNT};
+use stage::TokyoStage;
 
 use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
 use super::dsp::StereoPan;
@@ -318,7 +319,7 @@ impl ScreensaverScene for TokyoScene {
     }
 
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        self.draw_scene(canvas);
+        TokyoStage::new(self).draw(canvas);
     }
 }
 

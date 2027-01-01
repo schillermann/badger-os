@@ -15,16 +15,16 @@
 
 mod cave;
 mod engine;
-mod render;
 mod sound;
+mod surface;
 
 pub use cave::{
     load_cave, BadgerState, CaveBug, CaveGrid, Direction, LoadedCave, Tile, CAVE_COLS, CAVE_COUNT,
     CAVE_ROWS, MAX_BUGS, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE,
 };
 pub use engine::{cave_step_interval_ms, BadgerDigSession, GamePhase, STEP_INTERVAL_MS};
-pub use render::BADGER_DIG_SURFACE_ID;
 pub use sound::{BadgerDigSynth, SoundEffect, SoundToggle};
+pub use surface::BADGER_DIG_SURFACE_ID;
 
 #[cfg(test)]
 mod tests {

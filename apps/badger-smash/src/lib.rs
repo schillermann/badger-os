@@ -16,8 +16,8 @@
 
 mod court;
 mod engine;
-mod render;
 mod sound;
+mod surface;
 
 pub use court::{
     clamp_player_fp, fp_to_px, goal_zone_for_y, px_to_fp, CourtZone, COURT_BOTTOM, COURT_CENTER_Y,
@@ -26,8 +26,8 @@ pub use court::{
     PLAYER_RADIUS_PX, SURFACE_HEIGHT, SURFACE_WIDTH,
 };
 pub use engine::{BadgerSmashSession, GamePhase, STEP_INTERVAL_MS, TRAIL_LEN, WINNING_SCORE};
-pub use render::BADGER_SMASH_SURFACE_ID;
 pub use sound::{BadgerSmashSynth, SoundEffect, SoundToggle};
+pub use surface::BADGER_SMASH_SURFACE_ID;
 
 #[cfg(test)]
 mod tests {

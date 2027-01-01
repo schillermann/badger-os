@@ -15,11 +15,13 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod camera;
 pub mod chamber;
 pub mod engine;
 pub mod math;
-pub mod render;
+mod scene_cache;
 pub mod sound;
+mod surface;
 
 pub use chamber::{
     ChamberId, ChamberPalette, ChamberSpec, GuardianSpawn, CELL_PIT, CELL_WALL, GRID_D, GRID_W,
@@ -27,8 +29,9 @@ pub use chamber::{
 };
 pub use engine::{GamePhase, TombBadgerSession, STEP_INTERVAL_MS};
 pub use math::{cos_q8, sin_q8, Vec3, Q8_ONE, SURFACE_HEIGHT, SURFACE_WIDTH};
-pub use render::{SceneCache, ScreenTri, MAX_SCENE_TRIS, TOMB_BADGER_SURFACE_ID};
+pub use scene_cache::{SceneCache, ScreenTri, MAX_SCENE_TRIS};
 pub use sound::{SoundToggle, TombBadgerSynth, TombSfx};
+pub use surface::TOMB_BADGER_SURFACE_ID;
 
 #[cfg(test)]
 mod tests {

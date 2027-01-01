@@ -8,12 +8,13 @@
 //!   live calliope / brass band / crowd applause stereo audio.
 
 mod audio;
-mod render;
+mod stage;
 
 use badger_abi::AudioSource;
 use badger_compositor::Framebuffer;
 
 use audio::{CircusAudioSynth, CircusFxKind, CIRCUS_SONG_COUNT};
+use stage::CircusStage;
 
 use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
 use super::dsp::StereoPan;
@@ -427,7 +428,7 @@ impl ScreensaverScene for CircusScene {
     }
 
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        self.draw_scene(canvas);
+        CircusStage::new(self).draw(canvas);
     }
 }
 

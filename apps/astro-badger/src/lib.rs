@@ -17,8 +17,8 @@
 mod engine;
 mod entity;
 mod math;
-mod render;
 mod sound;
+mod surface;
 
 pub use engine::{AstroBadgerSession, GamePhase, DEFAULT_SEED, STEP_INTERVAL_MS};
 pub use entity::{
@@ -26,8 +26,8 @@ pub use entity::{
     MAX_BULLETS, MAX_PLAYERS, MAX_SPARKS,
 };
 pub use math::{cos_fp, heading_vec, sin_fp, SURFACE_HEIGHT, SURFACE_WIDTH};
-pub use render::ASTRO_BADGER_SURFACE_ID;
 pub use sound::{AstroBadgerSynth, SoundEffect, SoundToggle};
+pub use surface::ASTRO_BADGER_SURFACE_ID;
 
 #[cfg(test)]
 mod tests {

@@ -5,12 +5,13 @@
 //! jazz + siren audio.
 
 mod audio;
-mod render;
+mod stage;
 
 use badger_abi::AudioSource;
 use badger_compositor::Framebuffer;
 
 use audio::{EmergencyVehicle, MidnightAudioSynth, StreetDirection, MIDNIGHT_PROGRESSION_COUNT};
+use stage::MidnightStage;
 
 use super::canvas::{PixelCanvas, VIRTUAL_WIDTH};
 use super::particles::Rng32;
@@ -349,7 +350,7 @@ impl ScreensaverScene for MidnightScene {
     }
 
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        self.draw_scene(canvas);
+        MidnightStage::new(self).draw(canvas);
     }
 }
 

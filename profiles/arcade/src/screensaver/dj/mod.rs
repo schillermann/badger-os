@@ -3,12 +3,13 @@
 //! (lasers, CO2 cryo jets, confetti bursts, sky searchlights), and live multi-track party audio.
 
 mod audio;
-mod render;
+mod stage;
 
 use badger_abi::AudioSource;
 use badger_compositor::Framebuffer;
 
 use audio::{DjAudioSynth, StageFxKind, DJ_TRACK_COUNT};
+use stage::DjStage;
 
 use super::canvas::PixelCanvas;
 use super::dsp::StereoPan;
@@ -192,7 +193,7 @@ impl ScreensaverScene for DjScene {
     }
 
     fn draw<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>) {
-        self.draw_scene(canvas);
+        DjStage::new(self).draw(canvas);
     }
 }
 

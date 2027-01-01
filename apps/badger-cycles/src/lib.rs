@@ -7,7 +7,7 @@
 //!   simultaneous head-on collision detection, and smart ray-lookahead AI bots for unconnected slots.
 //! - Original 3-voice integer synthwave synthesizer (`BadgerCyclesSynth`) implementing
 //!   [`badger_abi::AudioSource`] (`48 kHz` stereo PCM, zero-float).
-//! - Zero-framebuffer-RAM procedural [`badger_compositor::MediaSurfaceSource`] renderer +
+//! - Zero-framebuffer-RAM procedural [`badger_compositor::MediaSurfaceSource`] surface +
 //!   declarative [`badger_compositor::GameHud`] sidebar & banners (`EN`/`DE`).
 
 #![no_std]
@@ -16,8 +16,8 @@
 mod ai;
 mod arena;
 mod engine;
-mod render;
 mod sound;
+mod surface;
 
 pub use ai::{choose_action, ray_distance, AiDecision};
 pub use arena::{
@@ -26,8 +26,8 @@ pub use arena::{
     SURFACE_WIDTH,
 };
 pub use engine::{BadgerCyclesSession, GamePhase, STEP_INTERVAL_MS, TARGET_WINS};
-pub use render::BADGER_CYCLES_SURFACE_ID;
 pub use sound::{BadgerCyclesSynth, SoundEffect, SoundToggle};
+pub use surface::BADGER_CYCLES_SURFACE_ID;
 
 #[cfg(test)]
 mod tests {

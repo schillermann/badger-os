@@ -15,8 +15,8 @@
 mod board;
 mod engine;
 mod piece;
-mod render;
 mod sound;
+mod surface;
 
 pub use board::{
     Cell, Playfield, SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE, WALL_KICKS, WELL_COLS,
@@ -29,8 +29,8 @@ pub use engine::{
 pub use piece::{
     ActivePiece, BagRandomizer, CellOffset, PieceKind, Rotation, TilePalette, PIECE_KIND_COUNT,
 };
-pub use render::BADGER_FALL_SURFACE_ID;
 pub use sound::{BadgerFallSynth, SoundEffect, SoundToggle};
+pub use surface::BADGER_FALL_SURFACE_ID;
 
 #[cfg(test)]
 mod tests {

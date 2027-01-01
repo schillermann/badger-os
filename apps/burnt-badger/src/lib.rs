@@ -19,9 +19,9 @@
 mod engine;
 mod levels;
 mod model;
-mod render;
 mod sound;
 mod sprites;
+mod surface;
 
 pub use engine::{
     BurntBadgerSession, Chef, PlayerSlot, FIRE_FULL, FP_ONE, FP_SHIFT, PROGRESS_DONE,
@@ -36,8 +36,8 @@ pub use model::{
     Ingredient, OrderTicket, LEVEL_COUNT, MASK_BUN, MASK_CHEESE, MASK_LETTUCE, MASK_ONION_SOUP,
     MASK_PATTY, MASK_TOMATO, MASK_TOMATO_SOUP, MAX_ORDERS, MAX_PLAYERS, PROGRESS_WIRE_BYTES,
 };
-pub use render::BURNT_BADGER_SURFACE_ID;
 pub use sound::{BurntBadgerSynth, KitchenSfx, SoundToggle};
+pub use surface::BURNT_BADGER_SURFACE_ID;
 
 #[cfg(test)]
 mod tests {

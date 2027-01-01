@@ -17,9 +17,10 @@ mod engine;
 mod gamepad_sketch;
 mod ghost;
 mod highscore;
+mod hud;
 mod maze;
-mod render;
 mod sound;
+mod surface;
 mod ui;
 
 pub use engine::{
@@ -42,8 +43,8 @@ pub use maze::{
     GHOST_EXIT, GHOST_GATE, GHOST_HOME, MAZE_COLS, MAZE_HEIGHT, MAZE_ROWS, PLAYER_SPAWN,
     SURFACE_HEIGHT, SURFACE_WIDTH, TILE_SIZE, TUNNEL_ROW,
 };
-pub use render::BADGER_MAZE_SURFACE_ID;
 pub use sound::{AmbienceMode, BadgerMazeSynth, SoundEffect, SoundToggle};
+pub use surface::BADGER_MAZE_SURFACE_ID;
 pub use ui::{BadgerMazeStrings, BadgerMazeUi};
 
 #[cfg(test)]

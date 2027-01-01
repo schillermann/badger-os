@@ -2,7 +2,8 @@
 //! - [`CrateSource`] ([`FsCrateSource`], [`FakeCrateSource`]): decouples crate inspection from the
 //!   host filesystem so every policy rule is unit-tested deterministically.
 //! - [`BuildRule`] and composable decorators ([`PassRule`], [`ForbidUnsafeRootRule`],
-//!   [`NoUnsafeAllowanceRule`], [`NoStdRootRule`], [`RequiredDependencyRule`]).
+//!   [`NoUnsafeAllowanceRule`], [`NoStdRootRule`], [`NoRenderModuleRule`],
+//!   [`RequiredDependencyRule`]).
 //! - Policy envelopes ([`VerifiedBusMasterCrateRule`], [`VerifiedSafeNoStdCrateRule`]) enforcing
 //!   `#![forbid(unsafe_code)]` + `badger-dma` on IOMMU-less bus-master driver crates.
 //! - [`CratePolicyAudit`] and [`WorkspacePolicyAudit`] implementing [`Task`] for `cargo xtask`.
@@ -369,6 +370,38 @@ impl<R: BuildRule> BuildRule for NoUnsafeAllowanceRule<R> {
     }
 }
 
+/// [`BuildRule`] decorator rejecting procedural `render.rs` modules in favor of domain-named
+/// modules (`surface.rs`, `stage.rs`, `viewport.rs`, etc.).
+#[derive(Clone, Copy, Debug)]
+pub struct NoRenderModuleRule<R> {
+    origin: R,
+}
+
+impl<R> NoRenderModuleRule<R> {
+    /// Code-free primary constructor.
+    #[must_use]
+    pub const fn new(origin: R) -> Self {
+        Self { origin }
+    }
+}
+
+impl<R: BuildRule> BuildRule for NoRenderModuleRule<R> {
+    fn audit(&self, snapshot: &CrateSnapshot) -> Result<(), PolicyFailure> {
+        for (path, _) in snapshot.sources() {
+            if Path::new(path).file_name().and_then(|n| n.to_str()) == Some("render.rs") {
+                return Err(PolicyFailure::new(
+                    snapshot.name().to_owned(),
+                    "no-render-module",
+                    format!(
+                        "`{path}` uses verb-named `render.rs`; model domain objects in `surface.rs` or `stage.rs`"
+                    ),
+                ));
+            }
+        }
+        self.origin.audit(snapshot)
+    }
+}
+
 /// [`BuildRule`] decorator enforcing that `Cargo.toml` declares a required dependency
 /// (e.g., `badger-dma`) in its `[dependencies]` table.
 #[derive(Clone, Copy, Debug)]
@@ -422,12 +455,14 @@ impl BuildRule for VerifiedBusMasterCrateRule {
         let no_allow = NoUnsafeAllowanceRule::new(pass);
         let dma = RequiredDependencyRule::new(pass, "badger-dma");
         let no_std = NoStdRootRule::new(pass);
-        RuleSet::new(&[&forbid, &no_allow, &dma, &no_std]).audit(snapshot)
+        let no_render = NoRenderModuleRule::new(pass);
+        RuleSet::new(&[&forbid, &no_allow, &dma, &no_std, &no_render]).audit(snapshot)
     }
 }
 
 /// Policy envelope for pure safe `no_std` core, HAL, storage, service, and shell crates:
-/// requires `#![no_std]`, `#![forbid(unsafe_code)]`, and zero `unsafe` keywords/allowances.
+/// requires `#![no_std]`, `#![forbid(unsafe_code)]`, zero `unsafe` keywords/allowances,
+/// and zero procedural `render.rs` modules.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct VerifiedSafeNoStdCrateRule;
 
@@ -445,7 +480,8 @@ impl BuildRule for VerifiedSafeNoStdCrateRule {
         let forbid = ForbidUnsafeRootRule::new(pass);
         let no_allow = NoUnsafeAllowanceRule::new(pass);
         let no_std = NoStdRootRule::new(pass);
-        RuleSet::new(&[&forbid, &no_allow, &no_std]).audit(snapshot)
+        let no_render = NoRenderModuleRule::new(pass);
+        RuleSet::new(&[&forbid, &no_allow, &no_std, &no_render]).audit(snapshot)
     }
 }
 
@@ -1048,6 +1084,40 @@ mod tests {
         );
         let err = DeviceProfileIsolationRule::new().audit(&snap).unwrap_err();
         assert_eq!(err.rule(), "adr005-profile-isolation");
+    }
+
+    #[test]
+    fn no_render_module_rule_rejects_render_rs_and_accepts_domain_modules() {
+        let mut ok_snap = valid_bus_master_snapshot();
+        ok_snap.sources.push((
+            String::from("src/surface.rs"),
+            String::from("pub const SURFACE_ID: u32 = 1;\n"),
+        ));
+        ok_snap.sources.push((
+            String::from("src/screensaver/disco/stage.rs"),
+            String::from("pub struct DiscoStage;\n"),
+        ));
+        assert!(VerifiedSafeNoStdCrateRule::new().audit(&ok_snap).is_ok());
+
+        let mut root_render = valid_bus_master_snapshot();
+        root_render.sources.push((
+            String::from("src/render.rs"),
+            String::from("pub const SURFACE_ID: u32 = 1;\n"),
+        ));
+        let err = VerifiedSafeNoStdCrateRule::new()
+            .audit(&root_render)
+            .unwrap_err();
+        assert_eq!(err.rule(), "no-render-module");
+
+        let mut nested_render = valid_bus_master_snapshot();
+        nested_render.sources.push((
+            String::from("src/screensaver/disco/render.rs"),
+            String::from("pub struct DiscoStage;\n"),
+        ));
+        let err2 = VerifiedSafeNoStdCrateRule::new()
+            .audit(&nested_render)
+            .unwrap_err();
+        assert_eq!(err2.rule(), "no-render-module");
     }
 
     #[test]
