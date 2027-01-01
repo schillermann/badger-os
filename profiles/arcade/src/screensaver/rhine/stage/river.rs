@@ -5,7 +5,8 @@
 use badger_compositor::{Color, Framebuffer};
 
 use super::super::super::canvas::{lerp_color, scale_color, PixelCanvas, Wave16, VIRTUAL_WIDTH};
-use super::super::{RhineScene, GANGWAY_MAX_OPEN, SHIP_WIDTH};
+use super::super::{PierGuest, PierGuestMode, RhineScene, GANGWAY_MAX_OPEN, SHIP_WIDTH};
+use super::ship::{GUEST_OUTFITS, HAIR_COLORS};
 
 /// Daytime Rhine water bands (`y = 92..152`, 6 bands of 10 px).
 const DAY_WATER: [Color; 6] = [
@@ -255,6 +256,9 @@ impl<'a> RhinePier<'a> {
         // Cheerful Badger mascot waving on the pier (`x = 42, y = 160`)!
         self.draw_pier_badger(canvas, 42, 160, night);
 
+        // Waiting & celebrating-while-boarding partygoers on the pier and gangway!
+        self.draw_pier_guests(canvas, night);
+
         // Subtle pier foreground railing posts along the bottom edge.
         let rail_col = lerp_color(
             Color::rgb(0x5E, 0x40, 0x2A),
@@ -396,5 +400,101 @@ impl<'a> RhinePier<'a> {
         // Cute sailor cap
         canvas.rect(x - 4, fy - 17, 8, 2, cap);
         canvas.rect(x - 2, fy - 18, 4, 1, fur_light);
+    }
+
+    fn draw_pier_guests<F: Framebuffer>(&self, canvas: &mut PixelCanvas<'_, F>, night: u16) {
+        for &guest in self.scene.pier_guests() {
+            if guest.is_visible_on_pier() {
+                self.draw_single_pier_guest(canvas, guest, night);
+            }
+        }
+    }
+
+    fn draw_single_pier_guest<F: Framebuffer>(
+        &self,
+        canvas: &mut PixelCanvas<'_, F>,
+        guest: PierGuest,
+        night: u16,
+    ) {
+        let x = guest.x();
+        let phase = ((self.scene.frame / 2) as usize).wrapping_add(guest.dance_phase() as usize);
+        let celebrating = matches!(guest.mode(), PierGuestMode::Boarding { .. });
+        let excited_waiting =
+            matches!(guest.mode(), PierGuestMode::WaitingOnPier) && self.scene.is_ship_visible();
+        let walking = matches!(
+            guest.mode(),
+            PierGuestMode::WalkingToPier | PierGuestMode::Boarding { .. }
+        );
+
+        let bounce = if celebrating {
+            if (phase & 3) == 0 {
+                -2
+            } else if (phase & 1) == 0 {
+                -1
+            } else {
+                0
+            }
+        } else if excited_waiting && (phase & 3) == 0 {
+            -1
+        } else {
+            0
+        };
+        let fy = guest.y() + bounce;
+
+        let (shirt_day, pants_day) =
+            GUEST_OUTFITS[guest.palette_idx() as usize % GUEST_OUTFITS.len()];
+        let shirt = lerp_color(shirt_day, scale_color(shirt_day, 200), night);
+        let pants = lerp_color(pants_day, scale_color(pants_day, 155), night);
+        let skin = lerp_color(
+            Color::rgb(0xF2, 0xC2, 0x9C),
+            Color::rgb(0xC2, 0x94, 0x76),
+            night,
+        );
+        let hair = HAIR_COLORS[guest.hair_style() as usize % HAIR_COLORS.len()];
+
+        // Ground shadow on wooden planks / gangway
+        canvas.rect(x - 3, guest.y() - 1, 7, 1, Color::rgb(0x1E, 0x16, 0x14));
+
+        // Animated legs (walking stride or standing ready)
+        let stride = if walking && (phase & 2) == 0 { 1 } else { 0 };
+        canvas.rect(x - 2, fy - 4, 2, 4 - stride, pants);
+        canvas.rect(x + 1, fy - 4 + stride, 2, 4 - stride, pants);
+
+        // Torso
+        canvas.rect(x - 2, fy - 9, 5, 5, shirt);
+
+        // Arms: celebrating wildly while boarding, waving excitedly as the ship arrives, or relaxed!
+        if celebrating {
+            let arms_mode = (phase / 2) & 3;
+            match arms_mode {
+                0 => {
+                    canvas.rect(x - 4, fy - 14, 2, 5, skin);
+                    canvas.rect(x + 3, fy - 14, 2, 5, skin);
+                }
+                1 => {
+                    canvas.rect(x - 4, fy - 13, 2, 4, skin);
+                    canvas.rect(x + 3, fy - 10, 2, 4, skin);
+                }
+                2 => {
+                    canvas.rect(x - 4, fy - 10, 2, 4, skin);
+                    canvas.rect(x + 3, fy - 13, 2, 4, skin);
+                }
+                _ => {
+                    canvas.rect(x - 5, fy - 11, 3, 2, skin);
+                    canvas.rect(x + 3, fy - 11, 3, 2, skin);
+                }
+            }
+        } else if excited_waiting {
+            let wave_up = (phase & 2) == 0;
+            canvas.rect(x - 4, fy - 8, 2, 4, skin);
+            canvas.rect(x + 3, if wave_up { fy - 13 } else { fy - 9 }, 2, 4, skin);
+        } else {
+            canvas.rect(x - 4, fy - 8 + stride, 2, 4, skin);
+            canvas.rect(x + 3, fy - 8 + (1 - stride), 2, 4, skin);
+        }
+
+        // Head & hair
+        canvas.rect(x - 2, fy - 13, 5, 4, skin);
+        canvas.rect(x - 2, fy - 14, 5, 2, hair);
     }
 }

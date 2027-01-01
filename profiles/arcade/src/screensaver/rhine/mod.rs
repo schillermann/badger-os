@@ -31,8 +31,21 @@ const RHINE_INITIAL_SEED: u32 = 0x5248_114E;
 /// Full Day -> Sunset -> Night -> Dawn -> Day cycle length in 20 FPS frames (`20.0 s`).
 pub(super) const DAY_CYCLE_FRAMES: u32 = 400;
 
-/// Fixed number of dancing partygoers on the ship's open sun deck (zero-heap).
+/// Fixed number of dancing partygoers already on the ship's open sun deck (zero-heap).
 pub(super) const MAX_DECK_GUESTS: usize = 6;
+
+/// Fixed number of partygoers waiting on the wooden Rhine pier to board the next ship.
+pub(super) const MAX_PIER_GUESTS: usize = 5;
+
+/// Center X coordinate of the wooden gangway lowering onto the Rhine pier.
+pub(super) const GANGWAY_CENTER_X: i32 = 159;
+
+/// Pier waiting spots `(x, feet_y)` framing the gangway without blocking lanterns or Badger.
+const PIER_WAIT_SPOTS: [(i32, i32); MAX_PIER_GUESTS] =
+    [(82, 161), (112, 159), (138, 162), (186, 160), (222, 162)];
+
+/// Upper-deck `rel_x` offsets assigned to newly boarded pier guests so they join the deck party.
+const BOARDED_DECK_OFFSETS: [i32; MAX_PIER_GUESTS] = [24, 42, 60, 96, 124];
 
 /// Number of rising funnel smoke puffs emitted by the party boat (shared [`RisingPuff`]).
 pub(super) const MAX_FUNNEL_PUFFS: usize = 5;
@@ -55,14 +68,14 @@ const SHIP_EXIT_X: i32 = 340;
 /// Duration of smooth ship approach deceleration (`2.8 s`).
 const SHIP_APPROACH_TICKS: u16 = 56;
 
-/// Duration the party boat stays moored at the pier for the deck celebration (`5.8 s`).
-const SHIP_DOCKED_TICKS: u16 = 116;
+/// Duration the party boat stays moored at the pier for boarding & deck celebration (`6.6 s`).
+const SHIP_DOCKED_TICKS: u16 = 132;
 
 /// Duration of smooth ship departure acceleration (`2.8 s`).
 const SHIP_DEPART_TICKS: u16 = 56;
 
-/// Brief calm river pause between consecutive party ships (`1.6 s`).
-const SHIP_AWAY_TICKS: u16 = 32;
+/// Brief calm river pause between consecutive party ships (`2.4 s`) while new pier guests gather.
+const SHIP_AWAY_TICKS: u16 = 48;
 
 /// Maximum gangway extension (`0` = stowed, `8` = fully lowered onto the pier).
 pub(super) const GANGWAY_MAX_OPEN: u8 = 8;
@@ -149,6 +162,209 @@ impl DeckGuest {
     pub(super) const fn is_badger(self) -> bool {
         self.is_badger
     }
+
+    const fn from_pier_guest(guest: PierGuest, deck_slot: usize) -> Self {
+        Self {
+            rel_x: BOARDED_DECK_OFFSETS[deck_slot % BOARDED_DECK_OFFSETS.len()],
+            palette_idx: guest.palette_idx,
+            hair_style: guest.hair_style,
+            dance_phase: guest.dance_phase,
+            is_badger: guest.is_badger,
+        }
+    }
+}
+
+/// Lifecycle state of a partygoer waiting on the wooden Rhine pier to board the next ship.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PierGuestMode {
+    /// Waiting off-screen briefly before walking onto the Rhine pier.
+    WaitingToArrive { delay: u16 },
+    /// Walking onto the wooden pier to claim a waiting spot near the railing.
+    WalkingToPier,
+    /// Standing eagerly on the pier waiting for the next party ship to dock.
+    WaitingOnPier,
+    /// Celebrating with raised arms while walking up the gangway onto the docked party boat.
+    Boarding { delay: u16 },
+    /// Already aboard the party boat (now dancing on the upper sun deck).
+    Boarded,
+}
+
+/// One partygoer waiting on the Rhine pier who boards celebrating as soon as a ship docks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PierGuest {
+    x_fp: i32,
+    y_fp: i32,
+    spot_x: i32,
+    spot_y: i32,
+    mode: PierGuestMode,
+    palette_idx: u8,
+    hair_style: u8,
+    dance_phase: u8,
+    is_badger: bool,
+}
+
+impl PierGuest {
+    /// Spawns a guest already standing eagerly on the pier on frame 0.
+    fn spawn_waiting(slot: usize, wave: u32, rng: &mut Rng32) -> Self {
+        let mut guest = Self::spawn_arriving(slot, wave, rng);
+        guest.x_fp = guest.spot_x << FP_SHIFT;
+        guest.y_fp = guest.spot_y << FP_SHIFT;
+        guest.mode = PierGuestMode::WaitingOnPier;
+        guest
+    }
+
+    /// Spawns a fresh guest walking onto the pier from the left or right promenade.
+    fn spawn_arriving(slot: usize, wave: u32, rng: &mut Rng32) -> Self {
+        let (base_x, spot_y) = PIER_WAIT_SPOTS[slot % MAX_PIER_GUESTS];
+        let spot_x = (base_x + rng.range_i32(-3, 3)).clamp(68, 250);
+        let from_left = slot < 3;
+        let start_x = if from_left {
+            -10
+        } else {
+            (VIRTUAL_WIDTH as i32) + 10
+        };
+        Self {
+            x_fp: start_x << FP_SHIFT,
+            y_fp: (spot_y + 2) << FP_SHIFT,
+            spot_x,
+            spot_y,
+            mode: PierGuestMode::WaitingToArrive {
+                delay: (slot as u16) * 5 + (rng.next_u32() % 5) as u16,
+            },
+            palette_idx: ((slot as u8)
+                .wrapping_add((wave as u8).wrapping_mul(5))
+                .wrapping_add(rng.next_u32() as u8))
+                % 8,
+            hair_style: (rng.next_u32() % 5) as u8,
+            dance_phase: ((slot as u8)
+                .wrapping_mul(3)
+                .wrapping_add(rng.next_u32() as u8))
+                & 15,
+            is_badger: false,
+        }
+    }
+
+    #[must_use]
+    pub(super) const fn x(self) -> i32 {
+        self.x_fp >> FP_SHIFT
+    }
+
+    #[must_use]
+    pub(super) const fn y(self) -> i32 {
+        self.y_fp >> FP_SHIFT
+    }
+
+    #[must_use]
+    pub(super) const fn mode(self) -> PierGuestMode {
+        self.mode
+    }
+
+    #[must_use]
+    pub(super) const fn palette_idx(self) -> u8 {
+        self.palette_idx
+    }
+
+    #[must_use]
+    pub(super) const fn hair_style(self) -> u8 {
+        self.hair_style
+    }
+
+    #[must_use]
+    pub(super) const fn dance_phase(self) -> u8 {
+        self.dance_phase
+    }
+
+    #[must_use]
+    pub(super) const fn is_visible_on_pier(self) -> bool {
+        matches!(
+            self.mode,
+            PierGuestMode::WalkingToPier
+                | PierGuestMode::WaitingOnPier
+                | PierGuestMode::Boarding { .. }
+        )
+    }
+
+    fn begin_boarding(&mut self, delay: u16) {
+        if self.mode != PierGuestMode::Boarded {
+            self.mode = PierGuestMode::Boarding { delay };
+        }
+    }
+
+    /// Steps guest movement; returns `true` on the exact frame the guest steps aboard the ship.
+    fn step(&mut self, gangway_ready: bool) -> bool {
+        match self.mode {
+            PierGuestMode::WaitingToArrive { delay } => {
+                if delay == 0 {
+                    self.mode = PierGuestMode::WalkingToPier;
+                } else {
+                    self.mode = PierGuestMode::WaitingToArrive { delay: delay - 1 };
+                }
+                false
+            }
+            PierGuestMode::WalkingToPier => {
+                let rx = self.move_x_toward(self.spot_x, 640);
+                let ry = self.move_y_toward(self.spot_y, 260);
+                if rx && ry {
+                    self.mode = PierGuestMode::WaitingOnPier;
+                }
+                false
+            }
+            PierGuestMode::WaitingOnPier | PierGuestMode::Boarded => false,
+            PierGuestMode::Boarding { delay } => {
+                if !gangway_ready {
+                    return false;
+                }
+                if delay > 0 {
+                    self.mode = PierGuestMode::Boarding { delay: delay - 1 };
+                    return false;
+                }
+                // Walk celebrating toward the gangway center, then march right up onto the ship!
+                let rx = self.move_x_toward(GANGWAY_CENTER_X, 680);
+                let near_gangway = (self.x() - GANGWAY_CENTER_X).abs() <= 8;
+                let ry = if near_gangway {
+                    self.move_y_toward(126, 460)
+                } else {
+                    self.move_y_toward(154, 240);
+                    false
+                };
+                if rx && ry {
+                    self.mode = PierGuestMode::Boarded;
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
+    fn move_x_toward(&mut self, target_x: i32, speed_fp: i32) -> bool {
+        let target_fp = target_x << FP_SHIFT;
+        let diff = target_fp - self.x_fp;
+        if diff.abs() <= speed_fp {
+            self.x_fp = target_fp;
+            true
+        } else if diff > 0 {
+            self.x_fp += speed_fp;
+            false
+        } else {
+            self.x_fp -= speed_fp;
+            false
+        }
+    }
+
+    fn move_y_toward(&mut self, target_y: i32, speed_fp: i32) -> bool {
+        let target_fp = target_y << FP_SHIFT;
+        let diff = target_fp - self.y_fp;
+        if diff.abs() <= speed_fp {
+            self.y_fp = target_fp;
+            true
+        } else if diff > 0 {
+            self.y_fp += speed_fp;
+            false
+        } else {
+            self.y_fp -= speed_fp;
+            false
+        }
+    }
 }
 
 /// Festive confetti mote fluttering over the party-boat sun deck.
@@ -211,10 +427,14 @@ pub(super) struct RhineScene {
     rng: Rng32,
     ship_phase: ShipPhase,
     cruise: u32,
+    pier_wave: u32,
     ship_x: i32,
     gangway_open: u8,
     hull_accent_idx: u8,
     guests: [DeckGuest; MAX_DECK_GUESTS],
+    pier_guests: [PierGuest; MAX_PIER_GUESTS],
+    boarded_deck: [DeckGuest; MAX_PIER_GUESTS],
+    boarded_count: u8,
     funnel_puffs: [RisingPuff; MAX_FUNNEL_PUFFS],
     confetti: [DeckConfetti; MAX_CONFETTI],
     audio: RhineAudioSynth,
@@ -228,10 +448,14 @@ impl RhineScene {
         let mut rng = Rng32::new(seed);
         let track = ((seed_ms / 1_000) as usize) % RHINE_TRACK_COUNT;
 
-        // Open frame 0 with the first party boat already gliding visibly into the Rhine toward the pier.
+        // Open frame 0 with the first party boat already gliding visibly into the Rhine toward the pier
+        // while the first wave of excited partygoers waits on the wooden pier.
         let initial_ticks = 16u16;
         let ship_x = Self::approach_ship_x(initial_ticks);
         let guests = core::array::from_fn(|slot| DeckGuest::spawn(slot, 0, &mut rng));
+        let pier_guests = core::array::from_fn(|slot| PierGuest::spawn_waiting(slot, 0, &mut rng));
+        let boarded_deck =
+            core::array::from_fn(|slot| DeckGuest::from_pier_guest(pier_guests[slot], slot));
         let funnel_origin = Self::funnel_origin_for(ship_x);
         let funnel_puffs = core::array::from_fn(|idx| {
             RisingPuff::spawn_staggered(
@@ -254,10 +478,14 @@ impl RhineScene {
                 ticks: initial_ticks,
             },
             cruise: 0,
+            pier_wave: 0,
             ship_x,
             gangway_open: 0,
             hull_accent_idx: (seed & 3) as u8,
             guests,
+            pier_guests,
+            boarded_deck,
+            boarded_count: 0,
             funnel_puffs,
             confetti,
             audio,
@@ -355,6 +583,22 @@ impl RhineScene {
     }
 
     #[must_use]
+    pub(super) const fn pier_guests(&self) -> &[PierGuest; MAX_PIER_GUESTS] {
+        &self.pier_guests
+    }
+
+    #[must_use]
+    pub(super) fn boarded_deck_guests(&self) -> &[DeckGuest] {
+        &self.boarded_deck[..(self.boarded_count as usize).min(MAX_PIER_GUESTS)]
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) const fn boarded_count(&self) -> u8 {
+        self.boarded_count
+    }
+
+    #[must_use]
     pub(super) const fn funnel_puffs(&self) -> &[RisingPuff; MAX_FUNNEL_PUFFS] {
         &self.funnel_puffs
     }
@@ -396,8 +640,16 @@ impl RhineScene {
     fn spawn_next_cruise(&mut self) {
         self.cruise = self.cruise.wrapping_add(1);
         self.hull_accent_idx = (self.hull_accent_idx + 1) % 4;
+        self.boarded_count = 0;
         for slot in 0..MAX_DECK_GUESTS {
             self.guests[slot] = DeckGuest::spawn(slot, self.cruise, &mut self.rng);
+        }
+    }
+
+    fn spawn_next_pier_wave(&mut self) {
+        self.pier_wave = self.pier_wave.wrapping_add(1);
+        for slot in 0..MAX_PIER_GUESTS {
+            self.pier_guests[slot] = PierGuest::spawn_arriving(slot, self.pier_wave, &mut self.rng);
         }
     }
 }
@@ -409,6 +661,18 @@ impl ScreensaverScene for RhineScene {
 
     fn step(&mut self) {
         self.frame = self.frame.wrapping_add(1);
+
+        let gangway_ready =
+            matches!(self.ship_phase, ShipPhase::Docked { .. }) && self.gangway_open >= 5;
+        for guest in &mut self.pier_guests {
+            if guest.step(gangway_ready) {
+                let slot = self.boarded_count as usize;
+                if slot < MAX_PIER_GUESTS {
+                    self.boarded_deck[slot] = DeckGuest::from_pier_guest(*guest, slot);
+                    self.boarded_count += 1;
+                }
+            }
+        }
 
         match self.ship_phase {
             ShipPhase::Approaching { ticks } => {
@@ -437,13 +701,20 @@ impl ScreensaverScene for RhineScene {
                         RhineFxKind::DockBell,
                         StereoPan::from_virtual_x(SHIP_DOCKED_X + SHIP_WIDTH / 2),
                     );
+                    for (idx, guest) in self.pier_guests.iter_mut().enumerate() {
+                        guest.begin_boarding((idx as u16) * 5);
+                    }
                 } else {
                     self.ship_phase = ShipPhase::Approaching { ticks: next };
                 }
             }
             ShipPhase::Docked { ticks_left } => {
                 self.ship_x = SHIP_DOCKED_X;
-                if ticks_left > 12 {
+                let still_boarding = self
+                    .pier_guests
+                    .iter()
+                    .any(|g| g.mode() != PierGuestMode::Boarded);
+                if ticks_left > 12 || still_boarding {
                     if self.gangway_open < GANGWAY_MAX_OPEN {
                         self.gangway_open += 1;
                     }
@@ -455,7 +726,7 @@ impl ScreensaverScene for RhineScene {
                     StereoPan::from_virtual_x(SHIP_DOCKED_X + SHIP_WIDTH / 2),
                 );
 
-                if ticks_left <= 1 {
+                if ticks_left <= 1 && !still_boarding {
                     self.gangway_open = 0;
                     self.ship_phase = ShipPhase::Departing { ticks: 0 };
                     self.audio.trigger_fx(
@@ -464,7 +735,7 @@ impl ScreensaverScene for RhineScene {
                     );
                 } else {
                     self.ship_phase = ShipPhase::Docked {
-                        ticks_left: ticks_left - 1,
+                        ticks_left: ticks_left.saturating_sub(1).max(1),
                     };
                 }
             }
@@ -478,8 +749,15 @@ impl ScreensaverScene for RhineScene {
                 self.audio
                     .set_party_mix(rem_frac as u8, StereoPan::from_virtual_x(center_x));
 
+                // As soon as the ship pulls away from the pier, fresh partygoers walk onto the pier
+                // to wait for the next party boat!
+                if next == 16 {
+                    self.spawn_next_pier_wave();
+                }
+
                 if next >= SHIP_DEPART_TICKS {
                     self.ship_x = SHIP_EXIT_X;
+                    self.boarded_count = 0;
                     self.ship_phase = ShipPhase::Away {
                         ticks_left: SHIP_AWAY_TICKS,
                     };
@@ -536,6 +814,13 @@ mod tests {
         let mut scene = RhineScene::seeded(9_876);
         assert_eq!(scene.time_of_day(), TimeOfDay::Day);
         assert!(matches!(scene.ship_phase(), ShipPhase::Approaching { .. }));
+        assert!(
+            scene
+                .pier_guests()
+                .iter()
+                .all(|g| g.mode() == PierGuestMode::WaitingOnPier),
+            "initial partygoers must already be waiting on the Rhine pier"
+        );
 
         let mut saw_day = false;
         let mut saw_sunset = false;
@@ -544,11 +829,15 @@ mod tests {
         let mut saw_day_again = false;
         let mut saw_docked = false;
         let mut saw_gangway_full = false;
+        let mut saw_boarding = false;
+        let mut max_boarded = 0u8;
         let mut saw_departing = false;
         let mut saw_away = false;
+        let mut saw_next_pier_wave_walking = false;
+        let mut saw_next_pier_wave_waiting = false;
         let mut saw_second_cruise_docked = false;
 
-        for _ in 0..460 {
+        for _ in 0..480 {
             match scene.time_of_day() {
                 TimeOfDay::Day => {
                     if saw_dawn {
@@ -564,6 +853,30 @@ mod tests {
 
             if scene.gangway_open() == GANGWAY_MAX_OPEN {
                 saw_gangway_full = true;
+            }
+            max_boarded = max_boarded.max(scene.boarded_count());
+            if scene
+                .pier_guests()
+                .iter()
+                .any(|g| matches!(g.mode(), PierGuestMode::Boarding { .. }))
+            {
+                saw_boarding = true;
+            }
+            if scene.pier_wave >= 1 {
+                if scene
+                    .pier_guests()
+                    .iter()
+                    .any(|g| g.mode() == PierGuestMode::WalkingToPier)
+                {
+                    saw_next_pier_wave_walking = true;
+                }
+                if scene
+                    .pier_guests()
+                    .iter()
+                    .all(|g| g.mode() == PierGuestMode::WaitingOnPier)
+                {
+                    saw_next_pier_wave_waiting = true;
+                }
             }
             match scene.ship_phase() {
                 ShipPhase::Docked { .. } => {
@@ -590,8 +903,24 @@ mod tests {
             saw_gangway_full,
             "gangway must lower onto the pier when docked"
         );
+        assert!(
+            saw_boarding,
+            "waiting pier guests must walk celebrating up the gangway onto the ship"
+        );
+        assert_eq!(
+            max_boarded, MAX_PIER_GUESTS as u8,
+            "all waiting pier guests must board onto the docked party ship"
+        );
         assert!(saw_departing, "party ship must depart downstream");
         assert!(saw_away, "river must briefly clear between ships");
+        assert!(
+            saw_next_pier_wave_walking,
+            "new partygoers must walk onto the pier after the ship departs"
+        );
+        assert!(
+            saw_next_pier_wave_waiting,
+            "new partygoers must gather and wait on the pier for the next ship"
+        );
         assert!(
             saw_second_cruise_docked,
             "a second party ship must arrive and dock again"

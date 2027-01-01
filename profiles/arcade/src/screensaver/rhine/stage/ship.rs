@@ -15,8 +15,8 @@ const HULL_ACCENTS: [Color; 4] = [
     Color::rgb(0xE8, 0x8E, 0x24), // Sunset Gold
 ];
 
-/// Colorful summer/party outfits `(shirt, pants)` for the deck dancers.
-const GUEST_OUTFITS: [(Color, Color); 8] = [
+/// Colorful summer/party outfits `(shirt, pants)` shared between pier and deck dancers.
+pub(super) const GUEST_OUTFITS: [(Color, Color); 8] = [
     (Color::rgb(0xFF, 0x4A, 0x7A), Color::rgb(0x2A, 0x3A, 0x66)),
     (Color::rgb(0x36, 0xD2, 0xF0), Color::rgb(0x32, 0x38, 0x4E)),
     (Color::rgb(0xFF, 0xCA, 0x3A), Color::rgb(0x46, 0x32, 0x60)),
@@ -27,8 +27,8 @@ const GUEST_OUTFITS: [(Color, Color); 8] = [
     (Color::rgb(0x4A, 0x9C, 0xFF), Color::rgb(0x36, 0x30, 0x44)),
 ];
 
-/// Hair & hat accent colors for the deck dancers.
-const HAIR_COLORS: [Color; 5] = [
+/// Hair & hat accent colors shared between pier and deck dancers.
+pub(super) const HAIR_COLORS: [Color; 5] = [
     Color::rgb(0x38, 0x24, 0x18),
     Color::rgb(0xE6, 0xB8, 0x4A),
     Color::rgb(0x7A, 0x38, 0x24),
@@ -229,6 +229,9 @@ impl<'a> PartyShip<'a> {
     ) {
         let deck_y = 110 + bob;
         for &guest in self.scene.guests() {
+            self.draw_single_guest(canvas, sx + guest.rel_x(), deck_y, guest, night);
+        }
+        for &guest in self.scene.boarded_deck_guests() {
             self.draw_single_guest(canvas, sx + guest.rel_x(), deck_y, guest, night);
         }
     }
