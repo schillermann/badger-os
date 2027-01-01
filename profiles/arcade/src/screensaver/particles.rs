@@ -15,6 +15,22 @@ impl Rng32 {
         Self(if seed == 0 { Self::INITIAL_SEED } else { seed })
     }
 
+    pub(super) fn seeded(seed_ms: u64) -> Self {
+        let mut rng = Self::new(Self::INITIAL_SEED);
+        rng.mix(seed_ms);
+        rng
+    }
+
+    pub(super) fn mix(&mut self, entropy: u64) {
+        let mixed = self.0 ^ (entropy as u32) ^ ((entropy >> 32) as u32);
+        self.0 = if mixed == 0 {
+            Self::INITIAL_SEED
+        } else {
+            mixed
+        };
+        let _ = self.next_u32();
+    }
+
     pub(super) fn next_u32(&mut self) -> u32 {
         let mut x = self.0;
         x ^= x << 13;

@@ -29,6 +29,7 @@ use highrise::HighriseScene;
 use kirmes::KirmesScene;
 use miami::MiamiScene;
 use midnight::MidnightScene;
+use particles::Rng32;
 use rhine::RhineScene;
 use subway::SubwayScene;
 use tokyo::TokyoScene;
@@ -52,9 +53,9 @@ trait ScreensaverScene {
 /// Selectable Badger Arcade idle screensaver mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreensaverKind {
-    /// Rotates automatically across Disco, Miami, Dj, Midnight, Ukulele, Tokyo, Circus, Kirmes,
-    /// Subway, Highrise, Bollywood, and Rhine every [`SCREENSAVER_ALTERNATE_FRAMES`] frames (3
-    /// minutes) and across consecutive activations.
+    /// Rotates automatically in shuffled random order across all themes every
+    /// [`SCREENSAVER_ALTERNATE_FRAMES`] frames (3 minutes) and across consecutive activations,
+    /// without repeating a theme within a full round or back-to-back across rounds.
     #[default]
     Auto,
     /// Retro 70s/80s disco dancers, spinning mirror ball, and New Year's Eve fireworks.
@@ -162,6 +163,24 @@ impl ScreensaverKind {
         };
         Self::ALL[next]
     }
+
+    const fn theme(self) -> Option<ScreensaverTheme> {
+        match self {
+            Self::Auto => None,
+            Self::Disco => Some(ScreensaverTheme::Disco),
+            Self::Miami => Some(ScreensaverTheme::Miami),
+            Self::Dj => Some(ScreensaverTheme::Dj),
+            Self::Midnight => Some(ScreensaverTheme::Midnight),
+            Self::Ukulele => Some(ScreensaverTheme::Ukulele),
+            Self::Tokyo => Some(ScreensaverTheme::Tokyo),
+            Self::Circus => Some(ScreensaverTheme::Circus),
+            Self::Kirmes => Some(ScreensaverTheme::Kirmes),
+            Self::Subway => Some(ScreensaverTheme::Subway),
+            Self::Highrise => Some(ScreensaverTheme::Highrise),
+            Self::Bollywood => Some(ScreensaverTheme::Bollywood),
+            Self::Rhine => Some(ScreensaverTheme::Rhine),
+        }
+    }
 }
 
 /// Inactivity duration (5 minutes = `300_000 ms`) before Badger Arcade enters the screensaver.
@@ -205,22 +224,20 @@ enum ScreensaverTheme {
 }
 
 impl ScreensaverTheme {
-    const fn next(self) -> Self {
-        match self {
-            Self::Disco => Self::Miami,
-            Self::Miami => Self::Dj,
-            Self::Dj => Self::Midnight,
-            Self::Midnight => Self::Ukulele,
-            Self::Ukulele => Self::Tokyo,
-            Self::Tokyo => Self::Circus,
-            Self::Circus => Self::Kirmes,
-            Self::Kirmes => Self::Subway,
-            Self::Subway => Self::Highrise,
-            Self::Highrise => Self::Bollywood,
-            Self::Bollywood => Self::Rhine,
-            Self::Rhine => Self::Disco,
-        }
-    }
+    const ALL: [Self; 12] = [
+        Self::Disco,
+        Self::Miami,
+        Self::Dj,
+        Self::Midnight,
+        Self::Ukulele,
+        Self::Tokyo,
+        Self::Circus,
+        Self::Kirmes,
+        Self::Subway,
+        Self::Highrise,
+        Self::Bollywood,
+        Self::Rhine,
+    ];
 
     const fn as_kind(self) -> ScreensaverKind {
         match self {
@@ -341,13 +358,66 @@ impl ActiveScene {
     }
 }
 
+/// Zero-heap shuffle-bag for [`ScreensaverKind::Auto`]: deals every concrete [`ScreensaverTheme`]
+/// once per round in Fisher-Yates shuffled order and avoids back-to-back repeats across rounds.
+#[derive(Clone, Copy, Debug)]
+enum ThemeDeck {
+    Unshuffled,
+    Shuffled {
+        order: [ScreensaverTheme; ScreensaverTheme::ALL.len()],
+        cursor: usize,
+        rng: Rng32,
+    },
+}
+
+impl ThemeDeck {
+    fn shuffle(order: &mut [ScreensaverTheme], rng: &mut Rng32) {
+        for i in (1..order.len()).rev() {
+            let j = (rng.next_u32() as usize) % (i + 1);
+            order.swap(i, j);
+        }
+    }
+
+    fn draw(&mut self, seed_ms: u64) -> ScreensaverTheme {
+        match self {
+            Self::Unshuffled => {
+                let mut rng = Rng32::seeded(seed_ms);
+                let mut order = ScreensaverTheme::ALL;
+                Self::shuffle(&mut order, &mut rng);
+                let pick = order[0];
+                *self = Self::Shuffled {
+                    order,
+                    cursor: 1,
+                    rng,
+                };
+                pick
+            }
+            Self::Shuffled { order, cursor, rng } => {
+                if *cursor >= order.len() {
+                    let prev = order[order.len() - 1];
+                    rng.mix(seed_ms);
+                    Self::shuffle(order, rng);
+                    if order[0] == prev {
+                        let swap_idx = 1 + (rng.next_u32() as usize) % (order.len() - 1);
+                        order.swap(0, swap_idx);
+                    }
+                    *cursor = 0;
+                }
+                let pick = order[*cursor];
+                *cursor += 1;
+                pick
+            }
+        }
+    }
+}
+
 /// Hardware-blind, zero-heap Badger Arcade idle screensaver managing inactivity timing,
-/// theme selection ([`ScreensaverKind`]), automatic rotation, frame pacing, stereo audio,
+/// theme selection ([`ScreensaverKind`]), automatic random rotation, frame pacing, stereo audio,
 /// and fullscreen rendering ([`Drawable`]).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ArcadeScreensaver {
     kind: ScreensaverKind,
-    next_auto_theme: ScreensaverTheme,
+    deck: ThemeDeck,
     mode: Mode,
     scene: ActiveScene,
 }
@@ -358,7 +428,7 @@ impl ArcadeScreensaver {
     pub(crate) const fn new() -> Self {
         Self {
             kind: ScreensaverKind::Auto,
-            next_auto_theme: ScreensaverTheme::Disco,
+            deck: ThemeDeck::Unshuffled,
             mode: Mode::Idle { since_ms: None },
             scene: ActiveScene::Disco(DiscoScene::new()),
         }
@@ -455,25 +525,7 @@ impl ArcadeScreensaver {
     }
 
     fn activate(&mut self, seed_ms: u64, anchor_ms: Option<u64>) {
-        let theme = match self.kind {
-            ScreensaverKind::Auto => {
-                let pick = self.next_auto_theme;
-                self.next_auto_theme = pick.next();
-                pick
-            }
-            ScreensaverKind::Disco => ScreensaverTheme::Disco,
-            ScreensaverKind::Miami => ScreensaverTheme::Miami,
-            ScreensaverKind::Dj => ScreensaverTheme::Dj,
-            ScreensaverKind::Midnight => ScreensaverTheme::Midnight,
-            ScreensaverKind::Ukulele => ScreensaverTheme::Ukulele,
-            ScreensaverKind::Circus => ScreensaverTheme::Circus,
-            ScreensaverKind::Tokyo => ScreensaverTheme::Tokyo,
-            ScreensaverKind::Kirmes => ScreensaverTheme::Kirmes,
-            ScreensaverKind::Subway => ScreensaverTheme::Subway,
-            ScreensaverKind::Highrise => ScreensaverTheme::Highrise,
-            ScreensaverKind::Bollywood => ScreensaverTheme::Bollywood,
-            ScreensaverKind::Rhine => ScreensaverTheme::Rhine,
-        };
+        let theme = self.kind.theme().unwrap_or_else(|| self.deck.draw(seed_ms));
         self.mode = Mode::Active {
             last_frame_ms: anchor_ms,
             scene_frames: 0,
@@ -484,8 +536,7 @@ impl ArcadeScreensaver {
     fn step_active(&mut self, now_ms: u64, scene_frames: u32) {
         let next_frames = scene_frames.saturating_add(1);
         if self.kind == ScreensaverKind::Auto && next_frames >= SCREENSAVER_ALTERNATE_FRAMES {
-            let next_theme = self.scene.theme().next();
-            self.next_auto_theme = next_theme.next();
+            let next_theme = self.deck.draw(now_ms);
             self.mode = Mode::Active {
                 last_frame_ms: Some(now_ms),
                 scene_frames: 0,
@@ -525,6 +576,7 @@ mod tests {
     #[test]
     fn rockets_ascend_explode_and_trigger_audible_bang() {
         let mut saver = ArcadeScreensaver::new();
+        saver.set_kind(ScreensaverKind::Disco);
         assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
         assert_eq!(saver.tick(SCREENSAVER_IDLE_MS), ScreensaverTick::Activated);
 
@@ -567,45 +619,75 @@ mod tests {
         }
     }
 
+    fn collect_round(
+        saver: &mut ArcadeScreensaver,
+        now: &mut u64,
+    ) -> [ScreensaverKind; ScreensaverTheme::ALL.len()] {
+        let mut round = [ScreensaverKind::Auto; ScreensaverTheme::ALL.len()];
+        round[0] = saver.active_scene_kind().expect("active scene");
+        for slot in round.iter_mut().skip(1) {
+            for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+                *now += SCREENSAVER_FRAME_MS;
+                assert_eq!(saver.tick(*now), ScreensaverTick::FrameAdvanced);
+            }
+            *slot = saver.active_scene_kind().expect("active scene");
+        }
+        round
+    }
+
     #[test]
-    fn auto_mode_rotates_across_all_themes_while_running_and_across_activations() {
+    fn auto_mode_rotates_randomly_across_all_themes_without_repeats_and_across_activations() {
+        let sequential: [ScreensaverKind; ScreensaverTheme::ALL.len()] =
+            core::array::from_fn(|i| ScreensaverTheme::ALL[i].as_kind());
+
         let mut saver = ArcadeScreensaver::new();
         assert_eq!(saver.kind(), ScreensaverKind::Auto);
         assert_eq!(saver.active_scene_kind(), None);
 
-        let expected = [
-            ScreensaverKind::Disco,
-            ScreensaverKind::Miami,
-            ScreensaverKind::Dj,
-            ScreensaverKind::Midnight,
-            ScreensaverKind::Ukulele,
-            ScreensaverKind::Tokyo,
-            ScreensaverKind::Circus,
-            ScreensaverKind::Kirmes,
-            ScreensaverKind::Subway,
-            ScreensaverKind::Highrise,
-            ScreensaverKind::Bollywood,
-            ScreensaverKind::Rhine,
-            ScreensaverKind::Disco,
-        ];
-
         assert_eq!(saver.tick(0), ScreensaverTick::Inactive);
         let mut now = SCREENSAVER_IDLE_MS;
         assert_eq!(saver.tick(now), ScreensaverTick::Activated);
-        assert_eq!(saver.active_scene_kind(), Some(expected[0]));
 
-        for &next_kind in &expected[1..] {
-            for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-                now += SCREENSAVER_FRAME_MS;
-                assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
-            }
-            assert_eq!(saver.active_scene_kind(), Some(next_kind));
+        let round_one = collect_round(&mut saver, &mut now);
+        for expected_kind in sequential {
+            assert_eq!(
+                round_one.iter().filter(|&&k| k == expected_kind).count(),
+                1,
+                "theme {expected_kind:?} must appear once per round"
+            );
         }
+        assert_ne!(round_one, sequential);
 
-        // Dismissing returns None and reactivating in Auto mode advances to the next scene (Miami).
+        // Transitioning into round two must never repeat the last theme back-to-back.
+        for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+            now += SCREENSAVER_FRAME_MS;
+            assert_eq!(saver.tick(now), ScreensaverTick::FrameAdvanced);
+        }
+        let round_two_first = saver.active_scene_kind().expect("active scene");
+        assert_ne!(round_two_first, round_one[round_one.len() - 1]);
+
+        // Dismissing returns None and reactivating in Auto mode advances to another theme.
         saver.dismiss();
         assert_eq!(saver.active_scene_kind(), None);
         saver.activate_now();
-        assert_eq!(saver.active_scene_kind(), Some(ScreensaverKind::Miami));
+        assert_ne!(saver.active_scene_kind(), Some(round_two_first));
+    }
+
+    #[test]
+    fn auto_mode_shuffle_order_varies_with_activation_timestamp() {
+        let mut first = ArcadeScreensaver::new();
+        assert_eq!(first.tick(0), ScreensaverTick::Inactive);
+        let mut t1 = SCREENSAVER_IDLE_MS;
+        assert_eq!(first.tick(t1), ScreensaverTick::Activated);
+
+        let mut second = ArcadeScreensaver::new();
+        assert_eq!(second.tick(12_345), ScreensaverTick::Inactive);
+        let mut t2 = 12_345 + SCREENSAVER_IDLE_MS;
+        assert_eq!(second.tick(t2), ScreensaverTick::Activated);
+
+        assert_ne!(
+            collect_round(&mut first, &mut t1),
+            collect_round(&mut second, &mut t2)
+        );
     }
 }

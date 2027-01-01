@@ -112,10 +112,24 @@ fn screensaver_activates_during_gameplay_plays_disco_audio_respecting_volume_and
 #[test]
 fn screensaver_renders_black_sky_animated_retro_dancers_and_multicolor_fireworks_with_audio() {
     let mut session = ConsoleSession::new();
+    // Explicitly select DISCO in the Select menu (AUTO -> DISCO) so this test always validates the
+    // Disco scene regardless of Auto's random shuffle order.
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert!(tap(&mut session, PAD_RIGHT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Disco);
+    assert!(tap(&mut session, PAD_SELECT));
+
     let _ = session.tick(0);
     let mut now = SCREENSAVER_IDLE_MS;
     assert!(session.tick(now));
     assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Disco)
+    );
 
     let (w, h) = (640u32, 360u32);
     let (hash_start, bg0) = render_checksum(&session, w, h);
@@ -368,6 +382,7 @@ fn miami_sunset_screensaver_selectable_in_menu_animates_hair_action_and_plays_re
 
 #[test]
 fn auto_screensaver_mode_rotates_across_all_themes() {
+    let all_concrete = &ScreensaverKind::ALL[1..];
     let mut session = ConsoleSession::new();
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
     assert_eq!(session.active_screensaver_scene(), None);
@@ -376,130 +391,36 @@ fn auto_screensaver_mode_rotates_across_all_themes() {
     let mut now = SCREENSAVER_IDLE_MS;
     assert!(session.tick(now));
     assert!(session.is_screensaver_active());
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Disco)
-    );
 
-    // After SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Miami.
+    let mut round_one = Vec::with_capacity(all_concrete.len());
+    round_one.push(session.active_screensaver_scene().expect("active scene"));
+
+    // Every SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to the next
+    // shuffled theme until all 12 concrete themes have been shown once.
+    for _ in 1..all_concrete.len() {
+        for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+            now += SCREENSAVER_FRAME_MS;
+            assert!(session.tick(now));
+        }
+        round_one.push(session.active_screensaver_scene().expect("active scene"));
+    }
+
+    for &kind in all_concrete {
+        assert_eq!(
+            round_one.iter().filter(|&&seen| seen == kind).count(),
+            1,
+            "Auto round must include {kind:?} exactly once"
+        );
+    }
+    assert_ne!(round_one.as_slice(), all_concrete);
+
+    // Starting the second shuffled round must not immediately repeat the previous theme.
     for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
         now += SCREENSAVER_FRAME_MS;
         assert!(session.tick(now));
     }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Miami)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Dj.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Dj)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Midnight.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Midnight)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Ukulele.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Ukulele)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Tokyo.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Tokyo)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Circus.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Circus)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Kirmes.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Kirmes)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Subway.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Subway)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Highrise.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Highrise)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Bollywood.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Bollywood)
-    );
-
-    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Rhine.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Rhine)
-    );
-
-    // And wraps cleanly back to Disco.
-    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
-        now += SCREENSAVER_FRAME_MS;
-        assert!(session.tick(now));
-    }
-    assert_eq!(
-        session.active_screensaver_scene(),
-        Some(ScreensaverKind::Disco)
-    );
+    let round_two_first = session.active_screensaver_scene().expect("active scene");
+    assert_ne!(round_two_first, *round_one.last().unwrap());
 }
 
 #[test]
