@@ -471,6 +471,16 @@ fn auto_screensaver_mode_rotates_across_all_themes() {
         Some(ScreensaverKind::Highrise)
     );
 
+    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Bollywood.
+    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+    }
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Bollywood)
+    );
+
     // And wraps cleanly back to Disco.
     for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
         now += SCREENSAVER_FRAME_MS;
@@ -1122,7 +1132,7 @@ fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_
     let mut session = ConsoleSession::new();
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
 
-    // Open menu, focus SCREENSAVER (index 3), cycle left three times (wraps AUTO -> HIGHRISE -> SUBWAY -> KIRMES).
+    // Open menu, focus SCREENSAVER (index 3), cycle left four times (wraps AUTO -> BOLLYWOOD -> HIGHRISE -> SUBWAY -> KIRMES).
     assert!(tap(&mut session, PAD_SELECT));
     for _ in 0..3 {
         assert!(tap(&mut session, PAD_DOWN));
@@ -1132,6 +1142,8 @@ fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_
     let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
     let _ = session.take_render_dirty();
 
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Bollywood);
     assert!(tap(&mut session, PAD_LEFT));
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Highrise);
     assert!(tap(&mut session, PAD_LEFT));
@@ -1248,7 +1260,7 @@ fn subway_station_party_screensaver_selectable_in_menu_animates_cycle_and_plays_
     let mut session = ConsoleSession::new();
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
 
-    // Open menu, focus SCREENSAVER (index 3), cycle left twice (wraps AUTO -> HIGHRISE -> SUBWAY).
+    // Open menu, focus SCREENSAVER (index 3), cycle left three times (wraps AUTO -> BOLLYWOOD -> HIGHRISE -> SUBWAY).
     assert!(tap(&mut session, PAD_SELECT));
     for _ in 0..3 {
         assert!(tap(&mut session, PAD_DOWN));
@@ -1258,6 +1270,8 @@ fn subway_station_party_screensaver_selectable_in_menu_animates_cycle_and_plays_
     let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
     let _ = session.take_render_dirty();
 
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Bollywood);
     assert!(tap(&mut session, PAD_LEFT));
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Highrise);
     assert!(tap(&mut session, PAD_LEFT));
@@ -1386,7 +1400,7 @@ fn highrise_balcony_party_screensaver_selectable_in_menu_animates_and_plays_audi
     let mut session = ConsoleSession::new();
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
 
-    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> HIGHRISE).
+    // Open menu, focus SCREENSAVER (index 3), cycle left twice (wraps AUTO -> BOLLYWOOD -> HIGHRISE).
     assert!(tap(&mut session, PAD_SELECT));
     for _ in 0..3 {
         assert!(tap(&mut session, PAD_DOWN));
@@ -1396,6 +1410,8 @@ fn highrise_balcony_party_screensaver_selectable_in_menu_animates_and_plays_audi
     let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
     let _ = session.take_render_dirty();
 
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Bollywood);
     assert!(tap(&mut session, PAD_LEFT));
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Highrise);
     assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
@@ -1488,6 +1504,128 @@ fn highrise_balcony_party_screensaver_selectable_in_menu_animates_and_plays_audi
     );
 
     // Muting console master volume silences Highrise audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn bollywood_palace_dance_screensaver_selectable_in_menu_animates_and_plays_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> BOLLYWOOD).
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Bollywood);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_bollywood_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_auto_crc, menu_bollywood_crc,
+        "cycling to BOLLYWOOD in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Bollywood Palace Dance screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Bollywood)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 41_000u64;
+    let mut palace_colors = BTreeSet::new();
+    let mut backdrop_hashes = BTreeSet::new();
+    let mut courtyard_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..140u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 6 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    palace_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Mughal palace domes, marigold garlands & reflecting pool (virtual y=12..118).
+            let (bg_hash, bg_lit) = region_stats(&session, w, h, Rect::new(32, 24, 576, 212));
+            assert!(
+                bg_lit > 20_000,
+                "Mughal marble palace, twilight sky, and reflecting pool must render clearly"
+            );
+            backdrop_hashes.insert(bg_hash);
+
+            // Courtyard Bollywood dance troupe & lead couple (virtual x=40..280, y=122..176).
+            let (dance_hash, dance_lit) =
+                region_stats(&session, w, h, Rect::new(80, 244, 480, 108));
+            assert!(
+                dance_lit > 14_000,
+                "Bollywood lead couple, troupe dancers, and Rangoli courtyard must render clearly"
+            );
+            courtyard_hashes.insert(dance_hash);
+        }
+    }
+
+    assert!(
+        palace_colors.len() >= 16,
+        "Bollywood Palace Dance scene must render rich twilight, marble & festive colors (saw {})",
+        palace_colors.len()
+    );
+    assert!(
+        backdrop_hashes.len() >= 10,
+        "marigold garlands, spotlights, floating diyas, and reflecting pool must animate"
+    );
+    assert!(
+        courtyard_hashes.len() >= 10,
+        "Bollywood lead couple, troupe dancers, dupatta scarf, and petals must animate"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Bollywood dhol, sitar, and ghungroo music must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Bollywood audio cleanly.
     session.restore_audio_volume(AudioVolume::MUTED);
     let mut muted = [[1i16, -1i16]; 64];
     session.mix_stereo_i16(&mut muted);

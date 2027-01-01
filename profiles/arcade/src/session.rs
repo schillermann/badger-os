@@ -617,7 +617,7 @@ impl ConsoleSession {
     }
 
     /// Currently selected [`ScreensaverKind`] (`Auto`, `Disco`, `Miami`, `Dj`, `Midnight`,
-    /// `Ukulele`, `Tokyo`, `Circus`, `Kirmes`, `Subway`, or `Highrise`).
+    /// `Ukulele`, `Tokyo`, `Circus`, `Kirmes`, `Subway`, `Highrise`, or `Bollywood`).
     #[must_use]
     pub const fn screensaver_kind(&self) -> ScreensaverKind {
         self.screensaver.kind()
