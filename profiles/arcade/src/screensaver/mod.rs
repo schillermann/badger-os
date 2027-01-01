@@ -10,6 +10,7 @@ mod kirmes;
 mod miami;
 mod midnight;
 mod particles;
+mod subway;
 mod tokyo;
 mod ukulele;
 
@@ -23,6 +24,7 @@ use dj::DjScene;
 use kirmes::KirmesScene;
 use miami::MiamiScene;
 use midnight::MidnightScene;
+use subway::SubwayScene;
 use tokyo::TokyoScene;
 use ukulele::UkuleleScene;
 
@@ -44,8 +46,9 @@ trait ScreensaverScene {
 /// Selectable Badger Arcade idle screensaver mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreensaverKind {
-    /// Rotates automatically across Disco, Miami, Dj, Midnight, Ukulele, Tokyo, Circus, and Kirmes
-    /// every [`SCREENSAVER_ALTERNATE_FRAMES`] frames (3 minutes) and across consecutive activations.
+    /// Rotates automatically across Disco, Miami, Dj, Midnight, Ukulele, Tokyo, Circus, Kirmes,
+    /// and Subway every [`SCREENSAVER_ALTERNATE_FRAMES`] frames (3 minutes) and across
+    /// consecutive activations.
     #[default]
     Auto,
     /// Retro 70s/80s disco dancers, spinning mirror ball, and New Year's Eve fireworks.
@@ -71,11 +74,15 @@ pub enum ScreensaverKind {
     /// German night Kirmes (funfair / Volksfest) with rotating illuminated Ferris wheel, striped
     /// dome carousel, freefall tower, midway stalls, fairground street-organ music, and Badger cameo.
     Kirmes,
+    /// Underground U-Bahn station where commuters party and dance on the platform around a pulsing
+    /// boombox until the yellow train arrives, board through sliding doors, and are dispatched by
+    /// a uniformed railway attendant holding up the departure paddle before the next crew arrives.
+    Subway,
 }
 
 impl ScreensaverKind {
     /// All available Badger Arcade screensaver modes in menu cycle order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Auto,
         Self::Disco,
         Self::Miami,
@@ -85,6 +92,7 @@ impl ScreensaverKind {
         Self::Tokyo,
         Self::Circus,
         Self::Kirmes,
+        Self::Subway,
     ];
 
     /// Compact uppercase English mode name shown inside the `Select` menu modal.
@@ -100,6 +108,7 @@ impl ScreensaverKind {
             Self::Tokyo => "TOKYO",
             Self::Circus => "CIRCUS",
             Self::Kirmes => "KIRMES",
+            Self::Subway => "SUBWAY",
         }
     }
 
@@ -116,6 +125,7 @@ impl ScreensaverKind {
             Self::Tokyo => 6usize,
             Self::Circus => 7usize,
             Self::Kirmes => 8usize,
+            Self::Subway => 9usize,
         };
         let len = Self::ALL.len();
         let next = if delta < 0 {
@@ -161,6 +171,7 @@ enum ScreensaverTheme {
     Tokyo,
     Circus,
     Kirmes,
+    Subway,
 }
 
 impl ScreensaverTheme {
@@ -173,7 +184,8 @@ impl ScreensaverTheme {
             Self::Ukulele => Self::Tokyo,
             Self::Tokyo => Self::Circus,
             Self::Circus => Self::Kirmes,
-            Self::Kirmes => Self::Disco,
+            Self::Kirmes => Self::Subway,
+            Self::Subway => Self::Disco,
         }
     }
 
@@ -187,6 +199,7 @@ impl ScreensaverTheme {
             Self::Tokyo => ScreensaverKind::Tokyo,
             Self::Circus => ScreensaverKind::Circus,
             Self::Kirmes => ScreensaverKind::Kirmes,
+            Self::Subway => ScreensaverKind::Subway,
         }
     }
 
@@ -200,6 +213,7 @@ impl ScreensaverTheme {
             Self::Tokyo => ActiveScene::Tokyo(TokyoScene::seeded(seed_ms)),
             Self::Circus => ActiveScene::Circus(CircusScene::seeded(seed_ms)),
             Self::Kirmes => ActiveScene::Kirmes(KirmesScene::seeded(seed_ms)),
+            Self::Subway => ActiveScene::Subway(SubwayScene::seeded(seed_ms)),
         }
     }
 }
@@ -228,6 +242,7 @@ enum ActiveScene {
     Tokyo(TokyoScene),
     Circus(CircusScene),
     Kirmes(KirmesScene),
+    Subway(SubwayScene),
 }
 
 macro_rules! dispatch_scene {
@@ -241,6 +256,7 @@ macro_rules! dispatch_scene {
             ActiveScene::Tokyo($s) => $body,
             ActiveScene::Circus($s) => $body,
             ActiveScene::Kirmes($s) => $body,
+            ActiveScene::Subway($s) => $body,
         }
     };
 }
@@ -256,6 +272,7 @@ impl ActiveScene {
             Self::Tokyo(_) => ScreensaverTheme::Tokyo,
             Self::Circus(_) => ScreensaverTheme::Circus,
             Self::Kirmes(_) => ScreensaverTheme::Kirmes,
+            Self::Subway(_) => ScreensaverTheme::Subway,
         }
     }
 
@@ -404,6 +421,7 @@ impl ArcadeScreensaver {
             ScreensaverKind::Circus => ScreensaverTheme::Circus,
             ScreensaverKind::Tokyo => ScreensaverTheme::Tokyo,
             ScreensaverKind::Kirmes => ScreensaverTheme::Kirmes,
+            ScreensaverKind::Subway => ScreensaverTheme::Subway,
         };
         self.mode = Mode::Active {
             last_frame_ms: anchor_ms,
@@ -513,6 +531,7 @@ mod tests {
             ScreensaverKind::Tokyo,
             ScreensaverKind::Circus,
             ScreensaverKind::Kirmes,
+            ScreensaverKind::Subway,
             ScreensaverKind::Disco,
         ];
 

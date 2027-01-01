@@ -451,6 +451,16 @@ fn auto_screensaver_mode_rotates_across_all_themes() {
         Some(ScreensaverKind::Kirmes)
     );
 
+    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Subway.
+    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+    }
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Subway)
+    );
+
     // And wraps cleanly back to Disco.
     for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
         now += SCREENSAVER_FRAME_MS;
@@ -1102,7 +1112,7 @@ fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_
     let mut session = ConsoleSession::new();
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
 
-    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> KIRMES).
+    // Open menu, focus SCREENSAVER (index 3), cycle left twice (wraps AUTO -> SUBWAY -> KIRMES).
     assert!(tap(&mut session, PAD_SELECT));
     for _ in 0..3 {
         assert!(tap(&mut session, PAD_DOWN));
@@ -1112,6 +1122,8 @@ fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_
     let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
     let _ = session.take_render_dirty();
 
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Subway);
     assert!(tap(&mut session, PAD_LEFT));
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Kirmes);
     assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
@@ -1203,6 +1215,142 @@ fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_
     );
 
     // Muting console master volume silences Kirmes audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn subway_station_party_screensaver_selectable_in_menu_animates_cycle_and_plays_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> SUBWAY).
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Subway);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_subway_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_auto_crc, menu_subway_crc,
+        "cycling to SUBWAY in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start U-Bahn Station Party screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Subway)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 31_000u64;
+    let mut station_colors = BTreeSet::new();
+    let mut track_hashes = BTreeSet::new();
+    let mut platform_hashes = BTreeSet::new();
+    let mut attendant_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    // Run through a full U-Bahn cycle (party -> arrive -> board -> dispatch sign -> depart -> empty -> next wave).
+    for step in 0..460u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 12 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    station_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Track & U-Bahn train corridor (virtual y = 56..118).
+            let (track_hash, track_lit) =
+                region_stats(&session, w, h, Rect::new(32, 112, 576, 124));
+            assert!(
+                track_lit > 10_000,
+                "U-Bahn station tiled wall, tracks, and passing yellow train must render clearly"
+            );
+            track_hashes.insert(track_hash);
+
+            // Platform dancers & boombox area (virtual x = 40..270, y = 122..176).
+            let (plat_hash, plat_lit) = region_stats(&session, w, h, Rect::new(80, 244, 460, 108));
+            assert!(
+                plat_lit > 10_000,
+                "U-Bahn platform, yellow safety edge, and dancers must render clearly"
+            );
+            platform_hashes.insert(plat_hash);
+
+            // Railway attendant & raised departure paddle region (virtual x = 280..314, y = 92..154).
+            let (att_hash, att_lit) = region_stats(&session, w, h, Rect::new(560, 184, 68, 124));
+            assert!(
+                att_lit > 1_000,
+                "Bahnbediensteter and departure sign region must render clearly"
+            );
+            attendant_hashes.insert(att_hash);
+        }
+    }
+
+    assert!(
+        station_colors.len() >= 14,
+        "Subway station scene must render rich tiled/yellow/neon colors (saw {})",
+        station_colors.len()
+    );
+    assert!(
+        track_hashes.len() >= 8,
+        "U-Bahn train must roll in, open doors, close doors, and depart smoothly"
+    );
+    assert!(
+        platform_hashes.len() >= 10,
+        "platform party crowd must dance, board, clear out, and return with a new wave"
+    );
+    assert!(
+        attendant_hashes.len() >= 3,
+        "Bahnbediensteter must visibly change posture and raise the departure sign"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "Subway boombox groove & railway FX audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Subway audio cleanly.
     session.restore_audio_volume(AudioVolume::MUTED);
     let mut muted = [[1i16, -1i16]; 64];
     session.mix_stereo_i16(&mut muted);
