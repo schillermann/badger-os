@@ -461,6 +461,16 @@ fn auto_screensaver_mode_rotates_across_all_themes() {
         Some(ScreensaverKind::Subway)
     );
 
+    // After another SCREENSAVER_ALTERNATE_FRAMES (3 minutes), Auto switches seamlessly to Highrise.
+    for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+    }
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Highrise)
+    );
+
     // And wraps cleanly back to Disco.
     for _ in 0..SCREENSAVER_ALTERNATE_FRAMES {
         now += SCREENSAVER_FRAME_MS;
@@ -1112,7 +1122,7 @@ fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_
     let mut session = ConsoleSession::new();
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
 
-    // Open menu, focus SCREENSAVER (index 3), cycle left twice (wraps AUTO -> SUBWAY -> KIRMES).
+    // Open menu, focus SCREENSAVER (index 3), cycle left three times (wraps AUTO -> HIGHRISE -> SUBWAY -> KIRMES).
     assert!(tap(&mut session, PAD_SELECT));
     for _ in 0..3 {
         assert!(tap(&mut session, PAD_DOWN));
@@ -1122,6 +1132,8 @@ fn kirmes_funfair_screensaver_selectable_in_menu_animates_rides_and_plays_organ_
     let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
     let _ = session.take_render_dirty();
 
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Highrise);
     assert!(tap(&mut session, PAD_LEFT));
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Subway);
     assert!(tap(&mut session, PAD_LEFT));
@@ -1236,7 +1248,7 @@ fn subway_station_party_screensaver_selectable_in_menu_animates_cycle_and_plays_
     let mut session = ConsoleSession::new();
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
 
-    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> SUBWAY).
+    // Open menu, focus SCREENSAVER (index 3), cycle left twice (wraps AUTO -> HIGHRISE -> SUBWAY).
     assert!(tap(&mut session, PAD_SELECT));
     for _ in 0..3 {
         assert!(tap(&mut session, PAD_DOWN));
@@ -1246,6 +1258,8 @@ fn subway_station_party_screensaver_selectable_in_menu_animates_cycle_and_plays_
     let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
     let _ = session.take_render_dirty();
 
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Highrise);
     assert!(tap(&mut session, PAD_LEFT));
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Subway);
     assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
@@ -1351,6 +1365,129 @@ fn subway_station_party_screensaver_selectable_in_menu_animates_cycle_and_plays_
     );
 
     // Muting console master volume silences Subway audio cleanly.
+    session.restore_audio_volume(AudioVolume::MUTED);
+    let mut muted = [[1i16, -1i16]; 64];
+    session.mix_stereo_i16(&mut muted);
+    assert!(muted.iter().all(|&frame| frame == [0, 0]));
+
+    // 720p full-frame rendering succeeds cleanly.
+    let mut pixels_720p = vec![0u32; 1280 * 720];
+    let mut fb_720p = SliceFramebuffer::new(&mut pixels_720p, 1280, 720).expect("720p fb");
+    ConsoleCompositor::new().render_dirty(&session, RenderDirty::Full, &mut fb_720p);
+
+    // Waking up returns cleanly to the launcher.
+    assert!(session.handle_input(ConsoleInput::Gamepad(PAD_CONFIRM)));
+    assert!(!session.is_screensaver_active());
+    assert_eq!(session.mode(), ConsoleMode::Launcher);
+}
+
+#[test]
+fn highrise_balcony_party_screensaver_selectable_in_menu_animates_and_plays_audio() {
+    let mut session = ConsoleSession::new();
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Auto);
+
+    // Open menu, focus SCREENSAVER (index 3), cycle left once (wraps AUTO -> HIGHRISE).
+    assert!(tap(&mut session, PAD_SELECT));
+    for _ in 0..3 {
+        assert!(tap(&mut session, PAD_DOWN));
+    }
+    assert_eq!(session.modal(), ConsoleModal::Menu { selected: 3 });
+
+    let (menu_auto_crc, _) = render_checksum(&session, 640, 360);
+    let _ = session.take_render_dirty();
+
+    assert!(tap(&mut session, PAD_LEFT));
+    assert_eq!(session.screensaver_kind(), ScreensaverKind::Highrise);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Modal);
+    let (menu_highrise_crc, _) = render_checksum(&session, 640, 360);
+    assert_ne!(
+        menu_auto_crc, menu_highrise_crc,
+        "cycling to HIGHRISE in menu must visibly update the SCREENSAVER button"
+    );
+
+    // Start Big-City High-Rise Balcony Party screensaver via Confirm (B3).
+    assert!(tap(&mut session, PAD_CONFIRM));
+    assert!(session.is_screensaver_active());
+    assert_eq!(
+        session.active_screensaver_scene(),
+        Some(ScreensaverKind::Highrise)
+    );
+    assert_eq!(session.modal(), ConsoleModal::None);
+    assert_eq!(session.take_render_dirty(), RenderDirty::Full);
+
+    // Releasing B3 must not dismiss the screensaver.
+    assert!(!session.handle_input(ConsoleInput::Gamepad(PAD_IDLE)));
+    assert!(session.is_screensaver_active());
+
+    let (w, h) = (640u32, 360u32);
+    let mut now = 35_000u64;
+    let mut city_colors = BTreeSet::new();
+    let mut tower_hashes = BTreeSet::new();
+    let mut street_hashes = BTreeSet::new();
+    let mut max_pcm_peak = 0u16;
+    let mut pcm = [[0i16; 2]; 256];
+
+    for step in 0..140u32 {
+        now += SCREENSAVER_FRAME_MS;
+        assert!(session.tick(now));
+        session.mix_stereo_i16(&mut pcm);
+        let peak = pcm
+            .iter()
+            .map(|&[l, r]| l.unsigned_abs().max(r.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        max_pcm_peak = max_pcm_peak.max(peak);
+
+        if step % 6 == 0 {
+            let mut pixels = vec![0u32; (w * h) as usize];
+            let mut fb = SliceFramebuffer::new(&mut pixels, w, h).expect("valid framebuffer");
+            ConsoleCompositor::new().render(&session, &mut fb);
+
+            for y in (12..348).step_by(8) {
+                for x in (16..624).step_by(12) {
+                    city_colors.insert(fb.get_pixel(x, y).raw() & 0x00FF_FFFF);
+                }
+            }
+
+            // Centerpiece high-rise facade with balconies & party windows (virtual x=78..242, y=24..148).
+            let (tower_hash, tower_lit) =
+                region_stats(&session, w, h, Rect::new(156, 48, 328, 248));
+            assert!(
+                tower_lit > 20_000,
+                "central high-rise tower, balconies, and party windows must render clearly"
+            );
+            tower_hashes.insert(tower_hash);
+
+            // Big-city night street & passing cars/taxis below (virtual y=156..180).
+            let (street_hash, street_lit) =
+                region_stats(&session, w, h, Rect::new(16, 312, 608, 48));
+            assert!(
+                street_lit > 4_000,
+                "big-city avenue, streetlamps, and passing cars must render clearly"
+            );
+            street_hashes.insert(street_hash);
+        }
+    }
+
+    assert!(
+        city_colors.len() >= 14,
+        "High-Rise Balcony Party scene must render rich urban night & party colors (saw {})",
+        city_colors.len()
+    );
+    assert!(
+        tower_hashes.len() >= 10,
+        "balcony dancers stepping in/out and indoor party windows must animate continuously"
+    );
+    assert!(
+        street_hashes.len() >= 8,
+        "big-city boulevard traffic and lights must animate smoothly"
+    );
+    assert!(
+        max_pcm_peak > 1_200,
+        "High-Rise city-pop & balcony party audio must be clearly audible (peak={max_pcm_peak})"
+    );
+
+    // Muting console master volume silences Highrise audio cleanly.
     session.restore_audio_volume(AudioVolume::MUTED);
     let mut muted = [[1i16, -1i16]; 64];
     session.mix_stereo_i16(&mut muted);
