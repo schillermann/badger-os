@@ -12,6 +12,7 @@ mod kirmes;
 mod miami;
 mod midnight;
 mod particles;
+mod rhine;
 mod subway;
 mod tokyo;
 mod ukulele;
@@ -28,6 +29,7 @@ use highrise::HighriseScene;
 use kirmes::KirmesScene;
 use miami::MiamiScene;
 use midnight::MidnightScene;
+use rhine::RhineScene;
 use subway::SubwayScene;
 use tokyo::TokyoScene;
 use ukulele::UkuleleScene;
@@ -51,8 +53,8 @@ trait ScreensaverScene {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreensaverKind {
     /// Rotates automatically across Disco, Miami, Dj, Midnight, Ukulele, Tokyo, Circus, Kirmes,
-    /// Subway, Highrise, and Bollywood every [`SCREENSAVER_ALTERNATE_FRAMES`] frames (3 minutes)
-    /// and across consecutive activations.
+    /// Subway, Highrise, Bollywood, and Rhine every [`SCREENSAVER_ALTERNATE_FRAMES`] frames (3
+    /// minutes) and across consecutive activations.
     #[default]
     Auto,
     /// Retro 70s/80s disco dancers, spinning mirror ball, and New Year's Eve fireworks.
@@ -90,11 +92,15 @@ pub enum ScreensaverKind {
     /// twilight golden sky, swaying marigold garlands, reflecting pool with floating diyas,
     /// synchronized dance troupe & lead couple, Badger cameo, and dhol/sitar stereo music.
     Bollywood,
+    /// Wooden pier on the Rhine (*Steg am Rhein*) where a festive party boat repeatedly docks,
+    /// lowers its gangway, and celebrates on the sun deck while the sky smoothly cycles through
+    /// day, sunset, starry night, and dawn with party-boat & river audio.
+    Rhine,
 }
 
 impl ScreensaverKind {
     /// All available Badger Arcade screensaver modes in menu cycle order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Auto,
         Self::Disco,
         Self::Miami,
@@ -107,6 +113,7 @@ impl ScreensaverKind {
         Self::Subway,
         Self::Highrise,
         Self::Bollywood,
+        Self::Rhine,
     ];
 
     /// Compact uppercase English mode name shown inside the `Select` menu modal.
@@ -125,6 +132,7 @@ impl ScreensaverKind {
             Self::Subway => "SUBWAY",
             Self::Highrise => "HIGHRISE",
             Self::Bollywood => "BOLLYWOOD",
+            Self::Rhine => "RHINE",
         }
     }
 
@@ -144,6 +152,7 @@ impl ScreensaverKind {
             Self::Subway => 9usize,
             Self::Highrise => 10usize,
             Self::Bollywood => 11usize,
+            Self::Rhine => 12usize,
         };
         let len = Self::ALL.len();
         let next = if delta < 0 {
@@ -192,6 +201,7 @@ enum ScreensaverTheme {
     Subway,
     Highrise,
     Bollywood,
+    Rhine,
 }
 
 impl ScreensaverTheme {
@@ -207,7 +217,8 @@ impl ScreensaverTheme {
             Self::Kirmes => Self::Subway,
             Self::Subway => Self::Highrise,
             Self::Highrise => Self::Bollywood,
-            Self::Bollywood => Self::Disco,
+            Self::Bollywood => Self::Rhine,
+            Self::Rhine => Self::Disco,
         }
     }
 
@@ -224,6 +235,7 @@ impl ScreensaverTheme {
             Self::Subway => ScreensaverKind::Subway,
             Self::Highrise => ScreensaverKind::Highrise,
             Self::Bollywood => ScreensaverKind::Bollywood,
+            Self::Rhine => ScreensaverKind::Rhine,
         }
     }
 
@@ -240,6 +252,7 @@ impl ScreensaverTheme {
             Self::Subway => ActiveScene::Subway(SubwayScene::seeded(seed_ms)),
             Self::Highrise => ActiveScene::Highrise(HighriseScene::seeded(seed_ms)),
             Self::Bollywood => ActiveScene::Bollywood(BollywoodScene::seeded(seed_ms)),
+            Self::Rhine => ActiveScene::Rhine(RhineScene::seeded(seed_ms)),
         }
     }
 }
@@ -271,6 +284,7 @@ enum ActiveScene {
     Subway(SubwayScene),
     Highrise(HighriseScene),
     Bollywood(BollywoodScene),
+    Rhine(RhineScene),
 }
 
 macro_rules! dispatch_scene {
@@ -287,6 +301,7 @@ macro_rules! dispatch_scene {
             ActiveScene::Subway($s) => $body,
             ActiveScene::Highrise($s) => $body,
             ActiveScene::Bollywood($s) => $body,
+            ActiveScene::Rhine($s) => $body,
         }
     };
 }
@@ -305,6 +320,7 @@ impl ActiveScene {
             Self::Subway(_) => ScreensaverTheme::Subway,
             Self::Highrise(_) => ScreensaverTheme::Highrise,
             Self::Bollywood(_) => ScreensaverTheme::Bollywood,
+            Self::Rhine(_) => ScreensaverTheme::Rhine,
         }
     }
 
@@ -456,6 +472,7 @@ impl ArcadeScreensaver {
             ScreensaverKind::Subway => ScreensaverTheme::Subway,
             ScreensaverKind::Highrise => ScreensaverTheme::Highrise,
             ScreensaverKind::Bollywood => ScreensaverTheme::Bollywood,
+            ScreensaverKind::Rhine => ScreensaverTheme::Rhine,
         };
         self.mode = Mode::Active {
             last_frame_ms: anchor_ms,
@@ -568,6 +585,7 @@ mod tests {
             ScreensaverKind::Subway,
             ScreensaverKind::Highrise,
             ScreensaverKind::Bollywood,
+            ScreensaverKind::Rhine,
             ScreensaverKind::Disco,
         ];
 

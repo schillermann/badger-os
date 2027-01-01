@@ -27,6 +27,18 @@ pub(super) const fn scale_color(c: Color, num: u16) -> Color {
     )
 }
 
+/// Linearly blends between `a` (`t = 0`) and `b` (`t = 256`) without floating point.
+#[inline]
+pub(super) const fn lerp_color(a: Color, b: Color, t: u16) -> Color {
+    let t = if t > 256 { 256 } else { t };
+    let inv = 256 - t;
+    Color::rgb(
+        ((a.red() as u16 * inv + b.red() as u16 * t) >> 8) as u8,
+        ((a.green() as u16 * inv + b.green() as u16 * t) >> 8) as u8,
+        ((a.blue() as u16 * inv + b.blue() as u16 * t) >> 8) as u8,
+    )
+}
+
 /// 16-step smooth periodic integer wave table (`-4..=4` or `-3..=3`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Wave16(&'static [i32; 16]);
