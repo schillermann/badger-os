@@ -398,6 +398,7 @@ struct FirstBootRunner<'c, 's> {
     console: &'c mut HardwareConsole<'s>,
     gate: FirstBootGate,
     power: AcpiPowerMachine,
+    clock: &'c mut LiveRtcClock,
     resources: Option<FirstBootResources>,
 }
 
@@ -406,12 +407,14 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
         console: &'c mut HardwareConsole<'s>,
         gate: FirstBootGate,
         power: AcpiPowerMachine,
+        clock: &'c mut LiveRtcClock,
         resources: Option<FirstBootResources>,
     ) -> Self {
         Self {
             console,
             gate,
             power,
+            clock,
             resources,
         }
     }
@@ -420,6 +423,7 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
         console: &'c mut HardwareConsole<'s>,
         storage_label: &'static str,
         power: AcpiPowerMachine,
+        clock: &'c mut LiveRtcClock,
         resources: FirstBootResources,
     ) -> Self {
         let visual = VisualPreferences::standard().with_display_scale(console.display_scale());
@@ -427,11 +431,15 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
             console,
             FirstBootGate::new(storage_label, visual),
             power,
+            clock,
             Some(resources),
         )
     }
 
     fn run(mut self) -> GatedDesktop<'static, AcpiPowerMachine> {
+        let _ = self.gate.update_clock(self.clock.as_str());
+        self.console.sync_layout(self.gate.keyboard_layout());
+        self.console.sync_visual(self.gate.visual());
         let gate = &self.gate;
         self.console.present_full(|fb| {
             let _ = gate.render_into(fb);
@@ -442,6 +450,11 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
                 if let Some(gated) = self.handle_input(input, &mut demand) {
                     return gated;
                 }
+            }
+            if self.clock.poll_if_due(trap::timer_ticks())
+                && self.gate.update_clock(self.clock.as_str())
+            {
+                demand = demand.merge(FrameDemand::ViewportOnly);
             }
             let gate = &self.gate;
             self.console.apply_demand(demand, |fb| {
@@ -460,6 +473,8 @@ impl<'c, 's> FirstBootRunner<'c, 's> {
         match self.gate.apply(input, screen) {
             FirstBootOutcome::Unchanged => None,
             FirstBootOutcome::Changed => {
+                self.console.sync_layout(self.gate.keyboard_layout());
+                self.console.sync_visual(self.gate.visual());
                 *demand = demand.merge(FrameDemand::ViewportOnly);
                 None
             }
@@ -610,6 +625,9 @@ pub fn run_interactive_desktop(
                 &mut live_welcome,
             );
 
+            let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
+            let _ = clock.refresh_now();
+
             let mut gated = match boot_state {
                 StorageBootState::LiveDemoReady {
                     mounted,
@@ -631,13 +649,14 @@ pub fn run_interactive_desktop(
                 StorageBootState::NeedsFirstBoot {
                     storage_label,
                     resources,
-                } => FirstBootRunner::new(&mut console, storage_label, power, resources).run(),
+                } => {
+                    FirstBootRunner::new(&mut console, storage_label, power, &mut clock, resources)
+                        .run()
+                }
             };
             gated.set_display_scale(console.display_scale());
             gated.set_connected_gamepads(console.connected_gamepads());
 
-            let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
-            let _ = clock.refresh_now();
             InteractiveDesktop::new(console, gated, clock, audio).run()
         },
     );

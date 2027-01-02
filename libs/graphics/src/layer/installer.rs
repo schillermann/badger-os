@@ -14,16 +14,14 @@ use core::fmt::Write;
 use super::bar::ShortcutRow;
 use super::cards::{FilledBox, SharpBordered};
 use super::gate::GateRenderReport;
-use super::overlay::{PowerActionList, PowerModalCard};
-use super::pill::{PillBadgeSlot, PillPowerSlot, PillTriggerState};
+use super::pill::{CompactPowerModal, CompactStatusPill};
 use crate::font::{DiagonalGradient, Font};
 use crate::scene::{
     BannerCopy, DiskSizeLabel, FixedText, InstallerChrome, InstallerDetail, InstallerFooter,
-    InstallerGeometry, InstallerIssue, InstallerLanguage, InstallerMode, InstallerPillAction,
-    InstallerPillGeometry, InstallerPillLayout, InstallerPowerAction, InstallerProgress,
-    InstallerScene, InstallerStep, InstallerStrings, InstallerTarget, InstallerView, LanguageFocus,
-    LanguageOptionCopy, OutcomeFocus, PartitionBarCopy, PowerModalGeometry, PreFlightErrorFocus,
-    ReviewFocus, SlotVisualRole, StepBadgeState,
+    InstallerGeometry, InstallerIssue, InstallerLanguage, InstallerMode, InstallerPillGeometry,
+    InstallerPillLayout, InstallerProgress, InstallerScene, InstallerStep, InstallerStrings,
+    InstallerTarget, InstallerView, LanguageFocus, LanguageOptionCopy, OutcomeFocus,
+    PartitionBarCopy, PreFlightErrorFocus, ReviewFocus, SlotVisualRole, StepBadgeState,
 };
 use crate::surface::{
     ClippedFramebuffer, Color, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect,
@@ -1526,97 +1524,7 @@ impl<L: InstallerLayer> InstallerLayer for InstallerCardLayer<L> {
     }
 }
 
-/// Immutable [`Drawable`] painting the installer's flush-left top-corner Status Pill using the
-/// shared desktop [`PillBadgeSlot`] & [`PillPowerSlot`] widgets (zero `bool` parameters).
-#[derive(Clone, Copy)]
-struct InstallerStatusPill<'a> {
-    geom: InstallerPillGeometry,
-    clock: &'a str,
-    language_label: &'a str,
-    chrome: InstallerChrome,
-    theme: DesktopTheme,
-}
-
-impl<'a> InstallerStatusPill<'a> {
-    const fn new(
-        geom: InstallerPillGeometry,
-        clock: &'a str,
-        language_label: &'a str,
-        chrome: InstallerChrome,
-        theme: DesktopTheme,
-    ) -> Self {
-        Self {
-            geom,
-            clock,
-            language_label,
-            chrome,
-            theme,
-        }
-    }
-}
-
-impl Drawable for InstallerStatusPill<'_> {
-    fn draw<F: Framebuffer>(&self, fb: &mut F) {
-        let pill = self.geom.bounds();
-        let pill_border = if self.chrome.is_status_pill() {
-            self.theme.accent
-        } else {
-            self.theme.pill_border
-        };
-        SharpBordered::new(FilledBox::new(pill, self.theme.pill_bg), pill, pill_border).draw(fb);
-
-        let font = self.theme.chrome_font();
-        let text_y = pill
-            .y()
-            .saturating_add(pill.height().saturating_sub(font.line_height()) / 2);
-        let mut clipped = ClippedFramebuffer::new(fb, pill.inset(2));
-        if !self.clock.is_empty() {
-            font.paint_text(
-                &mut clipped,
-                pill.x().saturating_add(10),
-                text_y,
-                self.clock,
-                self.theme.text,
-            );
-        }
-
-        if let Some(sep_x) = self.geom.divider_x() {
-            clipped.fill_rect(
-                Rect::new(
-                    sep_x,
-                    pill.y().saturating_add(6),
-                    1,
-                    pill.height().saturating_sub(12),
-                ),
-                self.theme.border_soft,
-            );
-        }
-
-        let focused_action = self.chrome.pill_action();
-        if let Some(lang_rect) = self.geom.language_button() {
-            let lang_state = if focused_action == Some(InstallerPillAction::Language) {
-                PillTriggerState::Focused
-            } else {
-                PillTriggerState::Idle
-            };
-            PillBadgeSlot::new(lang_rect, self.language_label, lang_state, self.theme)
-                .draw(&mut clipped);
-        }
-
-        if let Some(power_rect) = self.geom.power_button() {
-            let power_state = if focused_action == Some(InstallerPillAction::Power) {
-                PillTriggerState::Focused
-            } else if self.chrome.is_power_modal() {
-                PillTriggerState::Active
-            } else {
-                PillTriggerState::Idle
-            };
-            PillPowerSlot::new(power_rect, power_state, self.theme).draw(&mut clipped);
-        }
-    }
-}
-
-/// [`InstallerLayer`] decorator painting only the flush-left top-corner Installer Status Pill
+/// [`InstallerLayer`] decorator painting only the shared flush-left top-corner Status Pill
 /// above `origin`.
 #[derive(Clone, Copy, Debug)]
 pub struct InstallerStatusPillLayer<L> {
@@ -1643,7 +1551,7 @@ impl<L: InstallerLayer> InstallerLayer for InstallerStatusPillLayer<L> {
         } else {
             scene.chrome()
         };
-        InstallerStatusPill::new(
+        CompactStatusPill::new(
             pill_geom,
             scene.clock(),
             scene.language_code(),
@@ -1654,7 +1562,7 @@ impl<L: InstallerLayer> InstallerLayer for InstallerStatusPillLayer<L> {
     }
 }
 
-/// [`InstallerLayer`] decorator painting only the shared centered Trusted-Path [`PowerModalCard`]
+/// [`InstallerLayer`] decorator painting only the shared centered Trusted-Path [`CompactPowerModal`]
 /// above `origin` when [`InstallerChrome::PowerModal`] is open.
 #[derive(Clone, Copy, Debug)]
 pub struct InstallerPowerModalLayer<L> {
@@ -1676,14 +1584,7 @@ impl<L: InstallerLayer> InstallerLayer for InstallerPowerModalLayer<L> {
             return;
         }
         if let Some(selected) = scene.chrome().selected_power_action() {
-            let modal_geom = PowerModalGeometry::compute(screen, InstallerPowerAction::ALL.len());
-            PowerModalCard::new(
-                modal_geom,
-                PowerActionList::new(&InstallerPowerAction::POWER_ACTIONS, selected.index()),
-                scene.power_copy(),
-                scene.theme(),
-            )
-            .draw(fb);
+            CompactPowerModal::new(screen, selected, scene.power_copy(), scene.theme()).draw(fb);
         }
     }
 }
@@ -1768,7 +1669,10 @@ mod tests {
     use badger_abi::LanguageTag;
 
     use super::*;
-    use crate::scene::{InstallerPhase, InstallerProgress, InstallerTarget, InstallerVersion};
+    use crate::scene::{
+        InstallerPhase, InstallerPowerAction, InstallerProgress, InstallerTarget, InstallerVersion,
+        PowerModalGeometry,
+    };
     use crate::surface::{PixelChecksum, SliceFramebuffer};
     use crate::theme::ThemeMode;
 

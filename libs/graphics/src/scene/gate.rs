@@ -797,7 +797,7 @@ impl<C: GateControls> GateControls for GatePassphraseControls<C> {
             return self.origin.command(focus, event);
         };
         if stroke.modifiers().is_plain() {
-            if let Some(ch) = stroke.text().filter(|c| c.is_ascii_graphic() || *c == ' ') {
+            if let Some(ch) = stroke.text().filter(|c| !c.is_control()) {
                 return Some(RealmGateCommand::TypeChar(ch));
             }
         }

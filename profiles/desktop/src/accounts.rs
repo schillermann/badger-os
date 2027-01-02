@@ -141,50 +141,110 @@ pub enum AccountFault {
     CorruptRegistry,
 }
 
-/// Shared editable fixed-capacity ASCII username buffer reused by First-Boot Setup and the
+/// Private fixed-capacity UTF-8 byte slot shared by [`AccountNameBuffer`] and [`PassphraseBuffer`]
+/// (zero duplicated UTF-8 push/pop/zeroize logic).
+struct Utf8Slot<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Utf8Slot<N> {
+    const fn empty() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+
+    fn char_count(&self) -> usize {
+        self.bytes[..self.len]
+            .iter()
+            .filter(|&&b| (b & 0xC0) != 0x80)
+            .count()
+    }
+
+    fn push_char(&mut self, ch: char) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        let mut encoded = [0u8; 4];
+        let src = ch.encode_utf8(&mut encoded).as_bytes();
+        if self.len.saturating_add(src.len()) > N {
+            return false;
+        }
+        self.bytes[self.len..self.len + src.len()].copy_from_slice(src);
+        self.len += src.len();
+        true
+    }
+
+    fn pop(&mut self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let mut next_len = self.len - 1;
+        while next_len > 0 && (self.bytes[next_len] & 0xC0) == 0x80 {
+            next_len -= 1;
+        }
+        self.bytes[next_len..self.len].fill(0);
+        self.len = next_len;
+        true
+    }
+
+    fn clear(&mut self) -> bool {
+        let had = self.len > 0;
+        self.bytes.fill(0);
+        self.len = 0;
+        had
+    }
+
+    fn take(&mut self) -> Self {
+        let mut out = Self::empty();
+        out.bytes[..self.len].copy_from_slice(&self.bytes[..self.len]);
+        out.len = self.len;
+        self.clear();
+        out
+    }
+}
+
+/// Shared editable fixed-capacity UTF-8 username buffer reused by First-Boot Setup and the
 /// Operator Console Create-User form.
 pub(crate) struct AccountNameBuffer {
-    bytes: [u8; MAX_ACCOUNT_NAME_LEN],
-    len: usize,
+    slot: Utf8Slot<MAX_ACCOUNT_NAME_LEN>,
 }
 
 impl AccountNameBuffer {
     pub(crate) const fn empty() -> Self {
         Self {
-            bytes: [0; MAX_ACCOUNT_NAME_LEN],
-            len: 0,
+            slot: Utf8Slot::empty(),
         }
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+        self.slot.as_str()
     }
 
-    pub(crate) fn push_ascii(&mut self, ch: char) -> bool {
-        if (ch.is_ascii_graphic() || ch == ' ') && self.len < self.bytes.len() {
-            self.bytes[self.len] = ch as u8;
-            self.len += 1;
-            true
-        } else {
-            false
-        }
+    pub(crate) fn push_char(&mut self, ch: char) -> bool {
+        self.slot.push_char(ch)
     }
 
     pub(crate) fn pop(&mut self) -> bool {
-        if self.len > 0 {
-            self.len -= 1;
-            self.bytes[self.len] = 0;
-            true
-        } else {
-            false
-        }
+        self.slot.pop()
     }
 
     pub(crate) fn clear(&mut self) -> bool {
-        let had = self.len > 0;
-        self.bytes.fill(0);
-        self.len = 0;
-        had
+        self.slot.clear()
     }
 
     pub(crate) fn parse(&self) -> Result<AccountName, AccountFault> {
@@ -192,50 +252,37 @@ impl AccountNameBuffer {
     }
 }
 
-/// Encapsulated fixed-capacity passphrase buffer that zeroizes its memory on clear and [`Drop`].
+/// Encapsulated fixed-capacity UTF-8 passphrase buffer that zeroizes its memory on clear and [`Drop`].
 pub(crate) struct PassphraseBuffer {
-    bytes: [u8; 64],
-    len: usize,
+    slot: Utf8Slot<64>,
 }
 
 impl PassphraseBuffer {
     pub(crate) const fn empty() -> Self {
         Self {
-            bytes: [0; 64],
-            len: 0,
+            slot: Utf8Slot::empty(),
         }
     }
 
-    pub(crate) const fn len(&self) -> usize {
-        self.len
+    /// Number of typed Unicode scalar values (used for masked `*` display).
+    pub(crate) fn len(&self) -> usize {
+        self.slot.char_count()
     }
 
     pub(crate) const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.slot.is_empty()
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.slot.as_bytes()
     }
 
-    pub(crate) fn push_ascii(&mut self, ch: char) -> bool {
-        if ch.is_ascii() && !ch.is_ascii_control() && self.len < self.bytes.len() {
-            self.bytes[self.len] = ch as u8;
-            self.len += 1;
-            true
-        } else {
-            false
-        }
+    pub(crate) fn push_char(&mut self, ch: char) -> bool {
+        self.slot.push_char(ch)
     }
 
     pub(crate) fn pop(&mut self) -> bool {
-        if self.len > 0 {
-            self.len -= 1;
-            self.bytes[self.len] = 0;
-            true
-        } else {
-            false
-        }
+        self.slot.pop()
     }
 
     pub(crate) fn matches(&self, other: &Self) -> bool {
@@ -243,16 +290,13 @@ impl PassphraseBuffer {
     }
 
     pub(crate) fn take(&mut self) -> Self {
-        let mut out = Self::empty();
-        out.bytes[..self.len].copy_from_slice(&self.bytes[..self.len]);
-        out.len = self.len;
-        self.zeroize();
-        out
+        Self {
+            slot: self.slot.take(),
+        }
     }
 
     pub(crate) fn zeroize(&mut self) {
-        self.bytes.fill(0);
-        self.len = 0;
+        let _ = self.slot.clear();
     }
 }
 
@@ -262,7 +306,7 @@ impl Drop for PassphraseBuffer {
     }
 }
 
-/// Validated, zero-heap, immutable user display name (`1..=24` printable ASCII characters).
+/// Validated, zero-heap, immutable user display name (`1..=24` UTF-8 bytes, printable characters).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AccountName {
     bytes: [u8; MAX_ACCOUNT_NAME_LEN],
@@ -274,13 +318,14 @@ impl AccountName {
         Self { bytes, len }
     }
 
-    /// Parses and validates a trimmed printable ASCII account name (`1..=24` bytes).
+    /// Parses and validates a trimmed printable UTF-8 account name (`1..=24` bytes).
     pub fn parse(raw: &str) -> Result<Self, AccountFault> {
-        let src = raw.trim().as_bytes();
+        let trimmed = raw.trim();
+        let src = trimmed.as_bytes();
         if src.is_empty() || src.len() > MAX_ACCOUNT_NAME_LEN {
             return Err(AccountFault::InvalidName);
         }
-        if !src.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        if !trimmed.chars().all(|c| !c.is_control()) {
             return Err(AccountFault::InvalidName);
         }
         let mut bytes = [0u8; MAX_ACCOUNT_NAME_LEN];

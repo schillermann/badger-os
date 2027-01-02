@@ -3,14 +3,22 @@
 //! Shown strictly once when persistent `badger-store` Partition 4 is still unformatted / empty.
 //! Collects Device Owner Name + Password (+ Confirmation), keeping raw password bytes strictly
 //! inside the trusted desktop gate (only masked bullet lengths enter [`FirstBootScene`]).
+//!
+//! Shares the exact same top-left Status Pill (`HH:MM | EN/DE | ⏻`) and centered Trusted-Path
+//! Power modal chrome ([`InstallerChrome`], [`InstallerStatusBar`], [`InstallerPillGeometry`])
+//! as the System Installer so visual and interaction changes apply uniformly across both screens.
+
+use badger_abi::LanguageTag;
 
 use crate::scene::{
-    GateGeometry, GatePowerMenuState, GatePowerOption, InputEvent, KeyCode, VerticalDirection,
+    InputEvent, InstallerChrome, InstallerLanguage, InstallerPillGeometry, InstallerPillLayout,
+    InstallerPowerAction, InstallerStatusBar, InstallerStrings, KeyCode, KeyHint, KeyStroke,
+    NavDirection, PowerModalCopy, PowerModalGeometry, VerticalDirection,
 };
 use crate::surface::Rect;
 use crate::theme::{DesktopTheme, UiScale};
 
-/// Active keyboard focus target on the First-Boot Setup screen when the Power menu is closed.
+/// Active keyboard focus target inside the centered First-Boot Setup card.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SetupFocus {
     /// Device owner display name input box (default).
@@ -22,20 +30,17 @@ pub enum SetupFocus {
     ConfirmPassphrase,
     /// Primary `CREATE OWNER & FORMAT` action button.
     CreateButton,
-    /// Top-left `⏻ POWER` corner trigger.
-    PowerTrigger,
 }
 
 impl SetupFocus {
-    /// Advances focus cyclically across the First-Boot Setup controls.
+    /// Advances focus cyclically across the First-Boot Setup form controls.
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::OwnerName => Self::Passphrase,
             Self::Passphrase => Self::ConfirmPassphrase,
             Self::ConfirmPassphrase => Self::CreateButton,
-            Self::CreateButton => Self::PowerTrigger,
-            Self::PowerTrigger => Self::OwnerName,
+            Self::CreateButton => Self::OwnerName,
         }
     }
 
@@ -49,71 +54,49 @@ impl SetupFocus {
     }
 }
 
-/// Encapsulated First-Boot Setup chrome state pairing active focus with the corner Power popover.
+/// Encapsulated First-Boot Setup chrome state pairing active card focus with the shared
+/// pre-session [`InstallerChrome`] (top-left Status Pill & centered Trusted-Path Power modal).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SetupChrome {
     focus: SetupFocus,
-    power_menu: GatePowerMenuState,
+    bar: InstallerChrome,
 }
 
 impl SetupChrome {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(focus: SetupFocus, power_menu: GatePowerMenuState) -> Self {
-        Self { focus, power_menu }
+    pub const fn new(focus: SetupFocus, bar: InstallerChrome) -> Self {
+        Self { focus, bar }
     }
 
-    /// Active keyboard focus target.
+    /// Active card form focus target.
     #[must_use]
     pub const fn focus(self) -> SetupFocus {
         self.focus
     }
 
-    /// Corner Power menu popover state.
+    /// Shared top-left Status Pill & Power modal chrome state.
     #[must_use]
-    pub const fn power_menu(self) -> GatePowerMenuState {
-        self.power_menu
+    pub const fn bar(self) -> InstallerChrome {
+        self.bar
     }
 
-    /// Returns a copy advancing focus cyclically with the Power menu closed.
+    /// Returns a copy advancing form focus cyclically on the card.
     #[must_use]
     pub const fn next_focus(self) -> Self {
-        Self::new(self.focus.next(), GatePowerMenuState::Closed)
+        Self::new(self.focus.next(), InstallerChrome::Card)
     }
 
-    /// Returns a copy focusing `target` with the Power menu closed.
+    /// Returns a copy focusing `target` on the card.
     #[must_use]
     pub const fn with_focus(self, target: SetupFocus) -> Self {
-        Self::new(target, GatePowerMenuState::Closed)
+        Self::new(target, InstallerChrome::Card)
     }
 
-    /// Returns a copy toggling between the Setup card (`OwnerName`) and the top-left `⏻ POWER`
-    /// corner (`PowerTrigger`).
+    /// Returns a copy updating only the shared Status Pill / Power modal chrome state.
     #[must_use]
-    pub const fn toggle_region(self) -> Self {
-        let next = match self.focus {
-            SetupFocus::PowerTrigger => SetupFocus::OwnerName,
-            _ => SetupFocus::PowerTrigger,
-        };
-        Self::new(next, GatePowerMenuState::Closed)
-    }
-
-    /// Opens the corner Power menu popover.
-    #[must_use]
-    pub const fn open_power_menu(self) -> Self {
-        Self::new(SetupFocus::PowerTrigger, GatePowerMenuState::open())
-    }
-
-    /// Steps the highlighted option vertically inside the open Power menu.
-    #[must_use]
-    pub fn step_power_menu(self, direction: VerticalDirection) -> Self {
-        Self::new(self.focus, self.power_menu.step(direction))
-    }
-
-    /// Closes the corner Power menu while preserving focus.
-    #[must_use]
-    pub const fn close_power_menu(self) -> Self {
-        Self::new(self.focus, GatePowerMenuState::Closed)
+    pub const fn with_bar(self, bar: InstallerChrome) -> Self {
+        Self::new(self.focus, bar)
     }
 }
 
@@ -134,16 +117,10 @@ pub enum SetupStatus {
 }
 
 impl SetupStatus {
-    /// Human-readable uppercase status line rendered inside the First-Boot Setup card.
+    /// Human-readable uppercase English status line (convenience fallback).
     #[must_use]
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Ready => "CREATE DEVICE OWNER TO FORMAT STORAGE",
-            Self::EmptyName => "ENTER A VALID OWNER NAME",
-            Self::EmptyPassphrase => "ENTER A PASSWORD FOR DEVICE OWNER",
-            Self::PassphraseMismatch => "PASSWORDS DO NOT MATCH - TRY AGAIN",
-            Self::StorageError => "STORAGE FORMAT FAILED - CHECK DISK",
-        }
+        SetupStrings::ENGLISH.status_label(self)
     }
 
     /// Returns `true` when this status indicates a validation or storage error.
@@ -153,8 +130,149 @@ impl SetupStatus {
     }
 }
 
+/// Localized static copy for the First-Boot Setup screen (strictly 4 cohesive fields, resolved
+/// at the scene boundary so [`crate::FirstBootCompositor`] stays 100% language-agnostic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetupStrings {
+    labels: [&'static str; 5],
+    statuses: [&'static str; 5],
+    card_hints: &'static [KeyHint],
+    status_pill_hints: &'static [KeyHint],
+}
+
+impl SetupStrings {
+    const EN_CARD_HINTS: [KeyHint; 4] = [
+        KeyHint::new("TAB", "NEXT"),
+        KeyHint::new("ENTER", "CONFIRM"),
+        KeyHint::new("ALT+S", "STATUS"),
+        KeyHint::new("ALT+P", "POWER"),
+    ];
+    const DE_CARD_HINTS: [KeyHint; 4] = [
+        KeyHint::new("TAB", "WEITER"),
+        KeyHint::new("ENTER", "BESTÄTIGEN"),
+        KeyHint::new("ALT+S", "STATUS"),
+        KeyHint::new("ALT+P", "ENERGIE"),
+    ];
+    const EN_STATUS_PILL_HINTS: [KeyHint; 5] = [
+        KeyHint::new("A/D/TAB", "SELECT"),
+        KeyHint::new("ENTER", "OPEN"),
+        KeyHint::new("L", "LANG"),
+        KeyHint::new("H", "THEME"),
+        KeyHint::new("ESC", "BACK"),
+    ];
+    const DE_STATUS_PILL_HINTS: [KeyHint; 5] = [
+        KeyHint::new("A/D/TAB", "WÄHLEN"),
+        KeyHint::new("ENTER", "ÖFFNEN"),
+        KeyHint::new("L", "SPRACHE"),
+        KeyHint::new("H", "DESIGN"),
+        KeyHint::new("ESC", "ZURÜCK"),
+    ];
+
+    /// Canonical English First-Boot Setup copy.
+    pub const ENGLISH: Self = Self {
+        labels: [
+            "BADGER OS - FIRST-BOOT SETUP",
+            "DEVICE OWNER NAME:",
+            "PASSWORD:",
+            "CONFIRM PASSWORD:",
+            "CREATE OWNER & FORMAT",
+        ],
+        statuses: [
+            "CREATE DEVICE OWNER TO FORMAT STORAGE",
+            "ENTER A VALID OWNER NAME",
+            "ENTER A PASSWORD FOR DEVICE OWNER",
+            "PASSWORDS DO NOT MATCH - TRY AGAIN",
+            "STORAGE FORMAT FAILED - CHECK DISK",
+        ],
+        card_hints: &Self::EN_CARD_HINTS,
+        status_pill_hints: &Self::EN_STATUS_PILL_HINTS,
+    };
+
+    /// Canonical German First-Boot Setup copy.
+    pub const GERMAN: Self = Self {
+        labels: [
+            "BADGER OS - ERSTEINRICHTUNG",
+            "GERÄTEEIGENTÜMER (NAME):",
+            "PASSWORT:",
+            "PASSWORT BESTÄTIGEN:",
+            "EIGENTÜMER ANLEGEN & FORMATIEREN",
+        ],
+        statuses: [
+            "EIGENTÜMER ANLEGEN, UM SPEICHER ZU FORMATIEREN",
+            "BITTE EINEN GÜLTIGEN NAMEN EINGEBEN",
+            "BITTE EIN PASSWORT EINGEBEN",
+            "PASSWÖRTER STIMMEN NICHT ÜBEREIN",
+            "SPEICHERFORMATIERUNG FEHLGESCHLAGEN",
+        ],
+        card_hints: &Self::DE_CARD_HINTS,
+        status_pill_hints: &Self::DE_STATUS_PILL_HINTS,
+    };
+
+    /// Resolves localized First-Boot Setup strings for `language` (falling back to English).
+    #[must_use]
+    pub fn for_language(language: LanguageTag) -> Self {
+        if language == LanguageTag::DE {
+            Self::GERMAN
+        } else {
+            Self::ENGLISH
+        }
+    }
+
+    /// Card header title.
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        self.labels[0]
+    }
+
+    /// Owner name input label.
+    #[must_use]
+    pub const fn owner_label(self) -> &'static str {
+        self.labels[1]
+    }
+
+    /// Password input label.
+    #[must_use]
+    pub const fn password_label(self) -> &'static str {
+        self.labels[2]
+    }
+
+    /// Password confirmation input label.
+    #[must_use]
+    pub const fn confirm_label(self) -> &'static str {
+        self.labels[3]
+    }
+
+    /// Primary submit button label.
+    #[must_use]
+    pub const fn create_button(self) -> &'static str {
+        self.labels[4]
+    }
+
+    /// Localized feedback line for `status`.
+    #[must_use]
+    pub const fn status_label(self, status: SetupStatus) -> &'static str {
+        match status {
+            SetupStatus::Ready => self.statuses[0],
+            SetupStatus::EmptyName => self.statuses[1],
+            SetupStatus::EmptyPassphrase => self.statuses[2],
+            SetupStatus::PassphraseMismatch => self.statuses[3],
+            SetupStatus::StorageError => self.statuses[4],
+        }
+    }
+
+    /// Bottom shortcut bar hints for the active chrome region (`None` while Power modal is open).
+    #[must_use]
+    pub const fn footer_hints(self, chrome: InstallerChrome) -> Option<&'static [KeyHint]> {
+        match chrome {
+            InstallerChrome::Card => Some(self.card_hints),
+            InstallerChrome::StatusPill(_) => Some(self.status_pill_hints),
+            InstallerChrome::PowerModal(_) => None,
+        }
+    }
+}
+
 /// Deterministic layout geometry for the centered First-Boot Setup card (strictly 5 fields;
-/// top-left corner `⏻ POWER` pill reuses [`GateGeometry`]).
+/// top-left Status Pill reuses [`InstallerPillGeometry`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SetupGeometry {
     card: Rect,
@@ -184,7 +302,7 @@ impl SetupGeometry {
     }
 
     /// Secondary constructor computing centered First-Boot Setup bounds for `screen` at native
-    /// `ui_scale` above the persistent bottom shortcuts bar.
+    /// `ui_scale` above the persistent bottom shortcuts bar and below the top-left Status Pill.
     #[must_use]
     pub const fn compute_with_scale(screen: Rect, ui_scale: UiScale) -> Self {
         let s = ui_scale.factor();
@@ -205,7 +323,11 @@ impl SetupGeometry {
         } else {
             screen.width()
         };
-        let card_h = if stage_h > 40 {
+        let min_top = InstallerPillGeometry::TOP_CLEARANCE;
+        let max_h = stage_h.saturating_sub(min_top.saturating_add(12));
+        let card_h = if max_h > 0 && max_h < pref_h {
+            max_h
+        } else if stage_h > 40 {
             let avail = stage_h - 40;
             if avail < pref_h {
                 avail
@@ -218,9 +340,15 @@ impl SetupGeometry {
         let card_x = screen
             .x()
             .saturating_add(screen.width().saturating_sub(card_w) / 2);
-        let card_y = screen
+        let centered_y = screen
             .y()
             .saturating_add(stage_h.saturating_sub(card_h) / 2);
+        let floor_y = screen.y().saturating_add(min_top);
+        let card_y = if centered_y < floor_y && floor_y.saturating_add(card_h) <= stage_h {
+            floor_y
+        } else {
+            centered_y
+        };
         let card = Rect::new(card_x, card_y, card_w, card_h);
 
         let pad_x = 16u32.saturating_mul(s);
@@ -350,30 +478,64 @@ impl<'a> SetupFields<'a> {
     }
 }
 
-/// Immutable per-frame snapshot of the First-Boot Setup screen (strictly 4 cohesive fields).
+/// Immutable per-frame snapshot of the First-Boot Setup screen (strictly 5 cohesive fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FirstBootScene<'a> {
     fields: SetupFields<'a>,
     status: SetupStatus,
-    chrome: SetupChrome,
+    focus: SetupFocus,
+    bar: InstallerStatusBar,
     theme: DesktopTheme,
 }
 
 impl<'a> FirstBootScene<'a> {
     /// Code-free primary constructor.
     #[must_use]
-    pub const fn new(
+    pub const fn from_parts(
         fields: SetupFields<'a>,
         status: SetupStatus,
-        chrome: SetupChrome,
+        focus: SetupFocus,
+        bar: InstallerStatusBar,
         theme: DesktopTheme,
     ) -> Self {
         Self {
             fields,
             status,
-            chrome,
+            focus,
+            bar,
             theme,
         }
+    }
+
+    /// Secondary constructor resolving status-bar language and clock for `language`.
+    #[must_use]
+    pub fn for_language(
+        fields: SetupFields<'a>,
+        status: SetupStatus,
+        chrome: SetupChrome,
+        clock: &str,
+        language: LanguageTag,
+        theme: DesktopTheme,
+    ) -> Self {
+        let lang = InstallerLanguage::from_tag(language);
+        Self::from_parts(
+            fields,
+            status,
+            chrome.focus(),
+            InstallerStatusBar::with_clock(chrome.bar(), lang, clock),
+            theme,
+        )
+    }
+
+    /// Convenience constructor defaulting to English with an empty clock string.
+    #[must_use]
+    pub fn new(
+        fields: SetupFields<'a>,
+        status: SetupStatus,
+        chrome: SetupChrome,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self::for_language(fields, status, chrome, "", LanguageTag::EN, theme)
     }
 
     /// Entered form fields & storage badge.
@@ -388,10 +550,28 @@ impl<'a> FirstBootScene<'a> {
         self.status
     }
 
-    /// Focus & corner Power popover chrome state.
+    /// Combined form focus & shared Status Pill / Power modal chrome state.
     #[must_use]
     pub const fn chrome(&self) -> SetupChrome {
-        self.chrome
+        SetupChrome::new(self.focus, self.bar.chrome())
+    }
+
+    /// Shared top-left Status Pill snapshot (chrome, language, clock).
+    #[must_use]
+    pub const fn status_bar(&self) -> &InstallerStatusBar {
+        &self.bar
+    }
+
+    /// Resolved localized card copy for the active status-bar language.
+    #[must_use]
+    pub fn strings(&self) -> SetupStrings {
+        SetupStrings::for_language(self.bar.language().tag())
+    }
+
+    /// Resolved localized shared Power modal copy for the active status-bar language.
+    #[must_use]
+    pub fn power_copy(&self) -> PowerModalCopy {
+        InstallerStrings::power_modal_copy_for(self.bar.language().tag())
     }
 
     /// Active Calm Light / Calm Dark color palette.
@@ -408,37 +588,48 @@ pub enum SetupCommand {
     TypeChar(char),
     /// Delete the last character from the focused field.
     Backspace,
-    /// Clear the currently focused field (or focus `OwnerName` when on a button).
+    /// Clear the currently focused field.
     ClearField,
-    /// Advance focus cyclically (`Tab`).
+    /// Advance form focus cyclically (`Tab`).
     CycleFocus,
     /// Advance to the next form field or submit when on `ConfirmPassphrase`/`CreateButton`.
     AdvanceOrSubmit,
     /// Explicitly submit the First-Boot Setup form (e.g. clicking `CREATE OWNER & FORMAT`).
     Submit,
-    /// Move focus directly to `target`.
+    /// Move focus directly to `target` on the card.
     FocusField(SetupFocus),
-    /// Toggle between the Setup card and the top-left `⏻ POWER` trigger (`Alt+A`/`Alt+D`).
-    ToggleRegion,
-    /// Open the corner Power menu popover.
-    OpenPowerMenu,
-    /// Move highlight vertically inside the open Power menu.
-    StepPowerMenu(VerticalDirection),
-    /// Execute the highlighted [`GatePowerOption`].
-    ConfirmPowerMenu,
-    /// Dismiss the open Power menu.
-    DismissPowerMenu,
-    /// Execute a specific [`GatePowerOption`] directly.
-    SelectPowerOption(GatePowerOption),
+    /// Toggle active language & keyboard layout (`EN` <-> `DE`).
+    CycleLanguage,
+    /// Cycle theme (`Light` -> `Dark` -> `HighContrast`) via `Alt+H` or `H` in Status Pill.
+    CycleTheme,
+    /// Move keyboard focus into the shared top-left Status Pill (`Alt+S`).
+    FocusStatusPill,
+    /// Return keyboard focus from the Status Pill back to the card (`Alt+A` / `Escape`).
+    FocusCard,
+    /// Step horizontally between Status Pill actions (`A`/`D` or `Left`/`Right` / `Tab`).
+    StepStatusPill(NavDirection),
+    /// Activate the highlighted Status Pill action (`Enter` / `Space`).
+    ConfirmStatusPill,
+    /// Open the shared centered Trusted-Path Power modal (`Alt+P` or clicking `⏻`).
+    OpenPowerModal,
+    /// Step highlight vertically inside the open Power modal.
+    StepPowerModal(VerticalDirection),
+    /// Execute the highlighted [`InstallerPowerAction`].
+    ConfirmPowerModal,
+    /// Dismiss the open Power modal.
+    DismissPowerModal,
+    /// Execute a specific [`InstallerPowerAction`] directly.
+    SelectPowerAction(InstallerPowerAction),
 }
 
 /// Pure, zero-heap decoder translating raw [`InputEvent`]s into [`SetupCommand`]s for the
-/// First-Boot Setup screen (keyboard + pointer + corner Power popover).
+/// First-Boot Setup screen (card + shared top-left Status Pill + shared centered Power modal).
 #[derive(Clone, Copy, Debug)]
 pub struct SetupInputControls {
     setup_geom: SetupGeometry,
-    gate_geom: GateGeometry,
-    menu: GatePowerMenuState,
+    pill: Option<InstallerPillGeometry>,
+    power_modal: PowerModalGeometry,
+    bar: InstallerChrome,
 }
 
 impl SetupInputControls {
@@ -446,41 +637,51 @@ impl SetupInputControls {
     #[must_use]
     pub const fn new(
         setup_geom: SetupGeometry,
-        gate_geom: GateGeometry,
-        menu: GatePowerMenuState,
+        pill: Option<InstallerPillGeometry>,
+        power_modal: PowerModalGeometry,
+        bar: InstallerChrome,
     ) -> Self {
         Self {
             setup_geom,
-            gate_geom,
-            menu,
+            pill,
+            power_modal,
+            bar,
         }
     }
 
-    /// Secondary constructor computing layout geometries directly from `screen` at native
-    /// `ui_scale`.
+    /// Secondary constructor computing layout geometries directly from `screen`, `pill_layout`,
+    /// `bar`, and `ui_scale`.
     #[must_use]
     pub const fn for_screen_scaled(
         screen: Rect,
-        menu: GatePowerMenuState,
+        pill_layout: InstallerPillLayout,
+        bar: InstallerChrome,
         ui_scale: UiScale,
     ) -> Self {
         Self::new(
             SetupGeometry::compute_with_scale(screen, ui_scale),
-            GateGeometry::compute_with_scale(screen, ui_scale),
-            menu,
+            InstallerPillGeometry::compute(screen, pill_layout),
+            PowerModalGeometry::compute(screen, InstallerPowerAction::ALL.len()),
+            bar,
         )
     }
 
-    /// Secondary constructor computing layout geometries directly from `screen` at
-    /// [`UiScale::standard`].
+    /// Secondary constructor computing layout geometries at [`UiScale::standard`].
     #[must_use]
-    pub const fn for_screen(screen: Rect, menu: GatePowerMenuState) -> Self {
-        Self::for_screen_scaled(screen, menu, UiScale::standard())
+    pub const fn for_screen(
+        screen: Rect,
+        pill_layout: InstallerPillLayout,
+        bar: InstallerChrome,
+    ) -> Self {
+        Self::for_screen_scaled(screen, pill_layout, bar, UiScale::standard())
     }
 
     /// Decodes `event` under `focus` into a semantic [`SetupCommand`].
     #[must_use]
     pub fn command(&self, focus: SetupFocus, event: InputEvent) -> Option<SetupCommand> {
+        if self.bar.is_power_modal() {
+            return self.power_modal_command(event);
+        }
         match event {
             InputEvent::PointerClick { x, y } => self.pointer_command(x, y),
             InputEvent::Key(stroke) => self.key_command(focus, stroke),
@@ -488,12 +689,51 @@ impl SetupInputControls {
         }
     }
 
+    fn power_modal_command(&self, event: InputEvent) -> Option<SetupCommand> {
+        match event {
+            InputEvent::PointerClick { x, y } => match self
+                .power_modal
+                .option_index_at(x, y)
+                .and_then(InstallerPowerAction::from_index)
+            {
+                Some(action) => Some(SetupCommand::SelectPowerAction(action)),
+                None => Some(SetupCommand::DismissPowerModal),
+            },
+            InputEvent::Key(stroke) => {
+                if stroke.is_plain_ascii('w') || stroke.is_plain_code(KeyCode::ArrowUp) {
+                    Some(SetupCommand::StepPowerModal(VerticalDirection::Up))
+                } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
+                    Some(SetupCommand::StepPowerModal(VerticalDirection::Down))
+                } else if let Some(dir) = stroke.tab_vertical() {
+                    Some(SetupCommand::StepPowerModal(dir))
+                } else if stroke.is_plain_code(KeyCode::Enter) {
+                    Some(SetupCommand::ConfirmPowerModal)
+                } else if stroke.is_plain_code(KeyCode::Escape) {
+                    Some(SetupCommand::DismissPowerModal)
+                } else {
+                    None
+                }
+            }
+            InputEvent::Gamepad(_) => None,
+        }
+    }
+
+    fn pill_click(&self, x: u32, y: u32) -> Option<SetupCommand> {
+        let pill = self.pill?;
+        if pill.language_button().is_some_and(|r| r.contains(x, y)) {
+            Some(SetupCommand::CycleLanguage)
+        } else if pill.power_button().is_some_and(|r| r.contains(x, y)) {
+            Some(SetupCommand::OpenPowerModal)
+        } else if pill.bounds().contains(x, y) {
+            Some(SetupCommand::FocusStatusPill)
+        } else {
+            None
+        }
+    }
+
     fn pointer_command(&self, x: u32, y: u32) -> Option<SetupCommand> {
-        if self.menu.is_open() {
-            return match self.gate_geom.power_option_at(x, y) {
-                Some(opt) => Some(SetupCommand::SelectPowerOption(opt)),
-                None => Some(SetupCommand::DismissPowerMenu),
-            };
+        if let Some(cmd) = self.pill_click(x, y) {
+            return Some(cmd);
         }
         if self.setup_geom.create_button().contains(x, y) {
             Some(SetupCommand::Submit)
@@ -503,50 +743,60 @@ impl SetupInputControls {
             Some(SetupCommand::FocusField(SetupFocus::Passphrase))
         } else if self.setup_geom.confirm_rect().contains(x, y) {
             Some(SetupCommand::FocusField(SetupFocus::ConfirmPassphrase))
-        } else if self.gate_geom.power_trigger().contains(x, y) {
-            Some(SetupCommand::OpenPowerMenu)
+        } else if self.bar.is_status_pill() {
+            Some(SetupCommand::FocusCard)
         } else {
             None
         }
     }
 
-    fn key_command(
-        &self,
-        focus: SetupFocus,
-        stroke: crate::scene::KeyStroke,
-    ) -> Option<SetupCommand> {
-        if self.menu.is_open() {
-            return if stroke.is_plain_ascii('w') || stroke.is_plain_code(KeyCode::ArrowUp) {
-                Some(SetupCommand::StepPowerMenu(VerticalDirection::Up))
-            } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
-                Some(SetupCommand::StepPowerMenu(VerticalDirection::Down))
-            } else if stroke.is_plain_code(KeyCode::Tab) {
-                let dir = if stroke.modifiers().shift() {
-                    VerticalDirection::Up
-                } else {
-                    VerticalDirection::Down
-                };
-                Some(SetupCommand::StepPowerMenu(dir))
-            } else if stroke.is_plain_code(KeyCode::Enter) {
-                Some(SetupCommand::ConfirmPowerMenu)
-            } else if stroke.is_plain_code(KeyCode::Escape) {
-                Some(SetupCommand::DismissPowerMenu)
-            } else {
-                None
-            };
+    fn focused_pill_key(stroke: KeyStroke) -> Option<SetupCommand> {
+        if let Some(action) = super::controls::StatusPillKeyAction::from_stroke(stroke) {
+            return Some(match action {
+                super::controls::StatusPillKeyAction::Step(dir) => {
+                    SetupCommand::StepStatusPill(dir)
+                }
+                super::controls::StatusPillKeyAction::Confirm => SetupCommand::ConfirmStatusPill,
+            });
         }
-        if stroke.is_plain_code(KeyCode::Tab) {
-            return Some(SetupCommand::CycleFocus);
+        if stroke.is_plain_ascii('l') {
+            Some(SetupCommand::CycleLanguage)
+        } else if stroke.is_plain_ascii('h') {
+            Some(SetupCommand::CycleTheme)
+        } else if stroke.is_plain_ascii('p') {
+            Some(SetupCommand::OpenPowerModal)
+        } else if stroke.is_plain_code(KeyCode::Escape) {
+            Some(SetupCommand::FocusCard)
+        } else {
+            None
         }
-        if stroke.is_alt_symbol('a') || stroke.is_alt_symbol('d') {
-            return Some(SetupCommand::ToggleRegion);
+    }
+
+    fn key_command(&self, focus: SetupFocus, stroke: KeyStroke) -> Option<SetupCommand> {
+        if stroke.is_alt_symbol('s') {
+            return Some(SetupCommand::FocusStatusPill);
+        }
+        if stroke.is_alt_symbol('a') {
+            return Some(SetupCommand::FocusCard);
+        }
+        if stroke.is_alt_symbol('p') {
+            return Some(SetupCommand::OpenPowerModal);
+        }
+        if stroke.is_alt_symbol('h') {
+            return Some(SetupCommand::CycleTheme);
         }
         if stroke.modifiers().is_alt_shortcut() {
             return None;
         }
+        if self.bar.is_status_pill() {
+            return Self::focused_pill_key(stroke);
+        }
+        if stroke.is_plain_code(KeyCode::Tab) {
+            return Some(SetupCommand::CycleFocus);
+        }
         if focus.is_text_field() {
             if stroke.modifiers().is_plain() {
-                if let Some(ch) = stroke.text().filter(|c| c.is_ascii_graphic() || *c == ' ') {
+                if let Some(ch) = stroke.text().filter(|c| !c.is_control()) {
                     return Some(SetupCommand::TypeChar(ch));
                 }
             }
@@ -564,7 +814,6 @@ impl SetupInputControls {
         if stroke.is_plain_code(KeyCode::Enter) {
             return match focus {
                 SetupFocus::CreateButton => Some(SetupCommand::Submit),
-                SetupFocus::PowerTrigger => Some(SetupCommand::OpenPowerMenu),
                 _ => None,
             };
         }

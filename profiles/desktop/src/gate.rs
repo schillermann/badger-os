@@ -250,7 +250,7 @@ impl RealmGate {
         }
         match command {
             RealmGateCommand::TypeChar(ch) => {
-                if self.passphrase.push_ascii(ch) {
+                if self.passphrase.push_char(ch) {
                     if self.status == RealmGateStatus::Rejected {
                         self.status = RealmGateStatus::Ready;
                     }

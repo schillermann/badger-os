@@ -2,10 +2,13 @@
 //! Settings trigger, and `⏻` Power trigger) composed from immutable [`Drawable`] glyphs.
 
 use super::cards::{FilledBox, SharpBordered};
+use super::overlay::{PowerActionList, PowerModalCard};
 use super::RenderLayer;
 use crate::font::Font;
 use crate::scene::{
-    AudioTelemetry, DesktopLayoutMetrics, DesktopScene, NavFocus, PillGeometry, StatusPillAction,
+    AudioTelemetry, DesktopLayoutMetrics, DesktopScene, InstallerChrome, InstallerPillAction,
+    InstallerPillGeometry, InstallerPowerAction, NavFocus, PillGeometry, PowerModalCopy,
+    PowerModalGeometry, StatusPillAction,
 };
 use crate::shape::{
     AntiAliased, Capsule, Difference, Disc, Intersection, Ring, Rotated45, RoundedRectShape, Shape,
@@ -740,5 +743,135 @@ impl<L: RenderLayer> RenderLayer for StatusPillLayer<L> {
             )
             .draw(&mut clipped);
         }
+    }
+}
+
+/// Shared flush-left top-corner Status Pill (`HH:MM | EN/DE | ⏻`) rendered identically across
+/// pre-session screens ([`crate::InstallerCompositor`] and [`crate::FirstBootCompositor`]).
+#[derive(Clone, Copy)]
+pub(super) struct CompactStatusPill<'a> {
+    geom: InstallerPillGeometry,
+    clock: &'a str,
+    language_label: &'a str,
+    chrome: InstallerChrome,
+    theme: DesktopTheme,
+}
+
+impl<'a> CompactStatusPill<'a> {
+    pub(super) const fn new(
+        geom: InstallerPillGeometry,
+        clock: &'a str,
+        language_label: &'a str,
+        chrome: InstallerChrome,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            geom,
+            clock,
+            language_label,
+            chrome,
+            theme,
+        }
+    }
+}
+
+impl Drawable for CompactStatusPill<'_> {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let pill = self.geom.bounds();
+        let pill_border = if self.chrome.is_status_pill() {
+            self.theme.accent
+        } else {
+            self.theme.pill_border
+        };
+        SharpBordered::new(FilledBox::new(pill, self.theme.pill_bg), pill, pill_border).draw(fb);
+
+        let font = self.theme.chrome_font();
+        let text_y = pill
+            .y()
+            .saturating_add(pill.height().saturating_sub(font.line_height()) / 2);
+        let mut clipped = ClippedFramebuffer::new(fb, pill.inset(2));
+        if !self.clock.is_empty() {
+            font.paint_text(
+                &mut clipped,
+                pill.x().saturating_add(10),
+                text_y,
+                self.clock,
+                self.theme.text,
+            );
+        }
+
+        if let Some(sep_x) = self.geom.divider_x() {
+            clipped.fill_rect(
+                Rect::new(
+                    sep_x,
+                    pill.y().saturating_add(6),
+                    1,
+                    pill.height().saturating_sub(12),
+                ),
+                self.theme.border_soft,
+            );
+        }
+
+        let focused_action = self.chrome.pill_action();
+        if let Some(lang_rect) = self.geom.language_button() {
+            let lang_state = if focused_action == Some(InstallerPillAction::Language) {
+                PillTriggerState::Focused
+            } else {
+                PillTriggerState::Idle
+            };
+            PillBadgeSlot::new(lang_rect, self.language_label, lang_state, self.theme)
+                .draw(&mut clipped);
+        }
+
+        if let Some(power_rect) = self.geom.power_button() {
+            let power_state = if focused_action == Some(InstallerPillAction::Power) {
+                PillTriggerState::Focused
+            } else if self.chrome.is_power_modal() {
+                PillTriggerState::Active
+            } else {
+                PillTriggerState::Idle
+            };
+            PillPowerSlot::new(power_rect, power_state, self.theme).draw(&mut clipped);
+        }
+    }
+}
+
+/// Shared centered Trusted-Path Power modal (`Restart` / `Shut Down` / `Cancel`) rendered
+/// identically across pre-session screens ([`crate::InstallerCompositor`] and
+/// [`crate::FirstBootCompositor`]).
+#[derive(Clone, Copy)]
+pub(super) struct CompactPowerModal {
+    screen: Rect,
+    selected: InstallerPowerAction,
+    power_copy: PowerModalCopy,
+    theme: DesktopTheme,
+}
+
+impl CompactPowerModal {
+    pub(super) const fn new(
+        screen: Rect,
+        selected: InstallerPowerAction,
+        power_copy: PowerModalCopy,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            screen,
+            selected,
+            power_copy,
+            theme,
+        }
+    }
+}
+
+impl Drawable for CompactPowerModal {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let modal_geom = PowerModalGeometry::compute(self.screen, InstallerPowerAction::ALL.len());
+        PowerModalCard::new(
+            modal_geom,
+            PowerActionList::new(&InstallerPowerAction::POWER_ACTIONS, self.selected.index()),
+            self.power_copy,
+            self.theme,
+        )
+        .draw(fb);
     }
 }

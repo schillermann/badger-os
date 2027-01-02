@@ -1727,6 +1727,17 @@ pub enum InstallerPillLayout {
 }
 
 impl InstallerPillLayout {
+    /// Resolves the interactive pill layout from optional `HH:MM` wall-clock text (shared by
+    /// non-busy Installer screens and First-Boot Setup).
+    #[must_use]
+    pub fn for_clock(clock: &str) -> Self {
+        if clock.is_empty() {
+            Self::ActionsOnly
+        } else {
+            Self::ClockAndActions
+        }
+    }
+
     /// Resolves the exact pill layout from the active `view` and wall-clock text.
     #[must_use]
     pub fn for_state(view: InstallerView, clock: &str) -> Self {

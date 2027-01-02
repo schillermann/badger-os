@@ -1,24 +1,18 @@
 //! Composable First-Boot Device Owner Setup compositor rendering [`FirstBootScene`] onto any
-//! [`Framebuffer`] with the same Calm Light/Dark palette and top-left `⏻ POWER` corner trigger
-//! as [`crate::RealmGateCompositor`].
+//! [`Framebuffer`] with the same Calm Light/Dark palette, shared top-left Status Pill
+//! ([`CompactStatusPill`]), and centered Trusted-Path Power modal ([`CompactPowerModal`]) as
+//! [`crate::InstallerCompositor`].
 
 use super::bar::BottomShortcutBar;
 use super::cards::{FilledBox, SharpBordered};
-use super::gate::{
-    GatePowerMenuPopover, GatePowerTriggerPill, GateRenderReport, GATE_POWER_MENU_HINTS,
-};
+use super::gate::GateRenderReport;
+use super::pill::{CompactPowerModal, CompactStatusPill};
 use crate::font::{DiagonalGradient, Font};
 use crate::scene::{
-    FirstBootScene, GateGeometry, GatePowerMenuState, KeyHint, SetupFocus, SetupGeometry,
+    FirstBootScene, InstallerPillGeometry, InstallerPillLayout, SetupFocus, SetupGeometry,
 };
 use crate::surface::{ClippedFramebuffer, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect};
 use crate::theme::DesktopTheme;
-
-const SETUP_FORM_HINTS: [KeyHint; 3] = [
-    KeyHint::new("TAB", "NEXT"),
-    KeyHint::new("ENTER", "CONFIRM"),
-    KeyHint::new("ALT+A/D", "POWER"),
-];
 
 /// Honest algebraic content of a [`SetupInputBox`] (zero mutually-exclusive `Option` leaks).
 #[derive(Clone, Copy)]
@@ -74,7 +68,7 @@ impl Drawable for SetupInputBox<'_> {
         )
         .draw(fb);
         let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
-        let mut buf = [b' '; 40];
+        let mut buf = [b' '; 64];
         let end = match self.content {
             InputFieldContent::Masked(count) => {
                 let stars = count.min(buf.len() - 1);
@@ -87,9 +81,16 @@ impl Drawable for SetupInputBox<'_> {
                 }
             }
             InputFieldContent::Plain(text) => {
-                let bytes = text.as_bytes();
-                let len = bytes.len().min(buf.len() - 1);
-                buf[..len].copy_from_slice(&bytes[..len]);
+                let mut len = 0usize;
+                for ch in text.chars() {
+                    let mut tmp = [0u8; 4];
+                    let encoded = ch.encode_utf8(&mut tmp).as_bytes();
+                    if len + encoded.len() >= buf.len() {
+                        break;
+                    }
+                    buf[len..len + encoded.len()].copy_from_slice(encoded);
+                    len += encoded.len();
+                }
                 if self.focused {
                     buf[len] = b'_';
                     len + 1
@@ -118,14 +119,16 @@ impl Drawable for SetupInputBox<'_> {
 #[derive(Clone, Copy)]
 struct FirstBootHeader<'a> {
     rect: Rect,
+    title: &'a str,
     storage_label: &'a str,
     theme: DesktopTheme,
 }
 
 impl<'a> FirstBootHeader<'a> {
-    const fn new(rect: Rect, storage_label: &'a str, theme: DesktopTheme) -> Self {
+    const fn new(rect: Rect, title: &'a str, storage_label: &'a str, theme: DesktopTheme) -> Self {
         Self {
             rect,
+            title,
             storage_label,
             theme,
         }
@@ -150,7 +153,7 @@ impl Drawable for FirstBootHeader<'_> {
             fb,
             self.rect.x().saturating_add(12u32.saturating_mul(s)),
             self.rect.y().saturating_add(6u32.saturating_mul(s)),
-            "BADGER OS - FIRST-BOOT SETUP",
+            self.title,
             self.theme.accent,
         );
         font.paint_text(
@@ -163,25 +166,27 @@ impl Drawable for FirstBootHeader<'_> {
     }
 }
 
-/// Immutable [`Drawable`] painting the primary `CREATE OWNER & FORMAT` button.
+/// Immutable [`Drawable`] painting the primary submit button.
 #[derive(Clone, Copy)]
-struct CreateOwnerButton {
+struct CreateOwnerButton<'a> {
     rect: Rect,
+    label: &'a str,
     focused: bool,
     theme: DesktopTheme,
 }
 
-impl CreateOwnerButton {
-    const fn new(rect: Rect, focused: bool, theme: DesktopTheme) -> Self {
+impl<'a> CreateOwnerButton<'a> {
+    const fn new(rect: Rect, label: &'a str, focused: bool, theme: DesktopTheme) -> Self {
         Self {
             rect,
+            label,
             focused,
             theme,
         }
     }
 }
 
-impl Drawable for CreateOwnerButton {
+impl Drawable for CreateOwnerButton<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let (bg, border, ink) = if self.focused {
             (self.theme.accent, self.theme.text, self.theme.card_bg)
@@ -189,9 +194,9 @@ impl Drawable for CreateOwnerButton {
             (self.theme.accent_soft, self.theme.accent, self.theme.accent)
         };
         SharpBordered::new(FilledBox::new(self.rect, bg), self.rect, border).draw(fb);
+        let mut clipped = ClippedFramebuffer::new(fb, self.rect.inset(2));
         let font = self.theme.chrome_font();
-        let label = "CREATE OWNER & FORMAT";
-        let text_w = font.measure_width(label);
+        let text_w = font.measure_width(self.label);
         let text_x = self
             .rect
             .x()
@@ -200,7 +205,7 @@ impl Drawable for CreateOwnerButton {
             .rect
             .y()
             .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
-        font.paint_text(fb, text_x, text_y, label, ink);
+        font.paint_text(&mut clipped, text_x, text_y, self.label, ink);
     }
 }
 
@@ -221,6 +226,7 @@ impl Drawable for FirstBootCard<'_> {
     fn draw<F: Framebuffer>(&self, fb: &mut F) {
         let card = self.geometry.card();
         let theme = self.scene.theme();
+        let strings = self.scene.strings();
         SharpBordered::new(
             SharpBordered::new(
                 FilledBox::new(card, theme.card_bg),
@@ -241,25 +247,26 @@ impl Drawable for FirstBootCard<'_> {
             card.width().saturating_sub(4),
             44u32.saturating_mul(s),
         );
-        FirstBootHeader::new(header, fields.storage_label(), theme).draw(&mut clipped);
+        FirstBootHeader::new(header, strings.title(), fields.storage_label(), theme)
+            .draw(&mut clipped);
 
         let font = theme.chrome_font();
         let inner_x = card.x().saturating_add(16u32.saturating_mul(s));
         let chrome = self.scene.chrome();
         let focus = chrome.focus();
-        let menu_open = chrome.power_menu().is_open();
+        let card_active = chrome.bar().is_card();
 
         font.paint_text(
             &mut clipped,
             inner_x,
             card.y().saturating_add(58u32.saturating_mul(s)),
-            "DEVICE OWNER NAME:",
+            strings.owner_label(),
             theme.text_muted,
         );
         SetupInputBox::plain(
             self.geometry.name_rect(),
             fields.owner_name(),
-            !menu_open && focus == SetupFocus::OwnerName,
+            card_active && focus == SetupFocus::OwnerName,
             theme,
         )
         .draw(&mut clipped);
@@ -268,13 +275,13 @@ impl Drawable for FirstBootCard<'_> {
             &mut clipped,
             inner_x,
             card.y().saturating_add(104u32.saturating_mul(s)),
-            "PASSWORD:",
+            strings.password_label(),
             theme.text_muted,
         );
         SetupInputBox::masked(
             self.geometry.passphrase_rect(),
             fields.passphrase_len(),
-            !menu_open && focus == SetupFocus::Passphrase,
+            card_active && focus == SetupFocus::Passphrase,
             theme,
         )
         .draw(&mut clipped);
@@ -283,20 +290,21 @@ impl Drawable for FirstBootCard<'_> {
             &mut clipped,
             inner_x,
             card.y().saturating_add(148u32.saturating_mul(s)),
-            "CONFIRM PASSWORD:",
+            strings.confirm_label(),
             theme.text_muted,
         );
         SetupInputBox::masked(
             self.geometry.confirm_rect(),
             fields.confirm_len(),
-            !menu_open && focus == SetupFocus::ConfirmPassphrase,
+            card_active && focus == SetupFocus::ConfirmPassphrase,
             theme,
         )
         .draw(&mut clipped);
 
         CreateOwnerButton::new(
             self.geometry.create_button(),
-            !menu_open && focus == SetupFocus::CreateButton,
+            strings.create_button(),
+            card_active && focus == SetupFocus::CreateButton,
             theme,
         )
         .draw(&mut clipped);
@@ -311,7 +319,7 @@ impl Drawable for FirstBootCard<'_> {
             &mut clipped,
             inner_x,
             card.y().saturating_add(242u32.saturating_mul(s)),
-            status.label(),
+            strings.status_label(status),
             status_ink,
         );
     }
@@ -349,24 +357,25 @@ impl FirstBootCompositor {
         let setup_geom = SetupGeometry::compute_with_scale(screen, ui_scale);
         FirstBootCard::new(setup_geom, scene).draw(&mut tracked);
 
-        let chrome = scene.chrome();
-        let bar_hints: &[KeyHint] = if chrome.power_menu().is_open() {
-            &GATE_POWER_MENU_HINTS
-        } else {
-            &SETUP_FORM_HINTS
-        };
-        BottomShortcutBar::new(screen, bar_hints, theme).draw(&mut tracked);
+        let bar = scene.status_bar();
+        if let Some(hints) = scene.strings().footer_hints(bar.chrome()) {
+            BottomShortcutBar::new(screen, hints, theme).draw(&mut tracked);
+        }
 
-        let gate_geom = GateGeometry::compute_with_scale(screen, ui_scale);
-        GatePowerTriggerPill::new(
-            gate_geom.power_trigger(),
-            chrome.focus() == SetupFocus::PowerTrigger,
-            chrome.power_menu().is_open(),
-            theme,
-        )
-        .draw(&mut tracked);
-        if let GatePowerMenuState::Open { selected } = chrome.power_menu() {
-            GatePowerMenuPopover::new(gate_geom, selected, theme).draw(&mut tracked);
+        let pill_layout = InstallerPillLayout::for_clock(bar.clock());
+        if let Some(pill_geom) = InstallerPillGeometry::compute(screen, pill_layout) {
+            CompactStatusPill::new(
+                pill_geom,
+                bar.clock(),
+                bar.language().code(),
+                bar.chrome(),
+                theme,
+            )
+            .draw(&mut tracked);
+        }
+
+        if let Some(selected) = bar.chrome().selected_power_action() {
+            CompactPowerModal::new(screen, selected, scene.power_copy(), theme).draw(&mut tracked);
         }
 
         GateRenderReport::new(tracked.dirty_rect(), tracked.pixels_written())
@@ -375,23 +384,27 @@ impl FirstBootCompositor {
 
 #[cfg(test)]
 mod tests {
+    use badger_abi::LanguageTag;
+
     use super::*;
-    use crate::scene::{SetupChrome, SetupFields, SetupFocus, SetupStatus};
+    use crate::scene::{InstallerChrome, SetupChrome, SetupFields, SetupFocus, SetupStatus};
     use crate::surface::{PixelChecksum, SliceFramebuffer};
     use crate::theme::ThemeMode;
 
     #[test]
-    fn first_boot_compositor_renders_fields_error_status_and_corner_power_popover() {
+    fn first_boot_compositor_renders_shared_status_pill_german_and_power_modal() {
         let mut pixels = [0u32; 480 * 360];
         let compositor = FirstBootCompositor::new();
         let theme = DesktopTheme::for_mode(ThemeMode::Light);
 
         let hash_ready = {
             let mut fb = SliceFramebuffer::new(&mut pixels, 480, 360).unwrap();
-            let scene = FirstBootScene::new(
+            let scene = FirstBootScene::for_language(
                 SetupFields::new("Alice", 0, 0, "SATA AHCI PARTITION 4"),
                 SetupStatus::Ready,
-                SetupChrome::new(SetupFocus::OwnerName, GatePowerMenuState::Closed),
+                SetupChrome::new(SetupFocus::OwnerName, InstallerChrome::Card),
+                "14:25",
+                LanguageTag::EN,
                 theme,
             );
             let report = compositor.render(&scene, &mut fb);
@@ -400,12 +413,26 @@ mod tests {
             PixelChecksum::new(&pixels).value()
         };
 
+        let hash_german = {
+            let mut fb = SliceFramebuffer::new(&mut pixels, 480, 360).unwrap();
+            let scene = FirstBootScene::for_language(
+                SetupFields::new("Alice", 0, 0, "SATA AHCI PARTITION 4"),
+                SetupStatus::Ready,
+                SetupChrome::new(SetupFocus::OwnerName, InstallerChrome::Card),
+                "14:25",
+                LanguageTag::DE,
+                theme,
+            );
+            compositor.render(&scene, &mut fb);
+            PixelChecksum::new(&pixels).value()
+        };
+
         let hash_err = {
             let mut fb = SliceFramebuffer::new(&mut pixels, 480, 360).unwrap();
             let scene = FirstBootScene::new(
                 SetupFields::new("Alice", 6, 4, "SATA AHCI PARTITION 4"),
                 SetupStatus::PassphraseMismatch,
-                SetupChrome::new(SetupFocus::ConfirmPassphrase, GatePowerMenuState::Closed),
+                SetupChrome::new(SetupFocus::ConfirmPassphrase, InstallerChrome::Card),
                 theme,
             );
             compositor.render(&scene, &mut fb);
@@ -414,28 +441,38 @@ mod tests {
 
         let hash_power = {
             let mut fb = SliceFramebuffer::new(&mut pixels, 480, 360).unwrap();
-            let scene = FirstBootScene::new(
+            let scene = FirstBootScene::for_language(
                 SetupFields::new("Alice", 6, 6, "SATA AHCI PARTITION 4"),
                 SetupStatus::Ready,
-                SetupChrome::new(SetupFocus::PowerTrigger, GatePowerMenuState::open()),
+                SetupChrome::new(SetupFocus::OwnerName, InstallerChrome::open_power_modal()),
+                "14:25",
+                LanguageTag::EN,
                 theme,
             );
             compositor.render(&scene, &mut fb);
             PixelChecksum::new(&pixels).value()
         };
 
+        assert_ne!(hash_ready, hash_german, "German copy must alter frame");
         assert_ne!(
             hash_ready, hash_err,
             "error status must alter rendered frame"
         );
         assert_ne!(
             hash_ready, hash_power,
-            "power popover must alter rendered frame"
+            "shared power modal must alter rendered frame"
         );
 
-        // Bottom shortcuts bar is always painted with accent-blue shortcut keys.
+        // Bottom shortcuts bar is painted on the card screen with accent-blue shortcut keys.
+        let mut fb = SliceFramebuffer::new(&mut pixels, 480, 360).unwrap();
+        let scene = FirstBootScene::new(
+            SetupFields::new("Alice", 0, 0, "SATA AHCI PARTITION 4"),
+            SetupStatus::Ready,
+            SetupChrome::new(SetupFocus::OwnerName, InstallerChrome::Card),
+            theme,
+        );
+        compositor.render(&scene, &mut fb);
         let bar_h = theme.ui_scale().command_bar_height();
-        let fb = SliceFramebuffer::new(&mut pixels, 480, 360).unwrap();
         let has_bar_accent =
             ((360 - bar_h)..360).any(|y| (0..480).any(|x| fb.get_pixel(x, y) == theme.accent));
         assert!(

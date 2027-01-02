@@ -540,7 +540,7 @@ impl OperatorConsoleApp {
         }
         match input {
             AppInput::Char(ch) => {
-                if passphrase.push_ascii(ch) {
+                if passphrase.push_char(ch) {
                     self.notice = OperatorNotice::None;
                     true
                 } else {
@@ -665,8 +665,8 @@ impl OperatorConsoleApp {
             }
             AppInput::Char(ch) => {
                 let changed = match *field {
-                    CreateField::Name => name.push_ascii(ch),
-                    CreateField::Passphrase => passphrase.push_ascii(ch),
+                    CreateField::Name => name.push_char(ch),
+                    CreateField::Passphrase => passphrase.push_char(ch),
                 };
                 if changed {
                     self.notice = OperatorNotice::None;
