@@ -52,8 +52,9 @@ pub const DEV_ENABLE_SCANNING: u8 = 0xF4;
 /// Standard PS/2 device acknowledgement byte.
 pub const DEV_ACK: u8 = 0xFA;
 
-/// Bounded poll budget waiting for controller input/output readiness.
-const MAX_WAIT_SPINS: usize = 4096;
+/// Bounded poll budget waiting for controller input/output readiness (~50 ms ceiling for slow
+/// laptop Embedded Controllers like the Eee PC KB3310 on cold SATA boot).
+const MAX_WAIT_SPINS: usize = 65_536;
 /// Maximum stale bytes drained during controller initialization flush.
 const MAX_FLUSH_BYTES: usize = 32;
 
@@ -130,6 +131,15 @@ impl<D: PortBus, C: PortBus> I8042Controller<D, C> {
         if self.cmd.read_u8(PS2_STATUS_CMD_PORT)? == STATUS_BUS_ABSENT {
             return Err(Ps2Fault::ControllerAbsent);
         }
+        let result = self.configure_ports();
+        if matches!(result, Err(Ps2Fault::Timeout)) {
+            let _ = self.write_command(CMD_ENABLE_KBD);
+            let _ = self.write_command(CMD_ENABLE_AUX);
+        }
+        result
+    }
+
+    fn configure_ports(&mut self) -> Result<(), Ps2Fault> {
         self.write_command(CMD_DISABLE_KBD)?;
         self.write_command(CMD_DISABLE_AUX)?;
         self.flush_output_buffer()?;

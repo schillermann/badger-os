@@ -606,25 +606,21 @@ pub fn run_interactive_desktop(
     topology: &AcpiBoardTopology,
     boot_mode: BootSessionMode,
 ) -> ! {
+    let power = AcpiPowerMachine::new(topology.fadt());
+    let boot_state =
+        X86_STORAGE_ARENA
+            .take()
+            .probe_boot_state(boot_info, phys_offset, topology, boot_mode);
+    let audio = IntelHdaProbe::new(boot_info, phys_offset, topology).probe();
+    let mut live_welcome = [0u8; 640];
+    let live_welcome_str = join_welcome_with_diag(
+        LIVE_DEMO_WELCOME_BODY,
+        audio.diagnostic(),
+        &mut live_welcome,
+    );
+
     let _ = HardwareConsoleHost::new(fb_info, pixels, boot_info, phys_offset, topology).launch(
         |mut console| {
-            let power = AcpiPowerMachine::new(topology.fadt());
-
-            let boot_state = X86_STORAGE_ARENA.take().probe_boot_state(
-                boot_info,
-                phys_offset,
-                topology,
-                boot_mode,
-            );
-
-            let audio = IntelHdaProbe::new(boot_info, phys_offset, topology).probe();
-            let mut live_welcome = [0u8; 640];
-            let live_welcome_str = join_welcome_with_diag(
-                LIVE_DEMO_WELCOME_BODY,
-                audio.diagnostic(),
-                &mut live_welcome,
-            );
-
             let mut clock = LiveRtcClock::cmos(trap::timer_ticks());
             let _ = clock.refresh_now();
 

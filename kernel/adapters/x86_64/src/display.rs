@@ -11,7 +11,7 @@ use badger_compositor::{
 };
 use badger_desktop::{KeyboardLayout, ScreenSize};
 use badger_ps2::{
-    I8042Controller, Ps2Event, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
+    I8042Controller, Ps2Event, Ps2Fault, Ps2InputDevice, Ps2Layout, Ps2PacketByte, PS2_DATA_PORT,
     PS2_STATUS_CMD_PORT,
 };
 use badger_x86_64::{
@@ -1154,10 +1154,12 @@ impl<'a> HardwareConsoleHost<'a> {
             BoundedPortBus::new(HardwarePortBus, PS2_STATUS_CMD_PORT, 1),
         );
         let mut ps2_dev = Ps2InputDevice::new(controller, Ps2Layout::EnUs, width, height);
-        let mut ps2_input = ps2_dev
-            .initialize()
-            .ok()
-            .map(|()| IrqPs2Input::new(ps2_dev));
+        // Keep the physically present i8042 device even if an EC command times out during cold
+        // boot; only drop PS/2 when the controller bus is absent (`0xFF`) or faults.
+        let mut ps2_input = match ps2_dev.initialize() {
+            Ok(()) | Err(Ps2Fault::Timeout) => Some(IrqPs2Input::new(ps2_dev)),
+            Err(Ps2Fault::ControllerAbsent | Ps2Fault::Bus(_)) => None,
+        };
 
         let mut usb_input =
             UsbXhciProbe::new(self.boot_info, self.phys_offset, self.topology).probe(width, height);
