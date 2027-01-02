@@ -543,7 +543,7 @@ impl<const MAX_SLOTS: usize> AppHost for LocalAppHost<'_, MAX_SLOTS> {
                         .set(self.settings.get().step(VerticalDirection::Up));
                     true
                 }
-                AppInput::ArrowDown | AppInput::Char('s' | 'S') => {
+                AppInput::ArrowDown | AppInput::Tab | AppInput::Char('s' | 'S') => {
                     self.settings
                         .set(self.settings.get().step(VerticalDirection::Down));
                     true

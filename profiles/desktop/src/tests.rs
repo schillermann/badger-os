@@ -1635,3 +1635,62 @@ fn bomber_badger_launches_via_intent_search_assigns_controllers_and_renders_aren
         },
     );
 }
+
+#[test]
+fn tab_cycles_options_in_regions_and_non_writing_apps_but_not_in_text_writing_mode() {
+    let mut disk = TestRamDisk::new();
+    with_welcome_desktop(
+        &mut disk,
+        0x5441_4201,
+        "Welcome",
+        "Test",
+        "Hello",
+        |mut gated| {
+            // 1. Writing mode inside Note app: Tab does NOT hijack focus or cycle options.
+            assert!(gated.apply(InputEvent::typed('i'), EEEPC_SCREEN));
+            assert!(!gated.apply(InputEvent::plain(KeyCode::Tab), EEEPC_SCREEN));
+
+            // 2. Open Settings (Alt+,) so we have 2 tasks and a non-writing app focused.
+            assert!(gated.apply(InputEvent::alt(','), EEEPC_SCREEN));
+            // Tab cycles through Settings rows (Theme -> TextSize -> ...); Enter toggles TextSize.
+            assert!(gated.apply(InputEvent::plain(KeyCode::Tab), EEEPC_SCREEN));
+            let before_scale = gated.active_desktop().unwrap().visual().text_scale();
+            assert!(gated.apply(InputEvent::plain(KeyCode::Enter), EEEPC_SCREEN));
+            let after_scale = gated.active_desktop().unwrap().visual().text_scale();
+            assert_ne!(
+                before_scale, after_scale,
+                "Tab in Settings must step from Theme to Text Size"
+            );
+
+            // 3. Status Pill (Alt+S): Tab cycles triggers instead of leaving Status Pill.
+            assert!(gated.apply(InputEvent::alt('s'), EEEPC_SCREEN));
+            assert_eq!(
+                gated.active_desktop().unwrap().nav_focus(),
+                NavFocus::NavStatus
+            );
+            assert!(gated.apply(InputEvent::plain(KeyCode::Tab), EEEPC_SCREEN));
+            assert_eq!(
+                gated.active_desktop().unwrap().nav_focus(),
+                NavFocus::NavStatus
+            );
+
+            // 4. Active Tasks Rail (Alt+R): Tab cycles between active tasks instead of leaving rail.
+            assert!(gated.apply(InputEvent::alt('r'), EEEPC_SCREEN));
+            assert_eq!(
+                gated.active_desktop().unwrap().nav_focus(),
+                NavFocus::NavTasks
+            );
+            let before_focused = gated.active_desktop().unwrap().workspace().focused_id();
+            assert!(gated.apply(InputEvent::plain(KeyCode::Tab), EEEPC_SCREEN));
+            assert_eq!(
+                gated.active_desktop().unwrap().nav_focus(),
+                NavFocus::NavTasks
+            );
+            let after_focused = gated.active_desktop().unwrap().workspace().focused_id();
+            assert_ne!(
+                before_focused, after_focused,
+                "Tab in Active Tasks rail must preview the next task"
+            );
+        },
+    );
+}

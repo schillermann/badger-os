@@ -22,8 +22,8 @@ use crate::scene::{
     InstallerGeometry, InstallerIssue, InstallerLanguage, InstallerMode, InstallerPillAction,
     InstallerPillGeometry, InstallerPillLayout, InstallerPowerAction, InstallerProgress,
     InstallerScene, InstallerStep, InstallerStrings, InstallerTarget, InstallerView, LanguageFocus,
-    LanguageOptionCopy, OutcomeFocus, PowerModalGeometry, PreFlightErrorFocus, ReviewFocus,
-    StepBadgeState,
+    LanguageOptionCopy, OutcomeFocus, PartitionBarCopy, PowerModalGeometry, PreFlightErrorFocus,
+    ReviewFocus, SlotVisualRole, StepBadgeState,
 };
 use crate::surface::{
     ClippedFramebuffer, Color, DirtyTrackedFramebuffer, Drawable, Framebuffer, Rect,
@@ -541,6 +541,311 @@ impl Drawable for LanguageStepBody<'_> {
     }
 }
 
+/// Minimalist `14×10` flat drive icon (neutral for HDD and SSD) painted next to the target disk.
+#[derive(Clone, Copy)]
+struct DriveGlyph {
+    x: u32,
+    y: u32,
+    outline: Color,
+    led: Color,
+}
+
+impl DriveGlyph {
+    const WIDTH: u32 = 14;
+    const HEIGHT: u32 = 10;
+
+    const fn new(x: u32, y: u32, outline: Color, led: Color) -> Self {
+        Self { x, y, outline, led }
+    }
+}
+
+impl Drawable for DriveGlyph {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        // Outer casing frame (14×10, 1px stroke, non-overlapping corners).
+        fb.fill_rect(Rect::new(self.x, self.y, Self::WIDTH, 1), self.outline);
+        fb.fill_rect(
+            Rect::new(
+                self.x,
+                self.y.saturating_add(Self::HEIGHT - 1),
+                Self::WIDTH,
+                1,
+            ),
+            self.outline,
+        );
+        fb.fill_rect(
+            Rect::new(self.x, self.y.saturating_add(1), 1, Self::HEIGHT - 2),
+            self.outline,
+        );
+        fb.fill_rect(
+            Rect::new(
+                self.x.saturating_add(Self::WIDTH - 1),
+                self.y.saturating_add(1),
+                1,
+                Self::HEIGHT - 2,
+            ),
+            self.outline,
+        );
+        // Horizontal drive bay divider.
+        fb.fill_rect(
+            Rect::new(
+                self.x.saturating_add(1),
+                self.y.saturating_add(6),
+                Self::WIDTH - 2,
+                1,
+            ),
+            self.outline,
+        );
+        // Bottom-right 2×1 activity LED.
+        fb.fill_rect(
+            Rect::new(self.x.saturating_add(10), self.y.saturating_add(7), 2, 1),
+            self.led,
+        );
+    }
+}
+
+/// Crisp `7×9` padlock glyph painted inside the encrypted `badger-store` partition segment.
+#[derive(Clone, Copy)]
+struct LockGlyph {
+    x: u32,
+    y: u32,
+    ink: Color,
+}
+
+impl LockGlyph {
+    const WIDTH: u32 = 7;
+    const HEIGHT: u32 = 9;
+
+    const fn new(x: u32, y: u32, ink: Color) -> Self {
+        Self { x, y, ink }
+    }
+}
+
+impl Drawable for LockGlyph {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        // Shackle arch (top bar + left/right legs).
+        fb.fill_rect(Rect::new(self.x.saturating_add(2), self.y, 3, 1), self.ink);
+        fb.fill_rect(
+            Rect::new(self.x.saturating_add(1), self.y.saturating_add(1), 1, 3),
+            self.ink,
+        );
+        fb.fill_rect(
+            Rect::new(self.x.saturating_add(5), self.y.saturating_add(1), 1, 3),
+            self.ink,
+        );
+        // Lock body (7×5) painted around the centered 1×2 keyhole so translucent backgrounds
+        // show through cleanly without over-blending.
+        fb.fill_rect(
+            Rect::new(self.x, self.y.saturating_add(4), Self::WIDTH, 1),
+            self.ink,
+        );
+        fb.fill_rect(Rect::new(self.x, self.y.saturating_add(5), 3, 2), self.ink);
+        fb.fill_rect(
+            Rect::new(self.x.saturating_add(4), self.y.saturating_add(5), 3, 2),
+            self.ink,
+        );
+        fb.fill_rect(
+            Rect::new(self.x, self.y.saturating_add(7), Self::WIDTH, 2),
+            self.ink,
+        );
+    }
+}
+
+/// Immutable [`Drawable`] painting one A/B system slot segment inside [`DiskPartitionBar`].
+#[derive(Clone, Copy)]
+struct PartitionSlotCell {
+    rect: Rect,
+    slot_letter: char,
+    role: SlotVisualRole,
+    copy: PartitionBarCopy,
+    theme: DesktopTheme,
+}
+
+impl PartitionSlotCell {
+    const fn new(
+        rect: Rect,
+        slot_letter: char,
+        role: SlotVisualRole,
+        copy: PartitionBarCopy,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            rect,
+            slot_letter,
+            role,
+            copy,
+            theme,
+        }
+    }
+}
+
+impl Drawable for PartitionSlotCell {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        let (bg, ink, top_stripe) = match self.role {
+            SlotVisualRole::InstallTarget => (self.theme.accent, self.theme.card_bg, None),
+            SlotVisualRole::Standby => (self.theme.pill_bg, self.theme.text_muted, None),
+            SlotVisualRole::UpdateKept => (self.theme.pill_bg, self.theme.text_soft, None),
+            SlotVisualRole::UpdateTarget => (self.theme.ok_bg, self.theme.ok, Some(self.theme.ok)),
+        };
+        FilledBox::new(self.rect, bg).draw(fb);
+        if let Some(stripe) = top_stripe {
+            fb.fill_rect(
+                Rect::new(self.rect.x(), self.rect.y(), self.rect.width(), 2),
+                stripe,
+            );
+        }
+        let mut label = FixedText::<24>::empty();
+        let _ = write!(
+            label,
+            "{}: {}",
+            self.slot_letter,
+            self.copy.role_tag(self.role)
+        );
+        let content = self.rect.inset(2);
+        let mut clipped = ClippedFramebuffer::new(fb, content);
+        let font = self.theme.chrome_font();
+        let tw = font.measure_width(label.as_str());
+        let tx = content
+            .x()
+            .saturating_add(content.width().saturating_sub(tw) / 2);
+        let ty = self
+            .rect
+            .y()
+            .saturating_add(self.rect.height().saturating_sub(font.line_height()) / 2);
+        font.paint_text(&mut clipped, tx, ty, label.as_str(), ink);
+    }
+}
+
+/// Immutable [`Drawable`] painting the full-width 3-segment GPT A/B disk layout bar
+/// (`Slot A | Slot B | [Lock] Encrypted Data`) on the Review step.
+#[derive(Clone, Copy)]
+struct DiskPartitionBar {
+    rect: Rect,
+    target: InstallerTarget,
+    copy: PartitionBarCopy,
+    theme: DesktopTheme,
+}
+
+impl DiskPartitionBar {
+    const fn new(
+        rect: Rect,
+        target: InstallerTarget,
+        copy: PartitionBarCopy,
+        theme: DesktopTheme,
+    ) -> Self {
+        Self {
+            rect,
+            target,
+            copy,
+            theme,
+        }
+    }
+}
+
+impl Drawable for DiskPartitionBar {
+    fn draw<F: Framebuffer>(&self, fb: &mut F) {
+        // Draw only the 1px outer border so translucent segments blend cleanly once over card_bg.
+        let r = self.rect;
+        if r.width() < 8 || r.height() < 6 {
+            return;
+        }
+        fb.fill_rect(
+            Rect::new(r.x(), r.y(), r.width(), 1),
+            self.theme.border_soft,
+        );
+        fb.fill_rect(
+            Rect::new(r.x(), r.bottom().saturating_sub(1), r.width(), 1),
+            self.theme.border_soft,
+        );
+        fb.fill_rect(
+            Rect::new(
+                r.x(),
+                r.y().saturating_add(1),
+                1,
+                r.height().saturating_sub(2),
+            ),
+            self.theme.border_soft,
+        );
+        fb.fill_rect(
+            Rect::new(
+                r.right().saturating_sub(1),
+                r.y().saturating_add(1),
+                1,
+                r.height().saturating_sub(2),
+            ),
+            self.theme.border_soft,
+        );
+
+        let inner = r.inset(1);
+        // Keep A/B slots compact yet readable while giving the encrypted store the lion's share.
+        let slot_w = (inner.width() / 5).clamp(64, 90);
+        let max_slot_w = inner.width().saturating_sub(2) / 3;
+        let slot_w = slot_w.min(max_slot_w);
+        let div1_x = inner.x().saturating_add(slot_w);
+        let slot_b_x = div1_x.saturating_add(1);
+        let div2_x = slot_b_x.saturating_add(slot_w);
+        let data_x = div2_x.saturating_add(1);
+        let data_w = inner.right().saturating_sub(data_x);
+
+        let slot_a_rect = Rect::new(inner.x(), inner.y(), slot_w, inner.height());
+        let slot_b_rect = Rect::new(slot_b_x, inner.y(), slot_w, inner.height());
+        let data_rect = Rect::new(data_x, inner.y(), data_w, inner.height());
+
+        let (role_a, role_b) = self.target.mode().slot_roles();
+        PartitionSlotCell::new(slot_a_rect, 'A', role_a, self.copy, self.theme).draw(fb);
+        fb.fill_rect(
+            Rect::new(div1_x, inner.y(), 1, inner.height()),
+            self.theme.border_soft,
+        );
+        PartitionSlotCell::new(slot_b_rect, 'B', role_b, self.copy, self.theme).draw(fb);
+        fb.fill_rect(
+            Rect::new(div2_x, inner.y(), 1, inner.height()),
+            self.theme.border_soft,
+        );
+
+        let (data_bg, lock_ink) = if self.target.mode().is_update() {
+            (self.theme.ok_bg, self.theme.ok)
+        } else {
+            (self.theme.accent_soft, self.theme.accent)
+        };
+        FilledBox::new(data_rect, data_bg).draw(fb);
+
+        let store_size = DiskSizeLabel::from_mib(self.target.store_mib());
+        let mut data_text = FixedText::<40>::empty();
+        let _ = write!(
+            data_text,
+            "{} ({})",
+            self.copy.data_label(),
+            store_size.as_str()
+        );
+        let font = self.theme.chrome_font();
+        let text_w = font.measure_width(data_text.as_str());
+        let gap = 5u32;
+        let total_w = LockGlyph::WIDTH.saturating_add(gap).saturating_add(text_w);
+        let content = data_rect.inset(2);
+        let content_x = content
+            .x()
+            .saturating_add(content.width().saturating_sub(total_w) / 2);
+        let lock_y = data_rect
+            .y()
+            .saturating_add(data_rect.height().saturating_sub(LockGlyph::HEIGHT) / 2);
+        let text_y = data_rect
+            .y()
+            .saturating_add(data_rect.height().saturating_sub(font.line_height()) / 2);
+
+        let mut clipped = ClippedFramebuffer::new(fb, content);
+        LockGlyph::new(content_x, lock_y, lock_ink).draw(&mut clipped);
+        font.paint_text(
+            &mut clipped,
+            content_x
+                .saturating_add(LockGlyph::WIDTH)
+                .saturating_add(gap),
+            text_y,
+            data_text.as_str(),
+            self.theme.text,
+        );
+    }
+}
+
 /// Immutable [`Drawable`] painting Step 2 (Review & Confirm Fresh Install or A/B Slot Update).
 #[derive(Clone, Copy)]
 struct ReviewStepBody<'a> {
@@ -578,10 +883,20 @@ impl Drawable for ReviewStepBody<'_> {
         let review = self.strings.review_for(self.target.mode());
         let fields = review.fields();
 
-        font.paint_text(
-            fb,
+        let body_top = card.y().saturating_add(46);
+        let body_bottom = self.geom.primary_button().y().saturating_sub(6);
+        let body_clip = Rect::new(
             inner_x,
-            card.y().saturating_add(62),
+            body_top,
+            inner_w,
+            body_bottom.saturating_sub(body_top),
+        );
+        let mut body_fb = ClippedFramebuffer::new(&mut *fb, body_clip);
+
+        font.paint_text(
+            &mut body_fb,
+            inner_x,
+            card.y().saturating_add(56),
             review.heading(),
             self.theme.text,
         );
@@ -589,40 +904,49 @@ impl Drawable for ReviewStepBody<'_> {
         let mut line1 = FixedText::<80>::empty();
         let _ = write!(line1, "{}{}", fields.version(), self.target.version());
         font.paint_text(
-            fb,
+            &mut body_fb,
             inner_x,
-            card.y().saturating_add(82),
+            card.y().saturating_add(74),
             line1.as_str(),
             self.theme.text_soft,
         );
 
-        let disk_size = DiskSizeLabel::from_mib(self.target.disk_mib());
-        let mut line2 = FixedText::<80>::empty();
-        let _ = write!(
-            line2,
-            "{}{} ({})",
-            fields.target(),
-            fields.disk_name(),
-            disk_size.as_str()
-        );
+        let target_y = card.y().saturating_add(90);
         font.paint_text(
-            fb,
+            &mut body_fb,
             inner_x,
-            card.y().saturating_add(98),
-            line2.as_str(),
+            target_y,
+            fields.target(),
+            self.theme.text_soft,
+        );
+        let target_prefix_w = font.measure_width(fields.target());
+        let drive_x = inner_x.saturating_add(target_prefix_w);
+        let drive_y = target_y.saturating_add(
+            font.line_height()
+                .saturating_sub(DriveGlyph::HEIGHT)
+                .saturating_div(2),
+        );
+        DriveGlyph::new(drive_x, drive_y, self.theme.text_soft, self.theme.accent)
+            .draw(&mut body_fb);
+        let disk_size = DiskSizeLabel::from_mib(self.target.disk_mib());
+        let mut disk_text = FixedText::<64>::empty();
+        let _ = write!(disk_text, "{} ({})", fields.disk_name(), disk_size.as_str());
+        font.paint_text(
+            &mut body_fb,
+            drive_x.saturating_add(DriveGlyph::WIDTH).saturating_add(5),
+            target_y,
+            disk_text.as_str(),
             self.theme.text_soft,
         );
 
         let mut line3 = FixedText::<80>::empty();
         match self.target.mode() {
             InstallerMode::FreshInstall => {
-                let store_size = DiskSizeLabel::from_mib(self.target.store_mib());
                 let _ = write!(
                     line3,
-                    "{}{} ({})",
+                    "{}{}",
                     fields.storage(),
-                    self.strings.fresh_storage_summary(),
-                    store_size.as_str()
+                    self.strings.fresh_storage_summary()
                 );
             }
             InstallerMode::SlotUpdate { from_slot, to_slot } => {
@@ -630,11 +954,28 @@ impl Drawable for ReviewStepBody<'_> {
             }
         }
         font.paint_text(
-            fb,
+            &mut body_fb,
             inner_x,
-            card.y().saturating_add(114),
+            card.y().saturating_add(106),
             line3.as_str(),
             self.theme.text_soft,
+        );
+
+        let bar_rect = Rect::new(inner_x, card.y().saturating_add(122), inner_w, 24);
+        DiskPartitionBar::new(
+            bar_rect,
+            self.target,
+            self.strings.partition_bar(),
+            self.theme,
+        )
+        .draw(&mut body_fb);
+
+        font.paint_text(
+            &mut body_fb,
+            inner_x,
+            card.y().saturating_add(150),
+            self.strings.partition_legend(self.target.mode()),
+            self.theme.text_muted,
         );
 
         let (palette, confirm_tone) = match self.target.mode() {
@@ -645,8 +986,8 @@ impl Drawable for ReviewStepBody<'_> {
                 (CalloutPalette::ok(self.theme), ButtonTone::Primary)
             }
         };
-        let callout = Rect::new(inner_x, card.y().saturating_add(140), inner_w, 60);
-        CalloutBox::new(callout, review.banner(), palette, self.theme).draw(fb);
+        let callout = Rect::new(inner_x, card.y().saturating_add(168), inner_w, 60);
+        CalloutBox::new(callout, review.banner(), palette, self.theme).draw(&mut body_fb);
 
         ActionButton::new(
             self.geom.secondary_button(),
@@ -1717,5 +2058,120 @@ mod tests {
                 "Installing card must not display an interactive focus ring"
             );
         }
+    }
+
+    #[test]
+    fn review_step_paints_mode_aware_ab_partition_bar_and_fits_compact_screens() {
+        let theme = DesktopTheme::for_mode(ThemeMode::Light);
+        let screen = Rect::new(0, 0, 640, 420);
+        let mut pixels = [0u32; 640 * 420];
+        let card = InstallerGeometry::compute(screen).card();
+        let bar_y = card.y() + 122;
+        let inner_x = card.x() + 18;
+        let inner_w = card.width() - 36;
+        let slot_w = ((inner_w - 2) / 5).clamp(64, 90);
+
+        let expected_standby = theme.pill_bg.blend_over(theme.card_bg);
+        let expected_data_fresh = theme.accent_soft.blend_over(theme.card_bg);
+        let expected_data_update = theme.ok_bg.blend_over(theme.card_bg);
+
+        // 1. Fresh Install: Slot A is highlighted in theme.accent, Slot B is standby pill_bg,
+        //    and the encrypted data segment uses theme.accent_soft.
+        let fresh_scene = InstallerScene::for_language(
+            InstallerView::Review {
+                target: InstallerTarget::new(
+                    InstallerVersion::new(0, 1, 1),
+                    244_198,
+                    244_068,
+                    InstallerMode::FreshInstall,
+                ),
+                focus: ReviewFocus::Confirm,
+            },
+            InstallerChrome::Card,
+            "14:32",
+            LanguageTag::DE,
+            theme,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut pixels, 640, 420).unwrap();
+            let _ = InstallerCompositor::new().render(&fresh_scene, &mut fb);
+            assert_eq!(fb.get_pixel(inner_x + 3, bar_y + 3), theme.accent);
+            assert_eq!(
+                fb.get_pixel(inner_x + 1 + slot_w + 1 + 3, bar_y + 3),
+                expected_standby
+            );
+            assert_eq!(
+                fb.get_pixel(inner_x + inner_w - 4, bar_y + 3),
+                expected_data_fresh
+            );
+        }
+
+        // 2. A -> B Update: Slot A stays neutral standby (safe fallback), Slot B receives the
+        //    theme.ok top stripe, and encrypted data uses theme.ok_bg.
+        let update_b_scene = InstallerScene::for_language(
+            InstallerView::Review {
+                target: InstallerTarget::new(
+                    InstallerVersion::new(0, 1, 2),
+                    244_198,
+                    244_068,
+                    InstallerMode::SlotUpdate {
+                        from_slot: "Slot A",
+                        to_slot: "Slot B",
+                    },
+                ),
+                focus: ReviewFocus::Confirm,
+            },
+            InstallerChrome::Card,
+            "14:32",
+            LanguageTag::DE,
+            theme,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut pixels, 640, 420).unwrap();
+            let _ = InstallerCompositor::new().render(&update_b_scene, &mut fb);
+            assert_eq!(fb.get_pixel(inner_x + 3, bar_y + 2), expected_standby);
+            assert_eq!(
+                fb.get_pixel(inner_x + 1 + slot_w + 1 + 3, bar_y + 2),
+                theme.ok
+            );
+            assert_eq!(
+                fb.get_pixel(inner_x + inner_w - 4, bar_y + 3),
+                expected_data_update
+            );
+        }
+
+        // 3. B -> A Update: Slot A receives the theme.ok top stripe and Slot B stays standby.
+        let update_a_scene = InstallerScene::for_language(
+            InstallerView::Review {
+                target: InstallerTarget::new(
+                    InstallerVersion::new(0, 1, 3),
+                    244_198,
+                    244_068,
+                    InstallerMode::SlotUpdate {
+                        from_slot: "Slot B",
+                        to_slot: "Slot A",
+                    },
+                ),
+                focus: ReviewFocus::Confirm,
+            },
+            InstallerChrome::Card,
+            "14:32",
+            LanguageTag::EN,
+            theme,
+        );
+        {
+            let mut fb = SliceFramebuffer::new(&mut pixels, 640, 420).unwrap();
+            let _ = InstallerCompositor::new().render(&update_a_scene, &mut fb);
+            assert_eq!(fb.get_pixel(inner_x + 3, bar_y + 2), theme.ok);
+            assert_eq!(
+                fb.get_pixel(inner_x + 1 + slot_w + 1 + 3, bar_y + 2),
+                expected_standby
+            );
+        }
+
+        // 4. Compact 320×240 screen renders cleanly without underflow or panic.
+        let mut small_pixels = [0u32; 320 * 240];
+        let mut small_fb = SliceFramebuffer::new(&mut small_pixels, 320, 240).unwrap();
+        let _ = InstallerCompositor::new().render(&fresh_scene, &mut small_fb);
     }
 }

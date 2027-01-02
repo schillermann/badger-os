@@ -413,7 +413,7 @@ impl LibraryBrowser {
                     LibraryAction::Unchanged
                 }
             }
-            AppInput::ArrowDown | AppInput::Char('s') | AppInput::Char('S') => {
+            AppInput::ArrowDown | AppInput::Tab | AppInput::Char('s') | AppInput::Char('S') => {
                 if self.step_selection(catalog, VerticalDirection::Down) {
                     LibraryAction::Changed
                 } else {

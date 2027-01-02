@@ -633,6 +633,75 @@ mod tests {
     }
 
     #[test]
+    fn installer_tab_cycles_status_pill_and_power_modal_options() {
+        let screen = ScreenSize::new(1024, 600);
+        let mut wizard = InstallerWizard::new(
+            InstallerProbe::Ready(sample_target()),
+            VisualPreferences::standard(),
+        );
+
+        // Alt+S focuses Status Pill; Tab cycles between Power and Language triggers.
+        assert_eq!(
+            wizard.apply(InputEvent::alt('s'), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::StatusPill(InstallerPillAction::Power)
+        );
+        assert_eq!(
+            wizard.apply(InputEvent::plain(KeyCode::Tab), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::StatusPill(InstallerPillAction::Language)
+        );
+        assert_eq!(
+            wizard.apply(InputEvent::plain(KeyCode::Tab), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::StatusPill(InstallerPillAction::Power)
+        );
+
+        // Enter opens Power modal; Tab cycles between Restart and Shut Down.
+        assert_eq!(
+            wizard.apply(InputEvent::plain(KeyCode::Enter), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::PowerModal(InstallerPowerAction::Restart)
+        );
+        assert_eq!(
+            wizard.apply(InputEvent::plain(KeyCode::Tab), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::PowerModal(InstallerPowerAction::ShutDown)
+        );
+        assert_eq!(
+            wizard.apply(InputEvent::plain(KeyCode::Tab), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::PowerModal(InstallerPowerAction::Cancel)
+        );
+        assert_eq!(
+            wizard.apply(InputEvent::plain(KeyCode::Tab), screen),
+            InstallerOutcome::Changed
+        );
+        assert_eq!(
+            wizard.chrome(),
+            InstallerChrome::PowerModal(InstallerPowerAction::Restart)
+        );
+    }
+
+    #[test]
     fn preflight_error_offers_back_shutdown_and_restart_directly_on_card() {
         let screen = ScreenSize::new(520, 360);
         let detail = InstallerDetail::from_args(format_args!(

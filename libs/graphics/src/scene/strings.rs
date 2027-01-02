@@ -171,7 +171,7 @@ const EN_TYPING_HINTS: [KeyHint; 9] = [
     KeyHint::new("CTRL+WASD", "RESIZE"),
 ];
 const EN_STATUS_HINTS: [KeyHint; 6] = [
-    KeyHint::new("A/D", "PICK"),
+    KeyHint::new("A/D/TAB", "PICK"),
     KeyHint::new("ENTER", "OPEN"),
     KeyHint::new("H", "THEME"),
     KeyHint::new("+", "TEXT"),
@@ -185,20 +185,20 @@ const EN_SEARCH_HINTS: [KeyHint; 4] = [
     KeyHint::new("TYPE", "FILTER"),
 ];
 const EN_RAIL_HINTS: [KeyHint; 6] = [
-    KeyHint::new("W/S", "PREVIEW"),
+    KeyHint::new("W/S/TAB", "PREVIEW"),
     KeyHint::new("ENTER", "FOCUS"),
     KeyHint::new("Q", "CLOSE"),
     KeyHint::new("1-9", "JUMP"),
-    KeyHint::new("TAB", "APP"),
+    KeyHint::new("ALT+A", "APP"),
     KeyHint::new("ESC", "CANCEL"),
 ];
 const EN_HEADER_HINTS: [KeyHint; 3] = [
-    KeyHint::new("A/D", "PICK"),
+    KeyHint::new("A/D/TAB", "PICK"),
     KeyHint::new("ENTER", "EDIT"),
     KeyHint::new("ESC", "APP"),
 ];
 const EN_POWER_MODAL_HINTS: [KeyHint; 3] = [
-    KeyHint::new("W/S", "PICK"),
+    KeyHint::new("W/S/TAB", "PICK"),
     KeyHint::new("ENTER", "CONFIRM"),
     KeyHint::new("ESC", "CANCEL"),
 ];
@@ -217,7 +217,7 @@ const EN_TYPING_SHEET: [KeyHint; 9] = [
     KeyHint::new("ALT+Q", "CLOSE TASK"),
 ];
 const EN_STATUS_SHEET: [KeyHint; 7] = [
-    KeyHint::new("A / D", "PICK TRIGGER"),
+    KeyHint::new("A / D / TAB", "PICK TRIGGER"),
     KeyHint::new("ENTER", "ACTIVATE TRIGGER"),
     KeyHint::new("L", "KEYBOARD US / DE"),
     KeyHint::new("H", "CYCLE THEME"),
@@ -226,15 +226,15 @@ const EN_STATUS_SHEET: [KeyHint; 7] = [
     KeyHint::new("ESC", "RETURN TO APP"),
 ];
 const EN_RAIL_SHEET: [KeyHint; 6] = [
-    KeyHint::new("W / S", "PREVIEW TASK"),
+    KeyHint::new("W / S / TAB", "PREVIEW TASK"),
     KeyHint::new("1 - 9", "JUMP TO TASK"),
     KeyHint::new("ENTER", "FOCUS TASK"),
     KeyHint::new("Q", "CLOSE PICKED TASK"),
-    KeyHint::new("TAB", "RETURN TO APP"),
+    KeyHint::new("ALT+A", "RETURN TO APP"),
     KeyHint::new("ESC", "CANCEL PREVIEW"),
 ];
 const EN_HEADER_SHEET: [KeyHint; 3] = [
-    KeyHint::new("A / D", "PICK TITLE OR TAG"),
+    KeyHint::new("A / D / TAB", "PICK TITLE OR TAG"),
     KeyHint::new("ENTER", "EDIT IN SEARCH"),
     KeyHint::new("ESC", "RETURN TO APP"),
 ];
@@ -344,7 +344,7 @@ const DE_TYPING_HINTS: [KeyHint; 9] = [
     KeyHint::new("CTRL+WASD", "GRÖSSE"),
 ];
 const DE_STATUS_HINTS: [KeyHint; 6] = [
-    KeyHint::new("A/D", "WÄHLEN"),
+    KeyHint::new("A/D/TAB", "WÄHLEN"),
     KeyHint::new("ENTER", "ÖFFNEN"),
     KeyHint::new("H", "DESIGN"),
     KeyHint::new("+", "TEXT"),
@@ -358,20 +358,20 @@ const DE_SEARCH_HINTS: [KeyHint; 4] = [
     KeyHint::new("TIPPEN", "FILTERN"),
 ];
 const DE_RAIL_HINTS: [KeyHint; 6] = [
-    KeyHint::new("W/S", "VORSCHAU"),
+    KeyHint::new("W/S/TAB", "VORSCHAU"),
     KeyHint::new("ENTER", "FOKUS"),
     KeyHint::new("Q", "SCHLIESSEN"),
     KeyHint::new("1-9", "SPRINGEN"),
-    KeyHint::new("TAB", "APP"),
+    KeyHint::new("ALT+A", "APP"),
     KeyHint::new("ESC", "ABBRUCH"),
 ];
 const DE_HEADER_HINTS: [KeyHint; 3] = [
-    KeyHint::new("A/D", "WÄHLEN"),
+    KeyHint::new("A/D/TAB", "WÄHLEN"),
     KeyHint::new("ENTER", "ÄNDERN"),
     KeyHint::new("ESC", "APP"),
 ];
 const DE_POWER_MODAL_HINTS: [KeyHint; 3] = [
-    KeyHint::new("W/S", "WÄHLEN"),
+    KeyHint::new("W/S/TAB", "WÄHLEN"),
     KeyHint::new("ENTER", "BESTÄTIGEN"),
     KeyHint::new("ESC", "ABBRECHEN"),
 ];
@@ -390,7 +390,7 @@ const DE_TYPING_SHEET: [KeyHint; 9] = [
     KeyHint::new("ALT+Q", "AUFGABE SCHLIESSEN"),
 ];
 const DE_STATUS_SHEET: [KeyHint; 7] = [
-    KeyHint::new("A / D", "AUSLÖSER WÄHLEN"),
+    KeyHint::new("A / D / TAB", "AUSLÖSER WÄHLEN"),
     KeyHint::new("ENTER", "AUSLÖSER ÖFFNEN"),
     KeyHint::new("L", "TASTATUR DE / US"),
     KeyHint::new("H", "DESIGN WECHSELN"),
@@ -399,15 +399,15 @@ const DE_STATUS_SHEET: [KeyHint; 7] = [
     KeyHint::new("ESC", "ZURÜCK ZUR APP"),
 ];
 const DE_RAIL_SHEET: [KeyHint; 6] = [
-    KeyHint::new("W / S", "AUFGABE ANSEHEN"),
+    KeyHint::new("W / S / TAB", "AUFGABE ANSEHEN"),
     KeyHint::new("1 - 9", "DIREKT SPRINGEN"),
     KeyHint::new("ENTER", "AUFGABE FOKUSSIEREN"),
     KeyHint::new("Q", "AUFGABE SCHLIESSEN"),
-    KeyHint::new("TAB", "ZURÜCK ZUR APP"),
+    KeyHint::new("ALT+A", "ZURÜCK ZUR APP"),
     KeyHint::new("ESC", "VORSCHAU ABBRECHEN"),
 ];
 const DE_HEADER_SHEET: [KeyHint; 3] = [
-    KeyHint::new("A / D", "TITEL / TAG WÄHLEN"),
+    KeyHint::new("A / D / TAB", "TITEL / TAG WÄHLEN"),
     KeyHint::new("ENTER", "IN SUCHE ÄNDERN"),
     KeyHint::new("ESC", "ZURÜCK ZUR APP"),
 ];

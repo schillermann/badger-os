@@ -923,6 +923,13 @@ impl<C: GateControls> GateControls for GatePowerMenuControls<C> {
             Some(RealmGateCommand::StepPowerMenu(VerticalDirection::Up))
         } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
             Some(RealmGateCommand::StepPowerMenu(VerticalDirection::Down))
+        } else if stroke.is_plain_code(KeyCode::Tab) {
+            let dir = if stroke.modifiers().shift() {
+                VerticalDirection::Up
+            } else {
+                VerticalDirection::Down
+            };
+            Some(RealmGateCommand::StepPowerMenu(dir))
         } else if stroke.is_plain_code(KeyCode::Enter) {
             Some(RealmGateCommand::ConfirmPowerMenu)
         } else if stroke.is_plain_code(KeyCode::Escape) {

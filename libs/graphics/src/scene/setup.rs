@@ -520,6 +520,13 @@ impl SetupInputControls {
                 Some(SetupCommand::StepPowerMenu(VerticalDirection::Up))
             } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
                 Some(SetupCommand::StepPowerMenu(VerticalDirection::Down))
+            } else if stroke.is_plain_code(KeyCode::Tab) {
+                let dir = if stroke.modifiers().shift() {
+                    VerticalDirection::Up
+                } else {
+                    VerticalDirection::Down
+                };
+                Some(SetupCommand::StepPowerMenu(dir))
             } else if stroke.is_plain_code(KeyCode::Enter) {
                 Some(SetupCommand::ConfirmPowerMenu)
             } else if stroke.is_plain_code(KeyCode::Escape) {

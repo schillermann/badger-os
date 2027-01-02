@@ -16,7 +16,8 @@ pub use controls::{
     ErrorModalControls, GamepadState, GlobalNavControls, InputEvent, IntentPointerControls,
     IntentPointerMode, KeyCap, KeyCode, KeyStroke, Modifiers, PointerControls, PowerModalControls,
     PowerModalPointerControls, RailPointerControls, ResizeControls, SearchControls,
-    ShortcutPopupControls, SplitFocusControls, StatusPillControls, TaskRailControls, MAX_GAMEPADS,
+    ShortcutPopupControls, SplitFocusControls, StatusPillControls, StatusPillKeyAction,
+    TaskRailControls, MAX_GAMEPADS,
 };
 pub use gate::{
     AbsentGateControls, GateAuthInput, GateChrome, GateControls, GateFocus, GateGeometry,
@@ -32,8 +33,9 @@ pub use installer::{
     InstallerPowerAction, InstallerPowerModalControls, InstallerProgress, InstallerScene,
     InstallerStatusBar, InstallerStatusPillControls, InstallerStep, InstallerStrings,
     InstallerTarget, InstallerVersion, InstallerView, LanguageFocus, LanguageOptionCopy,
-    LanguageStepCopy, OutcomeActions, OutcomeFocus, PreFlightErrorFocus, ReviewFieldLabels,
-    ReviewFocus, ReviewPresentation, StepBadgeState, INSTALLER_DETAIL_MAX_BYTES,
+    LanguageStepCopy, OutcomeActions, OutcomeFocus, PartitionBarCopy, PreFlightErrorFocus,
+    ReviewFieldLabels, ReviewFocus, ReviewPresentation, SlotVisualRole, StepBadgeState,
+    INSTALLER_DETAIL_MAX_BYTES,
 };
 pub use metrics::{
     DesktopLayoutMetrics, HeaderLayout, HeaderSlot, HitRegion, LeftFlushedSearchTopBar,
@@ -929,8 +931,20 @@ mod tests {
                 open.command(focus, InputEvent::alt('a')),
                 Some(DesktopCommand::FocusApp)
             );
-            // Non-text plain keys (e.g. Tab) never leak to background nav controls while Search is open.
-            assert_eq!(open.command(focus, InputEvent::plain(KeyCode::Tab)), None);
+            // Tab cycles proposals while Search is open (never leaking to background nav controls).
+            assert_eq!(
+                open.command(focus, InputEvent::plain(KeyCode::Tab)),
+                Some(DesktopCommand::StepProposal(VerticalDirection::Down))
+            );
+            assert_eq!(
+                open.command(
+                    focus,
+                    InputEvent::Key(KeyStroke::new(KeyCode::Tab, Modifiers::SHIFT, None))
+                ),
+                Some(DesktopCommand::StepProposal(VerticalDirection::Up))
+            );
+            // Other non-text plain keys (e.g. Home) never leak to background nav controls.
+            assert_eq!(open.command(focus, InputEvent::plain(KeyCode::Home)), None);
         }
     }
 
@@ -1139,6 +1153,17 @@ mod tests {
             Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
         );
         assert_eq!(
+            locked.command(NavFocus::Typing, InputEvent::plain(KeyCode::Tab)),
+            Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
+        );
+        assert_eq!(
+            locked.command(
+                NavFocus::Typing,
+                InputEvent::Key(KeyStroke::new(KeyCode::Tab, Modifiers::SHIFT, None))
+            ),
+            Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
+        );
+        assert_eq!(
             locked.command(NavFocus::Typing, InputEvent::plain(KeyCode::Enter)),
             Some(DesktopCommand::ConfirmPowerModal)
         );
@@ -1148,7 +1173,6 @@ mod tests {
         );
         for blocked in [
             InputEvent::alt('?'),
-            InputEvent::plain(KeyCode::Tab),
             InputEvent::typed('1'),
             InputEvent::typed('a'),
             InputEvent::typed('d'),
@@ -1279,11 +1303,40 @@ mod tests {
         assert_eq!(closed.command(NavFocus::Typing, InputEvent::alt('d')), None);
         assert_eq!(
             closed.command(NavFocus::NavStatus, InputEvent::plain(KeyCode::Tab)),
-            Some(DesktopCommand::FocusTaskRail)
+            Some(DesktopCommand::StepStatusPill(NavDirection::Right))
+        );
+        assert_eq!(
+            closed.command(
+                NavFocus::NavStatus,
+                InputEvent::Key(KeyStroke::new(KeyCode::Tab, Modifiers::SHIFT, None))
+            ),
+            Some(DesktopCommand::StepStatusPill(NavDirection::Left))
         );
         assert_eq!(
             closed.command(NavFocus::NavTasks, InputEvent::plain(KeyCode::Tab)),
-            Some(DesktopCommand::FocusApp)
+            Some(DesktopCommand::StepTaskRail(VerticalDirection::Down))
+        );
+        assert_eq!(
+            closed.command(
+                NavFocus::NavTasks,
+                InputEvent::Key(KeyStroke::new(KeyCode::Tab, Modifiers::SHIFT, None))
+            ),
+            Some(DesktopCommand::StepTaskRail(VerticalDirection::Up))
+        );
+        assert_eq!(
+            closed.command(NavFocus::NavHeader, InputEvent::plain(KeyCode::Tab)),
+            Some(DesktopCommand::StepCardHeader(NavDirection::Right))
+        );
+        assert_eq!(
+            closed.command(
+                NavFocus::NavHeader,
+                InputEvent::Key(KeyStroke::new(KeyCode::Tab, Modifiers::SHIFT, None))
+            ),
+            Some(DesktopCommand::StepCardHeader(NavDirection::Left))
+        );
+        assert_eq!(
+            closed.command(NavFocus::Typing, InputEvent::plain(KeyCode::Tab)),
+            None
         );
         assert_eq!(
             closed.command(NavFocus::NavTasks, InputEvent::plain(KeyCode::Escape)),
@@ -1427,7 +1480,7 @@ mod tests {
         );
         let power_open = power_open_hints.content();
         assert_eq!(power_open.regions(), RegionStrip::Hidden);
-        assert_eq!(power_open.actions()[0], KeyHint::new("W/S", "PICK"));
+        assert_eq!(power_open.actions()[0], KeyHint::new("W/S/TAB", "PICK"));
     }
 
     #[test]

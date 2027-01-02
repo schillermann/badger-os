@@ -362,6 +362,28 @@ impl KeyStroke {
         self.modifiers.is_plain() && self.code == code
     }
 
+    /// Decodes `Tab` (`Right`) / `Shift+Tab` (`Left`) when no `Ctrl`/`Alt` modifier is held.
+    #[must_use]
+    pub fn tab_horizontal(self) -> Option<NavDirection> {
+        self.is_plain_code(KeyCode::Tab)
+            .then_some(if self.modifiers.shift() {
+                NavDirection::Left
+            } else {
+                NavDirection::Right
+            })
+    }
+
+    /// Decodes `Tab` (`Down`) / `Shift+Tab` (`Up`) when no `Ctrl`/`Alt` modifier is held.
+    #[must_use]
+    pub fn tab_vertical(self) -> Option<VerticalDirection> {
+        self.is_plain_code(KeyCode::Tab)
+            .then_some(if self.modifiers.shift() {
+                VerticalDirection::Up
+            } else {
+                VerticalDirection::Down
+            })
+    }
+
     /// Returns `true` if this press is a `Ctrl` chord on non-character `code` (e.g. `Ctrl+Enter`).
     #[must_use]
     pub fn is_ctrl_code(self, code: KeyCode) -> bool {
@@ -679,9 +701,9 @@ pub enum DesktopCommand {
     JumpAttention,
     /// Jump directly to task slot `0..9` (`Alt+1`–`9`).
     JumpTaskIndex(usize),
-    /// Jump focus directly to the Active Tasks rail (`Alt+R` / `Tab`).
+    /// Jump focus directly to the Active Tasks rail (`Alt+R`).
     FocusTaskRail,
-    /// Focus the active app card (`Alt+A`, or `Tab` in `NavTasks`).
+    /// Focus the active app card (`Alt+A`).
     FocusApp,
     /// Switch focus to the opposite half of an active 2-Slot Split (`Alt+Tab` when focused in an
     /// active split app).
@@ -931,9 +953,6 @@ impl<C: DesktopControls> DesktopControls for GlobalNavControls<C> {
         if stroke.is_plain_code(KeyCode::Escape) {
             return Some(DesktopCommand::Dismiss);
         }
-        if focus.is_nav_mode() && stroke.is_plain_code(KeyCode::Tab) {
-            return Some(DesktopCommand::FocusTaskRail);
-        }
         if stroke.is_ctrl_symbol(',') {
             return Some(DesktopCommand::OpenSettings);
         }
@@ -1004,6 +1023,9 @@ impl<C: DesktopControls> DesktopControls for SearchControls<C> {
         if stroke.is_plain_code(KeyCode::ArrowDown) {
             return Some(DesktopCommand::StepProposal(VerticalDirection::Down));
         }
+        if let Some(dir) = stroke.tab_vertical() {
+            return Some(DesktopCommand::StepProposal(dir));
+        }
         if stroke.is_plain_code(KeyCode::Enter) {
             return Some(DesktopCommand::ConfirmSearch);
         }
@@ -1061,8 +1083,8 @@ impl<C: DesktopControls> DesktopControls for TaskRailControls<C> {
         if stroke.is_plain_ascii('q') {
             return Some(DesktopCommand::ClosePickedTask);
         }
-        if stroke.is_plain_code(KeyCode::Tab) {
-            return Some(DesktopCommand::FocusApp);
+        if let Some(dir) = stroke.tab_vertical() {
+            return Some(DesktopCommand::StepTaskRail(dir));
         }
         self.origin.command(focus, event)
     }
@@ -1097,8 +1119,37 @@ impl<C: DesktopControls> DesktopControls for SplitFocusControls<C> {
     }
 }
 
-/// [`DesktopControls`] decorator decoding Status Pill bindings (`A`/`D`, `ArrowLeft`/`ArrowRight`,
-/// `Enter`) when [`NavFocus::NavStatus`] is active.
+/// Shared keyboard navigation action inside any focused Badger OS Status Pill (Desktop and
+/// Installer), serving as the single source of truth for `A`/`D`, arrows, `Tab`/`Shift+Tab`,
+/// and `Enter`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatusPillKeyAction {
+    /// Step horizontally between Status Pill action triggers (`A`/`D`, arrows, `Tab`/`Shift+Tab`).
+    Step(NavDirection),
+    /// Activate the currently highlighted Status Pill trigger (`Enter`).
+    Confirm,
+}
+
+impl StatusPillKeyAction {
+    /// Secondary constructor decoding a single [`KeyStroke`] inside a focused Status Pill.
+    #[must_use]
+    pub fn from_stroke(stroke: KeyStroke) -> Option<Self> {
+        if stroke.is_plain_ascii('a') || stroke.is_plain_code(KeyCode::ArrowLeft) {
+            Some(Self::Step(NavDirection::Left))
+        } else if stroke.is_plain_ascii('d') || stroke.is_plain_code(KeyCode::ArrowRight) {
+            Some(Self::Step(NavDirection::Right))
+        } else if let Some(dir) = stroke.tab_horizontal() {
+            Some(Self::Step(dir))
+        } else if stroke.is_plain_code(KeyCode::Enter) {
+            Some(Self::Confirm)
+        } else {
+            None
+        }
+    }
+}
+
+/// [`DesktopControls`] decorator decoding Status Pill bindings via [`StatusPillKeyAction`] when
+/// [`NavFocus::NavStatus`] is active.
 #[derive(Clone, Copy, Debug)]
 pub struct StatusPillControls<C> {
     origin: C,
@@ -1120,14 +1171,11 @@ impl<C: DesktopControls> DesktopControls for StatusPillControls<C> {
         let Some(stroke) = event.as_key() else {
             return self.origin.command(focus, event);
         };
-        if stroke.is_plain_ascii('a') || stroke.is_plain_code(KeyCode::ArrowLeft) {
-            return Some(DesktopCommand::StepStatusPill(NavDirection::Left));
-        }
-        if stroke.is_plain_ascii('d') || stroke.is_plain_code(KeyCode::ArrowRight) {
-            return Some(DesktopCommand::StepStatusPill(NavDirection::Right));
-        }
-        if stroke.is_plain_code(KeyCode::Enter) {
-            return Some(DesktopCommand::ConfirmStatusPill);
+        if let Some(action) = StatusPillKeyAction::from_stroke(stroke) {
+            return Some(match action {
+                StatusPillKeyAction::Step(dir) => DesktopCommand::StepStatusPill(dir),
+                StatusPillKeyAction::Confirm => DesktopCommand::ConfirmStatusPill,
+            });
         }
         self.origin.command(focus, event)
     }
@@ -1160,6 +1208,8 @@ impl<C: DesktopControls> DesktopControls for PowerModalControls<C> {
             Some(DesktopCommand::StepPowerModal(VerticalDirection::Up))
         } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
             Some(DesktopCommand::StepPowerModal(VerticalDirection::Down))
+        } else if let Some(dir) = stroke.tab_vertical() {
+            Some(DesktopCommand::StepPowerModal(dir))
         } else if stroke.is_plain_code(KeyCode::Enter) {
             Some(DesktopCommand::ConfirmPowerModal)
         } else if stroke.is_plain_code(KeyCode::Escape) {
@@ -1393,6 +1443,9 @@ impl<C: DesktopControls> DesktopControls for CardHeaderControls<C> {
         }
         if stroke.is_plain_ascii('d') || stroke.is_plain_code(KeyCode::ArrowRight) {
             return Some(DesktopCommand::StepCardHeader(NavDirection::Right));
+        }
+        if let Some(dir) = stroke.tab_horizontal() {
+            return Some(DesktopCommand::StepCardHeader(dir));
         }
         if stroke.is_plain_code(KeyCode::Enter) {
             return Some(DesktopCommand::ConfirmCardHeader);

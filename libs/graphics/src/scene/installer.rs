@@ -145,11 +145,39 @@ pub enum InstallerMode {
     },
 }
 
+/// Visual role of one A/B system slot inside the Review step's disk partition bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SlotVisualRole {
+    /// Fresh installation target slot receiving the initial OS image (Slot A).
+    InstallTarget,
+    /// Inactive reserve slot kept ready for future atomic A/B updates (Slot B).
+    Standby,
+    /// Previously active slot preserved intact as an automatic rollback safety net.
+    UpdateKept,
+    /// Inactive slot receiving the verified new OS image during an A/B update.
+    UpdateTarget,
+}
+
 impl InstallerMode {
     /// Returns `true` when this operation performs a non-destructive A/B slot update.
     #[must_use]
     pub const fn is_update(self) -> bool {
         matches!(self, Self::SlotUpdate { .. })
+    }
+
+    /// Resolves the visual `(slot_a, slot_b)` roles for the Review step's A/B partition diagram.
+    #[must_use]
+    pub fn slot_roles(self) -> (SlotVisualRole, SlotVisualRole) {
+        match self {
+            Self::FreshInstall => (SlotVisualRole::InstallTarget, SlotVisualRole::Standby),
+            Self::SlotUpdate { to_slot, .. } => {
+                if matches!(to_slot.trim().as_bytes().last(), Some(b'A' | b'a')) {
+                    (SlotVisualRole::UpdateTarget, SlotVisualRole::UpdateKept)
+                } else {
+                    (SlotVisualRole::UpdateKept, SlotVisualRole::UpdateTarget)
+                }
+            }
+        }
     }
 }
 
@@ -1175,12 +1203,80 @@ impl OutcomeActions {
     }
 }
 
+/// Localized segment labels for the Review step's visual A/B disk partition bar (5 fields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PartitionBarCopy {
+    slot_install: &'static str,
+    slot_standby: &'static str,
+    slot_update_kept: &'static str,
+    slot_update_new: &'static str,
+    data_label: &'static str,
+}
+
+impl PartitionBarCopy {
+    const fn new(
+        slot_install: &'static str,
+        slot_standby: &'static str,
+        slot_update_kept: &'static str,
+        slot_update_new: &'static str,
+        data_label: &'static str,
+    ) -> Self {
+        Self {
+            slot_install,
+            slot_standby,
+            slot_update_kept,
+            slot_update_new,
+            data_label,
+        }
+    }
+
+    /// Resolves the concise localized role tag (`OS`, `STANDBY`/`RESERVE`, `SAFE`/`SICHER`,
+    /// `NEW`/`NEU`) for `role`.
+    #[must_use]
+    pub const fn role_tag(self, role: SlotVisualRole) -> &'static str {
+        match role {
+            SlotVisualRole::InstallTarget => self.slot_install,
+            SlotVisualRole::Standby => self.slot_standby,
+            SlotVisualRole::UpdateKept => self.slot_update_kept,
+            SlotVisualRole::UpdateTarget => self.slot_update_new,
+        }
+    }
+
+    /// Localized label for the encrypted user storage partition (`Data` / `Daten`).
+    #[must_use]
+    pub const fn data_label(self) -> &'static str {
+        self.data_label
+    }
+}
+
+/// Localized single-line legend explaining the A/B partition layout beneath the disk bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PartitionLegendCopy {
+    fresh: &'static str,
+    update: &'static str,
+}
+
+impl PartitionLegendCopy {
+    const fn new(fresh: &'static str, update: &'static str) -> Self {
+        Self { fresh, update }
+    }
+
+    const fn for_mode(self, mode: InstallerMode) -> &'static str {
+        match mode {
+            InstallerMode::FreshInstall => self.fresh,
+            InstallerMode::SlotUpdate { .. } => self.update,
+        }
+    }
+}
+
 /// Internal encapsulated locale table resolved once at the OS language boundary (`<= 5` fields).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReviewTable {
     fresh: ReviewPresentation,
     update: ReviewPresentation,
     fresh_storage_summary: &'static str,
+    partition_bar: PartitionBarCopy,
+    partition_legend: PartitionLegendCopy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1297,7 +1393,7 @@ impl InstallerStrings {
         KeyHint::new("ALT+P", "POWER"),
     ];
     const EN_STATUS_HINTS: [KeyHint; 5] = [
-        KeyHint::new("A/D", "PICK"),
+        KeyHint::new("A/D/TAB", "PICK"),
         KeyHint::new("ENTER", "OPEN"),
         KeyHint::new("L", "LANG"),
         KeyHint::new("H", "THEME"),
@@ -1310,7 +1406,7 @@ impl InstallerStrings {
         KeyHint::new("ALT+P", "ENERGIE"),
     ];
     const DE_STATUS_HINTS: [KeyHint; 5] = [
-        KeyHint::new("A/D", "WÄHLEN"),
+        KeyHint::new("A/D/TAB", "WÄHLEN"),
         KeyHint::new("ENTER", "ÖFFNEN"),
         KeyHint::new("L", "SPRACHE"),
         KeyHint::new("H", "DESIGN"),
@@ -1347,6 +1443,11 @@ impl InstallerStrings {
                 Self::EN_FIELDS,
             ),
             fresh_storage_summary: "System A/B + Encrypted User Data",
+            partition_bar: PartitionBarCopy::new("OS", "STANDBY", "SAFE", "NEW", "Data"),
+            partition_legend: PartitionLegendCopy::new(
+                "A: active OS | B: standby for safe updates | Data: encrypted",
+                "Previous slot stays bootable | Encrypted data stays untouched",
+            ),
         },
         progress: ProgressTable {
             installing_heading: "INSTALLING BADGER OS",
@@ -1421,6 +1522,11 @@ impl InstallerStrings {
                 Self::DE_FIELDS,
             ),
             fresh_storage_summary: "System A/B + Verschlüsselte Daten",
+            partition_bar: PartitionBarCopy::new("OS", "RESERVE", "SICHER", "NEU", "Daten"),
+            partition_legend: PartitionLegendCopy::new(
+                "A: aktives OS | B: Reserve für Updates | Daten: verschlüsselt",
+                "Alter Slot bleibt bootbar | Verschlüsselte Daten unverändert",
+            ),
         },
         progress: ProgressTable {
             installing_heading: "BADGER OS WIRD INSTALLIERT",
@@ -1503,6 +1609,18 @@ impl InstallerStrings {
     #[must_use]
     pub const fn fresh_storage_summary(&self) -> &'static str {
         self.review.fresh_storage_summary
+    }
+
+    /// Localized segment labels for the Review step's visual A/B disk partition bar.
+    #[must_use]
+    pub const fn partition_bar(&self) -> PartitionBarCopy {
+        self.review.partition_bar
+    }
+
+    /// Mode-resolved single-line legend explaining the A/B partition layout beneath the disk bar.
+    #[must_use]
+    pub const fn partition_legend(&self, mode: InstallerMode) -> &'static str {
+        self.review.partition_legend.for_mode(mode)
     }
 
     /// Mode-resolved Step 3 progress heading.
@@ -2169,6 +2287,8 @@ impl<C: InstallerControls> InstallerControls for InstallerPowerModalControls<C> 
                     Some(InstallerCommand::StepPowerModal(VerticalDirection::Up))
                 } else if stroke.is_plain_ascii('s') || stroke.is_plain_code(KeyCode::ArrowDown) {
                     Some(InstallerCommand::StepPowerModal(VerticalDirection::Down))
+                } else if let Some(dir) = stroke.tab_vertical() {
+                    Some(InstallerCommand::StepPowerModal(dir))
                 } else if stroke.is_plain_code(KeyCode::Enter) {
                     Some(InstallerCommand::ConfirmPowerModal)
                 } else if stroke.is_plain_code(KeyCode::Escape) {
@@ -2220,13 +2340,17 @@ impl<C> InstallerStatusPillControls<C> {
     }
 
     fn focused_pill_key(stroke: KeyStroke) -> Option<InstallerCommand> {
-        if stroke.is_plain_ascii('a') || stroke.is_plain_code(KeyCode::ArrowLeft) {
-            Some(InstallerCommand::StepStatusPill(NavDirection::Left))
-        } else if stroke.is_plain_ascii('d') || stroke.is_plain_code(KeyCode::ArrowRight) {
-            Some(InstallerCommand::StepStatusPill(NavDirection::Right))
-        } else if stroke.is_plain_code(KeyCode::Enter) {
-            Some(InstallerCommand::ConfirmStatusPill)
-        } else if stroke.is_plain_ascii('l') {
+        if let Some(action) = super::controls::StatusPillKeyAction::from_stroke(stroke) {
+            return Some(match action {
+                super::controls::StatusPillKeyAction::Step(dir) => {
+                    InstallerCommand::StepStatusPill(dir)
+                }
+                super::controls::StatusPillKeyAction::Confirm => {
+                    InstallerCommand::ConfirmStatusPill
+                }
+            });
+        }
+        if stroke.is_plain_ascii('l') {
             Some(InstallerCommand::CycleLanguage)
         } else if stroke.is_plain_ascii('h') {
             Some(InstallerCommand::CycleTheme)
@@ -2379,7 +2503,11 @@ impl InstallerControls for InstallerCardControls {
             InputEvent::PointerClick { x, y } => self.pointer_command(view, x, y),
             InputEvent::Key(stroke) => {
                 if stroke.is_plain_code(KeyCode::Tab) {
-                    return Some(InstallerCommand::CycleFocus);
+                    return if stroke.modifiers().shift() {
+                        Some(InstallerCommand::StepFocus(VerticalDirection::Up))
+                    } else {
+                        Some(InstallerCommand::CycleFocus)
+                    };
                 }
                 let horizontal_row = !matches!(view, InstallerView::Language { .. });
                 if stroke.is_plain_code(KeyCode::ArrowUp)
@@ -2653,6 +2781,21 @@ mod tests {
             Some(InstallerCommand::StepStatusPill(NavDirection::Left))
         );
         assert_eq!(
+            pill_controls.command(view, InputEvent::plain(KeyCode::Tab)),
+            Some(InstallerCommand::StepStatusPill(NavDirection::Right))
+        );
+        assert_eq!(
+            pill_controls.command(
+                view,
+                InputEvent::Key(KeyStroke::new(
+                    KeyCode::Tab,
+                    super::super::controls::Modifiers::SHIFT,
+                    None,
+                ))
+            ),
+            Some(InstallerCommand::StepStatusPill(NavDirection::Left))
+        );
+        assert_eq!(
             pill_controls.command(view, InputEvent::plain(KeyCode::Enter)),
             Some(InstallerCommand::ConfirmStatusPill)
         );
@@ -2812,6 +2955,54 @@ mod tests {
                 },
             ),
             Some(InstallerCommand::ActivatePrimary)
+        );
+    }
+
+    #[test]
+    fn slot_roles_and_partition_copy_accurately_reflect_fresh_and_ab_update_modes() {
+        assert_eq!(
+            InstallerMode::FreshInstall.slot_roles(),
+            (SlotVisualRole::InstallTarget, SlotVisualRole::Standby)
+        );
+        assert_eq!(
+            InstallerMode::SlotUpdate {
+                from_slot: "Slot A",
+                to_slot: "Slot B",
+            }
+            .slot_roles(),
+            (SlotVisualRole::UpdateKept, SlotVisualRole::UpdateTarget)
+        );
+        assert_eq!(
+            InstallerMode::SlotUpdate {
+                from_slot: "Slot B",
+                to_slot: "Slot A",
+            }
+            .slot_roles(),
+            (SlotVisualRole::UpdateTarget, SlotVisualRole::UpdateKept)
+        );
+
+        let en = InstallerStrings::for_language(LanguageTag::EN);
+        let de = InstallerStrings::for_language(LanguageTag::DE);
+        assert_eq!(
+            en.partition_bar().role_tag(SlotVisualRole::Standby),
+            "STANDBY"
+        );
+        assert_eq!(
+            de.partition_bar().role_tag(SlotVisualRole::Standby),
+            "RESERVE"
+        );
+        assert_eq!(en.partition_bar().data_label(), "Data");
+        assert_eq!(de.partition_bar().data_label(), "Daten");
+        assert_ne!(
+            en.partition_legend(InstallerMode::FreshInstall),
+            de.partition_legend(InstallerMode::FreshInstall)
+        );
+        assert_ne!(
+            en.partition_legend(InstallerMode::FreshInstall),
+            en.partition_legend(InstallerMode::SlotUpdate {
+                from_slot: "Slot A",
+                to_slot: "Slot B",
+            })
         );
     }
 }

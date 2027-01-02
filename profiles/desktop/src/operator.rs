@@ -584,7 +584,7 @@ impl OperatorConsoleApp {
                 self.notice = OperatorNotice::None;
                 true
             }
-            AppInput::ArrowDown => {
+            AppInput::ArrowDown | AppInput::Tab => {
                 let count = self.users.len();
                 if count <= 1 {
                     return false;
