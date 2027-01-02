@@ -24,7 +24,7 @@ impl<'a> HelpModal<'a> {
         match (ctx, return_to_menu) {
             (ControllerHelpContext::Launcher, _) => "B2: BACK TO MENU",
             (_, true) => "B2: BACK TO MENU  |  START + SELECT: EXIT GAME",
-            (_, false) => "B2 / SELECT: CLOSE  |  START + SELECT: EXIT GAME",
+            (_, false) => "B2: CLOSE  |  START + SELECT: EXIT GAME",
         }
     }
 

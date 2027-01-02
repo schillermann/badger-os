@@ -11,8 +11,8 @@ use badger_console::{
 };
 
 use common::{
-    region_stats, render_checksum, tap, PAD_CONFIRM, PAD_DOWN, PAD_IDLE, PAD_LEFT, PAD_RIGHT,
-    PAD_SELECT,
+    region_stats, render_checksum, tap, PAD_BACK, PAD_CONFIRM, PAD_DOWN, PAD_IDLE, PAD_LEFT,
+    PAD_RIGHT, PAD_SELECT,
 };
 
 #[test]
@@ -120,7 +120,7 @@ fn screensaver_renders_black_sky_animated_retro_dancers_and_multicolor_fireworks
     }
     assert!(tap(&mut session, PAD_RIGHT));
     assert_eq!(session.screensaver_kind(), ScreensaverKind::Disco);
-    assert!(tap(&mut session, PAD_SELECT));
+    assert!(tap(&mut session, PAD_BACK));
 
     let _ = session.tick(0);
     let mut now = SCREENSAVER_IDLE_MS;

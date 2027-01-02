@@ -1345,10 +1345,8 @@ impl ConsoleSession {
                     return self.adjust_focused_menu_action(focused, 1);
                 }
 
-                // Select (B9) or B2 (right face button, PS4 Circle) closes the modal.
-                if button_pressed(pad, prev, MENU_GAMEPAD_BUTTON)
-                    || button_pressed(pad, prev, BACK_GAMEPAD_BUTTON)
-                {
+                // Only B2 (right face button, PS4 Circle) closes the menu modal.
+                if button_pressed(pad, prev, BACK_GAMEPAD_BUTTON) {
                     return self.close_modal();
                 }
 
@@ -1395,12 +1393,7 @@ impl ConsoleSession {
                     return true;
                 }
 
-                // Pressing Select (B9) while any modal is open closes the modal completely.
-                if button_pressed(pad, prev, MENU_GAMEPAD_BUTTON) {
-                    return self.close_modal();
-                }
-
-                // B2 (right face button, PS4 Circle) exits/returns from sub-modals.
+                // Only B2 (right face button, PS4 Circle) exits/returns from sub-modals.
                 if button_pressed(pad, prev, BACK_GAMEPAD_BUTTON) {
                     return self.close_sub_modal(return_action);
                 }
